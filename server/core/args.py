@@ -113,6 +113,15 @@ def resolve_model_args(args):
             args.engine_lib = os.environ.get("QE_DSV4_LIB") or os.path.join(ROOT, d["lib"])
         if args.stats_file == STATS_DEFAULT:
             args.stats_file = d["stats_file"]
+    elif prof.family == "hy4":  # Hy4-flash defaults: context, chunk, library, stats
+        if not getattr(args, "max_ctx_given", True):
+            args.max_ctx = d["max_ctx"]
+        if args.prefill_chunk is None:
+            args.prefill_chunk = d["prefill_chunk"]
+        if not args.engine_lib:
+            args.engine_lib = os.environ.get("QE_HY4_LIB") or os.path.join(ROOT, d["lib"])
+        if args.stats_file == STATS_DEFAULT:
+            args.stats_file = d["stats_file"]
     args.ink_lines = []
     if d.get("max_ctx") in ("model", "cap"):  # [ink-ctx-cap] Inkling: the model's limit (capped at the KV pool); cap: only a larger --max-ctx is cut to it
         mx = model_ctx_limit(prof.max_position)
@@ -279,6 +288,16 @@ def dsv4_flags(ap):
                    help="DSV4: requests in service at once (time-sliced; more wait in the queue)")
 
 
+def hy4_flags(ap):
+    """Hy4 / Hy4.1-flash engine flags; shared flags (--engram-ram, --kv-ram, --kv-ram-tokens, --cpu-lane,
+    --no-cpu-lane, --cpu-threads) are defined once in parse_args() for both Flash-Next W8A16 and Hy4."""
+    g = ap.add_argument_group("HY4 (Tencent Hy4 / Hy4.1-flash W8A16)")
+    g.add_argument("--no-dfly", action="store_true",
+                   help="HY4 off-switch: plain decode without the DFly2 / DFly2.1 5-layer speculative drafter")
+    g.add_argument("--dfly-tau", type=float, default=0.45,
+                   help="HY4: DFly2 / DFly2.1 confidence-head survival threshold (0 = always verify all drafts; default 0.45)")
+
+
 def given_flags(ap, argv=None):
     """{dest: value} of the flags given on the command line (argparse's own parse with every default suppressed, so
     abbreviations and --x=v count as argparse reads them)."""
@@ -298,6 +317,7 @@ def given_flags(ap, argv=None):
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     dsv4_flags(ap)
+    hy4_flags(ap)
     ap.add_argument("--model", default=os.path.join(ROOT, "models/Qwen3.8-27B-INT4"))
     default_tmpl = os.path.join(ROOT, "server/templates/qwen38_syssafe.jinja")
     ap.add_argument("--template", default=default_tmpl if os.path.exists(default_tmpl) else None,
@@ -384,7 +404,9 @@ def parse_args(argv=None):
                     help="0 / 1 (default 0; Muse Glimmer 1.5: 1, it costs nothing before the first image). 1: load the vision encoder (images in prompts; 27B: ~1.3 GB on one GPU, less KV cache; "
                          "Flash-Next: ~0.6 GB, weights streamed from host RAM; Qwen4-35B-A3B: weights in pinned host "
                          "RAM, ~0.9 GB, device memory only while an image is encoded, lent by the engine)")
-    ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
+    ap.add_argument("--vision-device", default="",
+                    help="torch device of the vision encoder (default: cpu for Hy4-flash, last GPU for Qwen; "
+                         "pass cuda:0 to run Hy4 vision on GPU)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
     ap.add_argument("--prefill-chunk", type=int, default=None,
@@ -519,12 +541,12 @@ def parse_args(argv=None):
                          "~/.cache/qengine/logs/<served-name>.log; '' or 0: off); env QE_LOG_FILE (0: off, empty: unset)")
     ap.add_argument("--log-mb", type=float, default=env_float("QE_LOG_MB", 64.0),
                     help="size of the persistent log before it is rotated (3 old files are kept); env QE_LOG_MB")
-    ap.add_argument("--engram-ram", choices=["0", "1"], default=None,
-                    help="Flash-Next n-gram table placement: 1 = pin in host RAM, 0 = NVMe / page-cache staged (overrides FLASH_NGRAM_PIN)")
-    ap.add_argument("--kv-ram", choices=["0", "1"], default=None,
-                    help="Flash-Next KV pool placement: 1 = host RAM (FLASH_KV=ram), 0 = VRAM (FLASH_KV=vram)")
-    ap.add_argument("--kv-ram-tokens", default=None,
-                    help="Flash-Next host RAM KV pool token capacity (e.g. 4M; overrides FLASH_KV_RAM_TOKENS)")
+    ap.add_argument("--engram-ram", type=int, choices=[0, 1], default=None,
+                    help="Flash-Next / Hy4 n-gram / Engram table placement: 1 = pin in host RAM, 0 = NVMe / page-cache staged")
+    ap.add_argument("--kv-ram", choices=["auto", "ram", "vram", "0", "1"], default=None,
+                    help="Flash-Next / Hy4 KV pool placement: ram/1 = host RAM, vram/0 = VRAM, auto = engine default")
+    ap.add_argument("--kv-ram-tokens", type=ctx_arg, default=None,
+                    help="Flash-Next / Hy4 host RAM KV pool token capacity (e.g. 4M; overrides FLASH_KV_RAM_TOKENS / HY4_KV_RAM_TOKENS)")
     ap.add_argument("--pcie-bal", choices=["0", "1"], default=None,
                     help="Flash-Next W8A16: auto-balance expert split across asymmetric PCIe host links (overrides FLASH_PCIE_BAL, default 1)")
     ap.add_argument("--kv-dec-blocks", type=int, default=None,
@@ -664,76 +686,87 @@ def parse_args(argv=None):
     # so setting it never turns the tier on; without the flag it is off
     os.environ.pop("FLASH_DISK_CACHE", None)
     os.environ.pop("FLASH_DISK_EAGER", None)
+    os.environ.pop("HY4_DISK_CACHE", None)
+    os.environ.pop("HY4_DISK_EAGER", None)
     os.environ.pop("QE_DISK_EAGER", None)
-    if args.disk_cache and args.disk_eager and not args.profile.is_flash:  # (27B: engine.cpp disk_eager_)
+    if args.disk_cache and args.disk_eager and not args.profile.is_flash and not args.profile.is_hy4:  # (27B: engine.cpp disk_eager_)
         os.environ["QE_DISK_EAGER"] = "1"
     if args.disk_cache and args.profile.is_flash:
         os.environ["FLASH_DISK_CACHE"] = args.disk_cache
         os.environ["FLASH_DISK_CACHE_GB"] = str(args.disk_cache_gb)
         if args.disk_eager:
             os.environ["FLASH_DISK_EAGER"] = "1"
+    elif args.disk_cache and args.profile.is_hy4:
+        os.environ["HY4_DISK_CACHE"] = args.disk_cache
+        os.environ["HY4_DISK_CACHE_GB"] = str(args.disk_cache_gb)
+        if args.disk_eager:
+            os.environ["HY4_DISK_EAGER"] = "1"
     if args.disk_eager and not args.disk_cache:
         print("[settings] --disk-eager has no effect without --disk-cache DIR", flush=True)
-    elif args.disk_eager and not args.bg_archive:  # (review L3: the copy after a reply is the idle archiver's)
+    elif args.disk_eager and not args.bg_archive and not args.profile.is_hy4:  # (review L3: the copy after a reply is the idle archiver's)
         print("[settings] --disk-eager has no effect with --bg-archive 0 (the idle archiver makes the copy it writes)", flush=True)
-    if args.engram_ram is not None:
-        os.environ["FLASH_NGRAM_PIN"] = args.engram_ram
-    if args.kv_ram is not None:
-        os.environ["FLASH_KV"] = "ram" if args.kv_ram == "1" else "vram"
-    if args.kv_ram_tokens is not None:
-        os.environ["FLASH_KV_RAM_TOKENS"] = str(args.kv_ram_tokens)
-    if args.pcie_bal is not None:
-        os.environ["FLASH_PCIE_BAL"] = args.pcie_bal
-    if args.kv_dec_blocks is not None:
-        os.environ["FLASH_KV_CACHE_DEC_BLOCKS"] = str(args.kv_dec_blocks)
-    if args.kv_idle_s is not None:
-        os.environ["FLASH_KV_CACHE_IDLE_S"] = str(args.kv_idle_s)
-    if args.idx_tc_dec is not None:
-        os.environ["FLASH_IDX_TC_DEC"] = args.idx_tc_dec
-    if args.mtp_win is not None:
-        os.environ["FLASH_MTP_WIN"] = str(args.mtp_win)
-    if args.idx_lend is not None:
-        os.environ["FLASH_IDX_LEND"] = args.idx_lend
-    if args.disk_pause is not None:
-        os.environ["FLASH_DISK_PAUSE_BUSY"] = args.disk_pause
-    if args.kv_pf_expand_toks is not None:
-        os.environ["FLASH_KV_PF_EXPAND_TOKS"] = str(args.kv_pf_expand_toks)
-    if args.kv_ec_restore is not None:
-        os.environ["FLASH_KV_EC_RESTORE"] = args.kv_ec_restore
-    if args.no_cpu_lane:
-        os.environ["FLASH_CPU_LANE"] = "0"
-    elif args.cpu_lane is not None:
-        os.environ["FLASH_CPU_LANE"] = args.cpu_lane
-    if args.cpu_threads is not None:
-        os.environ["FLASH_CPU_THREADS"] = str(args.cpu_threads)
-    if args.os_cpus is not None:
-        os.environ["FLASH_OS_CPUS"] = str(args.os_cpus)
-    if args.cpu_isa is not None:
-        os.environ["FLASH_CPU_ISA"] = args.cpu_isa
-    if args.cpu_pct is not None:
-        os.environ["FLASH_CPU_PCT"] = str(args.cpu_pct)
-    if args.cpu_pct_b is not None:
-        os.environ["FLASH_CPU_PCT_B"] = str(args.cpu_pct_b)
-    if args.cpu_min_cold is not None:
-        os.environ["FLASH_CPU_MIN_COLD"] = str(args.cpu_min_cold)
-    if args.cpu_max_single is not None:
-        os.environ["FLASH_CPU_MAX_SINGLE"] = str(args.cpu_max_single)
-    if args.cpu_pin is not None:
-        os.environ["FLASH_CPU_PIN"] = args.cpu_pin
-    if args.ar_host_fast is not None:
-        os.environ["FLASH_AR_HOST_FAST"] = args.ar_host_fast
-    if args.ec_adapt is not None:
-        os.environ["FLASH_EC_ADAPT"] = args.ec_adapt
-    if args.cpu_pcie_aware is not None:
-        os.environ["FLASH_CPU_PCIE_AWARE"] = args.cpu_pcie_aware
-    if args.kv_pf_mid_blocks is not None:
-        os.environ["FLASH_KV_PF_MID_BLOCKS"] = str(args.kv_pf_mid_blocks)
-    if args.idx_lend_sub is not None:
-        os.environ["FLASH_IDX_LEND_SUB"] = args.idx_lend_sub
-    if args.cpu_m1_first is not None:
-        os.environ["FLASH_CPU_M1_FIRST"] = args.cpu_m1_first
-    if args.cpu_btouch is not None:
-        os.environ["FLASH_CPU_BTOUCH"] = args.cpu_btouch
+    if args.profile.is_flash:
+        if args.engram_ram is not None:
+            os.environ["FLASH_NGRAM_PIN"] = str(args.engram_ram)
+        if args.kv_ram is not None:
+            if args.kv_ram in ("ram", "1"):
+                os.environ["FLASH_KV"] = "ram"
+            elif args.kv_ram in ("vram", "0"):
+                os.environ["FLASH_KV"] = "vram"
+        if args.kv_ram_tokens is not None:
+            os.environ["FLASH_KV_RAM_TOKENS"] = str(args.kv_ram_tokens)
+        if args.pcie_bal is not None:
+            os.environ["FLASH_PCIE_BAL"] = args.pcie_bal
+        if args.kv_dec_blocks is not None:
+            os.environ["FLASH_KV_CACHE_DEC_BLOCKS"] = str(args.kv_dec_blocks)
+        if args.kv_idle_s is not None:
+            os.environ["FLASH_KV_CACHE_IDLE_S"] = str(args.kv_idle_s)
+        if args.idx_tc_dec is not None:
+            os.environ["FLASH_IDX_TC_DEC"] = args.idx_tc_dec
+        if args.mtp_win is not None:
+            os.environ["FLASH_MTP_WIN"] = str(args.mtp_win)
+        if args.idx_lend is not None:
+            os.environ["FLASH_IDX_LEND"] = args.idx_lend
+        if args.disk_pause is not None:
+            os.environ["FLASH_DISK_PAUSE_BUSY"] = args.disk_pause
+        if args.kv_pf_expand_toks is not None:
+            os.environ["FLASH_KV_PF_EXPAND_TOKS"] = str(args.kv_pf_expand_toks)
+        if args.kv_ec_restore is not None:
+            os.environ["FLASH_KV_EC_RESTORE"] = args.kv_ec_restore
+        if args.no_cpu_lane:
+            os.environ["FLASH_CPU_LANE"] = "0"
+        elif args.cpu_lane is not None:
+            os.environ["FLASH_CPU_LANE"] = args.cpu_lane
+        if args.cpu_threads is not None:
+            os.environ["FLASH_CPU_THREADS"] = str(args.cpu_threads)
+        if args.os_cpus is not None:
+            os.environ["FLASH_OS_CPUS"] = str(args.os_cpus)
+        if args.cpu_isa is not None:
+            os.environ["FLASH_CPU_ISA"] = args.cpu_isa
+        if args.cpu_pct is not None:
+            os.environ["FLASH_CPU_PCT"] = str(args.cpu_pct)
+        if args.cpu_pct_b is not None:
+            os.environ["FLASH_CPU_PCT_B"] = str(args.cpu_pct_b)
+        if args.cpu_min_cold is not None:
+            os.environ["FLASH_CPU_MIN_COLD"] = str(args.cpu_min_cold)
+        if args.cpu_max_single is not None:
+            os.environ["FLASH_CPU_MAX_SINGLE"] = str(args.cpu_max_single)
+        if args.cpu_pin is not None:
+            os.environ["FLASH_CPU_PIN"] = args.cpu_pin
+        if args.ar_host_fast is not None:
+            os.environ["FLASH_AR_HOST_FAST"] = args.ar_host_fast
+        if args.ec_adapt is not None:
+            os.environ["FLASH_EC_ADAPT"] = args.ec_adapt
+        if args.cpu_pcie_aware is not None:
+            os.environ["FLASH_CPU_PCIE_AWARE"] = args.cpu_pcie_aware
+        if args.kv_pf_mid_blocks is not None:
+            os.environ["FLASH_KV_PF_MID_BLOCKS"] = str(args.kv_pf_mid_blocks)
+        if args.idx_lend_sub is not None:
+            os.environ["FLASH_IDX_LEND_SUB"] = args.idx_lend_sub
+        if args.cpu_m1_first is not None:
+            os.environ["FLASH_CPU_M1_FIRST"] = args.cpu_m1_first
+        if args.cpu_btouch is not None:
+            os.environ["FLASH_CPU_BTOUCH"] = args.cpu_btouch
     return args
 
 

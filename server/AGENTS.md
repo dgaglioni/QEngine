@@ -24,11 +24,11 @@ Per-model facts (family, library, defaults, which switches apply): `model_profil
 | `core/generator.py`, `core/job.py`, `core/scheduler.py`, `core/turns.py` | queue, scheduler thread, prompt render, hang monitor; one request; admission; prefix reuse |
 | `core/history.py`, `formats/settled.py`, `core/read_ahead.py` | kept between turns: known messages, the text in front of the last reply; system parts, for a new start (Mistral 5) |
 | `core/detok.py`, `core/stats.py`, `core/runtime.py`, `core/replica.py` | detokenizer; statistics; version, profiling, diagnostics log; replica front |
-| `formats/` | chat formats: `base.py` (the `ChatFormat` interface), `__init__.py` (registry), `qwen.py` (27B, Flash-Next, Qwen4), `glm.py`, `dsml.py` (DeepSeek), `harmony.py` (gpt-oss), `inkling.py`, `mistral.py`, `glimmer.py` with `glimmer_masks.py`, `template.py`, `tools.py` |
-| `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision_input`, `vision`, `vision_mistral*`, `vision_glimmer` (the tower is in the engine), `video`, `image_*`, `steering` |
+| `formats/` | chat formats: `base.py` (the `ChatFormat` interface), `__init__.py` (registry), `qwen.py` (27B, Flash-Next, Qwen4), `glm.py`, `dsml.py` (DeepSeek), `harmony.py` (gpt-oss), `inkling.py`, `mistral.py`, `glimmer.py` with `glimmer_masks.py`, `hy4.py` (Hy4/4.1-flash), `template.py`, `tools.py` |
+| `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision_input`, `vision`, `vision_mistral*`, `vision_glimmer` (the tower is in the engine), `vision_hy4` (Hy4 SigLIP2 images), `video`, `image_*`, `steering` |
 | `engine.py`, `qe_capi.h`, `engine_stats.py` | ctypes wrapper; the C API contract; statistics line |
 | `model_profile.py`, `qe_env.py` | per-model defaults and knob table; env helpers |
-| `dsv4_*.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: older, `QE_DSV4_LEGACY=1`) |
+| `dsv4_*.py`, `hy4_engine.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: older, `QE_DSV4_LEGACY=1`); Hy4-flash virtual-slot adapter (`hy4_engine.py`) |
 | `agents.py`, `content_markers.py`, `logtee.py` | agent-thread detection; template markers in message content stay text; rotated log file |
 | `assets.py`, `dflash_fetch.py`, `lsa_map.py` | 27B downloads: MTP head and draft ranking; DFlash2 drafter; LSA index map |
 | `metrics.py`, `qetop.py`, `dashboard.html`, `templates/` | monitoring port, terminal monitor, web dashboard; chat template |
@@ -50,15 +50,15 @@ wins when it is set. A value from a common name is a wish: `common_fit` lowers o
 starting (one warning line). `QE_MAX_SEQS` below the engine's own slot count is kept by the scheduler (`common_seats`). A new engine gets its entries in `COMMON` and `SEATS_MAX`.
 
 Command line: `python3 server/app.py --help`. User settings: `docs/advanced.md`, `docs/api.md`. Env switches read in
-`core/`: `QE_LOGIT_BIAS_FILE` (default `logit_bias`), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
-`QE_PROMPT_KEEP`, `QE_PROMPT_THREAD`, `QE_GC_FREEZE` (0: off), `QE_READ_AHEAD` (benchmarks: 0), `QE_SIDE_EFFORT` (Mistral 5, web pages: low; 0: off), `QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (3 or 4), `QE_TOOL_GUIDE=0` (Glimmer: masks in the whole call), `GPTOSS_BG_REARM=0` / `INK_BG_REARM=0` / `GLIMMER_BG_REARM=0` (no host copy behind each reply); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. `M5_KV`, `M5_KV_RAM_TOKENS`, `QE_RESERVE_GB` (the engine's): pool warning, kept image weights. A model profile may set `prefill_share_min`, `long_share`, `preempt_max`; the flags win. Mistral 5: `QE_VISION_WAIT_S` (600, then 503), `QE_VISION_CARDS`, `QE_VISION_DTYPE`, `QE_VISION_KEEP_S`.
+`core/`: `QE_LOGIT_BIAS_FILE` (default `logit_bias`), `QE_ASYNC_PROMPT` (opt-in `1`: always offload text `prompt()` to worker thread), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
+`QE_PROMPT_KEEP`, `QE_PROMPT_THREAD`, `QE_GC_FREEZE` (0: off), `QE_READ_AHEAD` (benchmarks: 0), `QE_SIDE_EFFORT` (Mistral 5, web pages: low; 0: off), `QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (3 or 4), `QE_TOOL_GUIDE=0` (Glimmer: masks in the whole call), `GPTOSS_BG_REARM=0` / `INK_BG_REARM=0` / `GLIMMER_BG_REARM=0` (no host copy behind each reply); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. `M5_KV`, `M5_KV_RAM_TOKENS`, `QE_RESERVE_GB` (the engine's): pool warning, kept image weights. A model profile may set `prefill_share_min`, `long_share`, `preempt_max`; the flags win. Mistral 5 / Hy4: `QE_VISION_WAIT_S` (600, then 503), `QE_VISION_ONDEMAND` (default `1` on CUDA), `QE_VISION_CARDS`, `QE_VISION_DTYPE`, `QE_VISION_KEEP_S`.
 
 ## Checks before a PR
 
 - No model needed: `tests/test_toolcall_parse.py`, `tests/test_parser_chunks.py`, `tests/test_sched.py`,
-  `tests/test_turn_key.py`, `tests/test_reply_ids.py`, `tests/test_prompt_keep.py`, `tests/test_read_ahead.py`, `tests/test_side_effort.py`, `tests/test_loop_guard.py`, `tests/test_content_markers.py`.
+  `tests/test_turn_key.py`, `tests/test_reply_ids.py`, `tests/test_prompt_keep.py`, `tests/test_read_ahead.py`, `tests/test_side_effort.py`, `tests/test_loop_guard.py`, `tests/test_content_markers.py`, `tests/test_hy4_format.py`.
 - Mock engine, no GPU (`QE_MOCK_MODEL=<dir>`: the tokenizer, template and config of a Flash-Next or 27B checkpoint):
-  `tests/test_server_mock.py`, `tests/test_think_budget.py`, `tests/test_tool_choice.py`, `tests/test_logit_bias.py`,
+  `tests/test_server_mock.py`, `tests/test_async_prompt.py`, `tests/test_think_budget.py`, `tests/test_tool_choice.py`, `tests/test_logit_bias.py`,
   `tests/test_toolcall_truncated.py`.
 - Then one real start and one request.
 

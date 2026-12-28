@@ -279,6 +279,12 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/dsv4/CMakeLists.txt AND NOT WIN
   add_subdirectory(src/models/dsv4)
 endif()
 
+# Tencent Hy4-flash engine (hy4_run, libqhy4.so): its own flags (sm_86, no fast math) in its directory scope;
+# not in `all` (`--target hy4_run qhy4`, or src/models/hy4/build.sh -> build_hy4/). Linux only.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/hy4/CMakeLists.txt AND NOT WIN32)
+  add_subdirectory(src/models/hy4)
+endif()
+
 # CPU unit tests (no GPU): ctest. (issue #92) Not here: page_out_unit (needs a path on a real disk file system and
 # src/common/load_safetensors.cpp: run by hand), gptoss_capi_unit (links the gpt-oss C API, built by src/models/gptoss/build.sh, not CMake)
 enable_testing()
@@ -468,6 +474,25 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py AND NOT WIN3
     foreach(t mistral5_events mistral5_events_2c mistral5_events_4c mistral5_ng_arms mistral5_cards_lib)
       add_custom_target(${t})   # nothing to build, but CONTRIBUTING.md and the Docker test stage build every ctest name as a target
     endforeach()
+  endif()
+endif()
+
+# Hy4-flash synthetic CPU topology + INT16/FP32 lane parity + objdump baseline ISA gate (no GPU required)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_topo_unit.cpp AND
+   EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/hy4/tier_lane.cpp AND NOT WIN32)
+  find_package(Threads REQUIRED)
+  add_executable(hy4_topo_unit tests/hy4_topo_unit.cpp src/models/hy4/tier_lane.cpp)
+  target_include_directories(hy4_topo_unit PRIVATE src)
+  target_compile_options(hy4_topo_unit PRIVATE -O3 -mtune=generic)
+  target_link_libraries(hy4_topo_unit PRIVATE Threads::Threads)
+  add_test(NAME hy4_topo_unit COMMAND hy4_topo_unit)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hy4_isa.py)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+      add_test(NAME hy4_isa_audit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hy4_isa.py
+               --build-dir ${CMAKE_BINARY_DIR})
+      add_custom_target(hy4_isa_audit DEPENDS hy4_topo_unit)
+    endif()
   endif()
 endif()
 

@@ -68,6 +68,8 @@ HANG_PREFILL_TPS = max(1.0, env_float("QE_HANG_PREFILL_TPS", 250.0))
 
 
 QE_HANG_DIAG_S = env_float("QE_HANG_DIAG_S", 30.0)  # hang monitor: time for the diagnostics before the hard exit
+# Opt-in forced worker-thread offload for all text prompt() calls (complements v2.7.0's QE_PROMPT_THREAD / history.MUCH_NEW).
+ASYNC_PROMPT = env_int("QE_ASYNC_PROMPT", 0) != 0
 
 
 PROMPTS_KEPT = 24  # prompts kept whole (Generator.encode): the next turn of a conversation starts with one of them
@@ -217,17 +219,20 @@ class Generator:
         self.gen_turns = collections.OrderedDict()  # see remember_turn
         self.replies = collections.OrderedDict()  # formats with seg_cut: hash of a prompt (Ids.at) -> its replies, the latest last
         self.gen_turn_tokens = 0
-        self.im_start = self.tok.token_to_id("<|im_start|>")
+        self.im_start = (self.tok.token_to_id("<｜hy_start:opensource｜>") if getattr(prof, "is_hy4", False)
+                         else self.tok.token_to_id("<|im_start|>"))
         # image rows in the grammar lookup history (grammar.TokenLookup): the pad, as in the engines' own lookup;
         # a tokenizer without it has no image prompts, eos is then only a valid placeholder
-        self.image_pad = self.tok.token_to_id("<|image_pad|>")
+        self.image_pad = (self.tok.token_to_id("<｜hy_image▁pad:opensource｜>") if getattr(prof, "is_hy4", False)
+                          else self.tok.token_to_id("<|image_pad|>"))
         if self.image_pad is None:
             self.image_pad = min(prof.eos_ids) if prof.eos_ids else 0
         self.im_end_nl = self.tok.encode("<|im_end|>\n", add_special_tokens=False).ids
         # loop guard (server/loop_guard.py): the repeated reply's tokens seed the penalty, without special tokens
         # (ids from <|endoftext|> on) and whitespace-only pieces
         self.asst_ids = self.tok.encode("assistant\n", add_special_tokens=False).ids
-        self.im_end = self.tok.token_to_id("<|im_end|>")
+        self.im_end = (self.tok.token_to_id("<｜hy_end:opensource｜>") if getattr(prof, "is_hy4", False)
+                       else self.tok.token_to_id("<|im_end|>"))
         self.turn_end = self.tok.token_to_id(fmt.TURN_END)  # the end token only the model writes (Job.model_ended)
         self.special_min = self.tok.token_to_id("<|endoftext|>") or 1 << 30
         wsch = set("ĠĊĉčĀ \t\n")  # byte-level BPE spellings of whitespace
@@ -259,9 +264,11 @@ class Generator:
         if args.vision and not prof.is_glimmer:  # before the engine, so that its KV cache planning sees the memory used
             if getattr(prof, "is_mistral5", False):  # [m5-vision] Pixtral-form encoder, on demand (features/vision_mistral.py)
                 from features.vision_mistral import MistralVision as VisionEncoder
+            elif getattr(prof, "is_hy4", False):
+                from features.vision_hy4 import Hy4VisionEncoder as VisionEncoder
             else:
                 from features.vision import VisionEncoder
-            dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
+            dev = args.vision_device or ("cpu" if getattr(prof, "is_hy4", False) else f"cuda:{len(args.devices.split(',')) - 1}")
             t0 = time.time()
             self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
             self.vision_lock = threading.Lock()
@@ -332,7 +339,9 @@ class Generator:
             self.vision.borrow = lambda nbytes: (eng.vram_lend(vdev, nbytes) or 0) >= nbytes
             self.vision.release = lambda: eng.vram_lend(vdev, 0)
             self.vision.reclaim = self.vision.reserve = None
-            print(f"vision encoder: Mistral 5, device memory borrowed from free pages of the KV pool on cuda:{vdev} per image "
+            vtag = "Hy4-flash" if getattr(self.profile, "is_hy4", False) else "Mistral 5"
+            vpool = "dpool VMM tail" if getattr(self.profile, "is_hy4", False) else "free pages of the KV pool"
+            print(f"vision encoder: {vtag}, device memory borrowed from {vpool} on cuda:{vdev} per image "
                   f"(QE_VISION_WAIT_S {self.vision.wait_s:.0f} s at most)", flush=True)
         if args.vision and prof.is_glimmer:  # [gl15-srv-img] the tower runs in the engine
             try:
@@ -697,7 +706,7 @@ class Generator:
                 video.LEFT.reset(token)
                 video.COUNTS.reset(only)
                 w.cancel()
-        if history.THREAD and history.new_text(messages) > history.MUCH_NEW:
+        if ASYNC_PROMPT or (history.THREAD and history.new_text(messages) > history.MUCH_NEW):
             return await asyncio.get_running_loop().run_in_executor(self.readers, partial(self.prompt, messages, *a, **k))
         return self.prompt(messages, *a, **k)
 
@@ -819,6 +828,8 @@ class Generator:
             end = formats.of_profile(self.profile).system_end(self.tok, ids)
             if end is not None:
                 ids.hint = end
+            if getattr(self.profile, "is_hy4", False) and (self.args.tier_reset or self.args.no_prefix_share):
+                ids.hint = 0
             if self.profile.is_glm:
                 ids.hint = 0  # (encode()'s Qwen rule would match a literal "<|im_start|>user" inside the text)
                 # GLM: one segment (no <|im_start|>); the end of the system part = the first <|user|> token (round 18: the
@@ -1163,12 +1174,12 @@ class Generator:
         """Called by encode() with seg_lock held. Much new text (a file, a conversation that comes for the first time) is tokenized
         with the lock let go: the scheduler takes it at the end of every reply, and all replies would wait. All pieces in one batch,
         on several cores and without the GIL (text_ids)."""
-        if not history.THREAD or sum(map(len, parts)) < LONG_TEXT or not hasattr(self.tok, "encode_batch_fast"):
+        if (not ASYNC_PROMPT and (not history.THREAD or sum(map(len, parts)) < LONG_TEXT)) or not hasattr(self.tok, "encode_batch_fast"):
             return
         new = [s for s in dict.fromkeys(parts) if s and s not in self.seg_cache]
         if self.gen_turns:  # (encode() takes the model's own tokens for its replies: the tokenizer's must not stand in seg_cache in front of them)
             new = [s for s in new if not s.startswith("<|im_start|>assistant") or turn_key(mk.restore(s) if mk is not None and SENT in s else s) not in self.gen_turns]
-        if sum(map(len, new)) < LONG_TEXT:
+        if not new or (not ASYNC_PROMPT and sum(map(len, new)) < LONG_TEXT):
             return
         self.seg_lock.release()
         try:

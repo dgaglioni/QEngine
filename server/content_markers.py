@@ -210,9 +210,11 @@ class Markers:
                 self.tok_json = None
             return self._plain
 
-    def encode_segment(self, seg):
+    def encode_segment(self, seg, release_gil=False):
         """Ids of a rendered segment that holds sentinels: the template's markers as their tokens, the
-        rest (content with its markers restored) as plain text."""
+        rest (content with its markers restored) as plain text via text_ids() (which uses
+        encode_batch_fast to release the GIL)."""
+        _ = release_gil
         ids = []
         plain = None
         for k, piece in enumerate(self.atoms_rx.split(seg)):

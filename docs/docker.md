@@ -4,8 +4,8 @@ Back to the [README](../README.md). For a first start, see the [Quick start](../
 
 Requirements on the host: an NVIDIA driver with CUDA 13.1 support and the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/). One image serves all
-models; it picks the engine from the model's `config.json` (DeepSeek-V4.1-Flash: from the GGUF files; Mistral 5 Nano:
-from `params.json` and `tekken.json`).
+models; it picks the engine from the model's `config.json` (DeepSeek-V4.1-Flash: from the GGUF files; Mistral 5 Nano
+and Mistral 5 Flash: from `params.json` and `tekken.json`).
 
 <a id="run-it"></a>
 ## Running the server
@@ -39,8 +39,13 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
 - Port 8080: the API. Port 9393: monitoring dashboard, `/api/stats`, Prometheus `/metrics`.
 - `--disk-cache` needs a directory the container can write and that outlives it. Mount one, e.g.
   `-v /path/to/kv-cache:/kv-cache`, and add `--disk-cache /kv-cache` after the image name.
-- DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B, Inkling-2-Mini, Mistral 5 Nano and Muse Glimmer 1.5: the mount and the settings are
-  under "Docker" on each model page. The DSV4, GLM, gpt-oss and Inkling engines add cuBLAS to the image.
+- DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B, Inkling-2-Mini, Tencent Hy4 / Hy4.1-Flash, Mistral 5 Nano,
+  Mistral 5 Flash and Muse Glimmer 1.5: the mount and the settings are under "Docker" on each model page. The DSV4,
+  GLM, gpt-oss, Inkling, Hy4 and Mistral 5 Flash engines add cuBLAS to the image. For fork engines built from this
+  repository (Qwen3.8-Flash-Next W8A16, Hy4 / Hy4.1-Flash and Mistral 5 Flash), build the image locally with
+  `docker build -t qengine .`.
+- Multi-socket NUMA hosts running Hy4 / Hy4.1-Flash or Mistral 5 Flash: add `--cap-add=SYS_NICE` so automatic
+  `mbind(MPOL_INTERLEAVE)` succeeds inside Docker's default seccomp profile.
 - Mistral 5 Nano has a build for each number of cards, one to four, and the image carries all of them. The server takes the one for the
   number of cards it gets, e.g. `-e QE_GPUS=0` for [one card](models/mistral-5-nano.md#one-card).
 - DeepSeek-V4.1-Flash reads faster with io_uring, which Docker's default seccomp profile blocks: see
@@ -103,8 +108,9 @@ Earlier releases stay available under their version tags. Each tag below also ex
 ## Compose
 
 `QE_MODELS_DIR=/path/to/models docker compose up -d` (see `docker-compose.yml`). It builds the image
-from this checkout (it does not pull `ghcr.io/bpx03/qengine`) and serves the 27B; for Flash-Next add
-`QE_MODEL: /app/models/Qwen3.8-Flash-Next-QE-INT4` under `environment:`. It passes `QE_GPUS` and `QE_DEVICES`
+from this checkout (it does not pull `ghcr.io/bpx03/qengine`) and serves the 27B by default; pass
+`QE_MODEL=/app/models/<model-dir>` (e.g. `QE_MODEL=/app/models/NemoChonk-Flash-422B-A24B-Preview` or
+`QE_MODEL=/app/models/Hy4.1-Flash-W8A16`) in your shell or under `environment:`. It passes `QE_GPUS` and `QE_DEVICES`
 from your shell (`QE_DEVICES=0,2 docker compose up -d`); with neither set it uses every GPU, as `docker run` does.
 Unlike the `docker run` line above, it publishes the API on **all interfaces** (`QE_HOST_PORT`, default 8080) and the monitoring on 127.0.0.1
 (`QE_METRICS_HOST_PORT`, 9393). The server has no API keys, so anyone who can reach that port can use it: set

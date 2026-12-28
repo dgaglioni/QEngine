@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
-# QEngine: one inference server image for Qwen3.8-27B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash,
-# gpt-oss-120B, Inkling-2-Mini, Mistral 5 Nano and Muse Glimmer 1.5 (tuned on 3x RTX 3090). The 27B, Flash-Next, GLM, Mistral 5 and Glimmer engines carry GPU code (SASS)
-# for sm_86 (RTX 3000 series, tuned on the 3090), sm_89 (RTX 4000) and sm_120 (RTX 5000): see CUDA_ARCHS below; the DSV4,
-# gpt-oss and Inkling engines sm_86.
+# QEngine: one inference server image for Qwen3.8-27B, Qwen3.8-Flash-Next (including W8A16), DeepSeek-V4.1-Flash,
+# GLM-5.3-Flash, gpt-oss-120B, Inkling-2-Mini, Tencent Hy4/Hy4.1-Flash, Mistral 5 Nano, Mistral 5 Flash and Muse Glimmer 1.5.
+# The 27B, Flash-Next, GLM, Hy4, Mistral 5 Nano/Flash and Glimmer engines carry GPU code (SASS) for sm_86 (RTX 3000 series),
+# sm_89 (RTX 4000) and sm_120 (RTX 5000): see CUDA_ARCHS below; the DSV4, gpt-oss and Inkling engines sm_86.
 # The model is NOT baked in: mount it and point QE_MODEL at it (default /app/models/Qwen3.8-27B-INT4; see
 # docker-compose.yml and the README); the engine is picked from the model's config.json (DSV4: from the GGUF files;
-# Mistral 5 Nano: params.json + tekken.json).
+# Mistral 5 Nano / Mistral 5 Flash: params.json + tekken.json).
 #
 #   docker build -t qengine .                       # with vision (torch, ~+4 GB)
 #   docker build -t qengine --build-arg VISION=0 .  # no torch: text, and images and videos on Muse Glimmer 1.5
@@ -121,11 +121,14 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/mistral5o
          && cp /src/build_mistral5_4/libqmistral5.so /src/mistral5out4/; \
        fi \
     && ccache -s
-# Mistral 5 Flash engine (libqm5flash.so; src/models/mistral5_flash/build.sh, portable baseline x86-64 + multi-arch SASS+PTX)
+# Mistral 5 Flash engine (libqm5flash.so + m5flash_run, distro GCC 13, multi-arch CUDA_ARCHS + PTX):
+# built when the source tree has it; lands in /src/m5flashout (empty otherwise) so runtime can copy either way.
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/m5flashout \
-    && if [ -f src/models/mistral5_flash/build.sh ]; then \
-         PATH=/opt/ccache/bin:$PATH CXX=g++ CUDA_ARCH="${CUDA_ARCHS}" OUT=/src/build_mistral5_flash bash src/models/mistral5_flash/build.sh \
-         && cp /src/build_mistral5_flash/libqm5flash.so /src/m5flashout/; \
+    && if [ -f src/models/mistral5_flash/CMakeLists.txt ]; then \
+         cmake --build build --target qm5flash m5flash_run && cp /src/build/libqm5flash.so /src/build/m5flash_run /src/m5flashout/; \
+       elif [ -f src/models/mistral5_flash/build.sh ]; then \
+         PATH=/opt/ccache/bin:$PATH CU=/usr/local/cuda CXX=g++ CUDA_ARCH="${CUDA_ARCHS}" CPU_TUNE="${CPU_TUNE}" OUT=/src/build_mistral5_flash bash src/models/mistral5_flash/build.sh \
+         && cp /src/build_mistral5_flash/libqm5flash.so /src/build_mistral5_flash/m5flash_run /src/m5flashout/; \
        fi \
     && ccache -s
 # Muse Glimmer 1.5 engine (libqglimmer.so; src/models/glimmer/build.sh with the distro GCC 13, code for CUDA_ARCHS, links only
@@ -309,8 +312,8 @@ except ImportError:
     sys.exit(1)
 sys.exit(0 if dsv4_gguf.is_dsv4_dir(sys.argv[1]) else 1)' "$1" 2>/dev/null
 }
-# Mistral 5 Nano: the vendor's layout has params.json + tekken.json and no config.json (server/model_profile.py
-# is_mistral5_dir)
+# Mistral 5 Nano / Mistral 5 Flash: the vendor's layout has params.json + tekken.json and no config.json
+# (server/model_profile.py is_mistral5_dir)
 if [ ! -f "$MODEL/config.json" ] && ! is_dsv4 "$MODEL" && ! { [ -f "$MODEL/params.json" ] && [ -f "$MODEL/tekken.json" ]; }; then
   echo "model not found at $MODEL: mount it (-v /path/to/models:/app/models:ro)" >&2
   exit 1

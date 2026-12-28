@@ -19,6 +19,7 @@ services:
     security_opt:
       - label=disable    # SELinux hosts (Fedora/RHEL): read the bind-mounted model without relabelling it
     environment:
+      QE_MODEL: "${QE_MODEL:-}"       # model dir under /app/models (empty: /app/models/Qwen3.8-27B-INT4)
       QE_GPUS: "${QE_GPUS:-}"         # GPU ids to use, e.g. "0,2" for two GPUs; empty: every GPU (Inkling-2-Mini: one)
       QE_DEVICES: "${QE_DEVICES:-}"   # the same; wins over QE_GPUS when set
       QE_PORT: "8080"
@@ -31,6 +32,7 @@ services:
     volumes:
       - "${QE_MODELS_DIR:-./models}:/app/models:ro"
       - qengine-cache:/root/.cache/qengine
+      # - "${QE_KV_CACHE_DIR:-./kv-cache}:/kv-cache"       # persistent disk KV cache (add --disk-cache /kv-cache to QE_EXTRA_ARGS)
       # - "${QE_VECTORS_DIR:-./vectors-user}:/vectors:ro"   # your steering vectors (*.gguf + .json), pick with QE_STEERING=<name>
 
 volumes:

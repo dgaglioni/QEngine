@@ -31,6 +31,8 @@ QEngine runs large language models on your own NVIDIA cards (RTX 3000, 4000 and 
 - **Two 24 GB cards:** [Qwen3.8-27B](docs/models/qwen3.8-27b.md) and [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md)
 - **Three 24 GB cards:** [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md), [GLM-5.3-Flash](docs/models/glm-5.3-flash.md)
   and [gpt-oss-120B](docs/models/gpt-oss-120b.md)
+- **Three to four 24 GB cards (or 1–12 GPUs):** [Tencent Hy4 / Hy4.1-Flash](docs/models/hy4-flash.md) and
+  [Mistral 5 Flash](docs/models/mistral-5-flash.md) (Linux, local Docker or source build)
 
 Speeds, memory and download sizes are under [Supported models](#supported-models).
 
@@ -232,8 +234,9 @@ The most common settings:
 | **Multiple GPUs** | | |
 | Transfer path between cards | `QE_COMM=p2p`, `ce` (copy engine) or `host` | chosen at startup |
 
-`QE_KV_BITS` and the disk cache apply to the Qwen models only, `QE_COMM`, the display reserve and `--vision 1` to the
-Qwen models and Mistral 5 Nano. On Muse Glimmer 1.5, `GLIMMER_POOL_GB` limits the card memory for conversations. A setting
+`QE_KV_BITS` applies to the Qwen models only, `--disk-cache` to the Qwen models, Hy4 / Hy4.1-Flash and Mistral 5 Flash,
+and `QE_COMM`, the display reserve and `--vision 1` to the Qwen models and Mistral 5 Nano (with `--vision 1` also on
+Hy4 / Hy4.1-Flash and Mistral 5 Flash). On Muse Glimmer 1.5, `GLIMMER_POOL_GB` limits the card memory for conversations. A setting
 the loaded model does not support is reported in the log and ignored. If `QE_MAX_SEQS` is too high for the model or
 the card, the server uses a number that fits and logs a warning. The `[server] ready` line shows the context and the
 number of conversations in use.
@@ -286,8 +289,9 @@ front.
 
 ### Image input
 
-Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next, Mistral 5 Nano and Mistral 5 Flash accept images. With Docker, use the image
-`ghcr.io/bpx03/qengine:vision` and add `--vision 1` at the end of the command. From source, add `--vision 1`. On
+Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next, Hy4 / Hy4.1-Flash, Mistral 5 Nano and Mistral 5 Flash accept images.
+With Docker, use the image `ghcr.io/bpx03/qengine:vision` (or build locally with `docker build -t qengine .` for Hy4
+and Mistral 5 Flash) and add `--vision 1` at the end of the command. From source, add `--vision 1`. On
 Windows, PyTorch has to be [installed separately](docs/windows.md#images). Muse Glimmer 1.5 accepts images too and needs
 none of this: image input is on, in every Docker image and on Windows.
 
@@ -324,8 +328,10 @@ long documents with these models, start a separate server. See
 
 ### Keep conversations across restarts
 
-Idle conversations are kept in RAM and are lost when the server stops. The Qwen models can also store them on disk.
-With Docker, add `-v "$PWD/kv-cache:/kv-cache"` before the image name and `--disk-cache /kv-cache` at the end. From
+Idle conversations are kept in RAM and are lost when the server stops. The Qwen models, Hy4 / Hy4.1-Flash and Mistral 5
+Flash can also store them on disk.
+With Docker, add `-v "$PWD/kv-cache:/kv-cache"` before the image name and `--disk-cache /kv-cache` at the end (add
+`--disk-replies-mb 64` to also persist generated reply token IDs across restarts). From
 source, add `--disk-cache DIR`. The cache uses up to 200 GB; `--disk-cache-gb` sets another limit. See [Disk
 cache](docs/advanced.md#disk-cache).
 

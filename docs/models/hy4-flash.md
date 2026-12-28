@@ -64,21 +64,23 @@ Hy4 / Hy4.1 shards routed MoE experts across `NGRP = 12` 128-wide intermediate g
 ## Quickstart (Docker)
 
 ```bash
-docker build --build-arg CUDA_ARCHS=86 --build-arg VISION=1 -t qengine-hy4 .
+docker build --build-arg CUDA_ARCHS=86 --build-arg VISION=1 --build-arg REVISION=$(git rev-parse HEAD) -t qengine .
 
 # Hy4.1-Flash-W8A16 (BF16 Engram; use --engram-ram 0 on <384 GB RAM hosts, or use Hy4.1-Flash-W8A16-EngramINT8 with --engram-ram 1 on 256 GB RAM)
 docker run -d --name qengine-hy41 \
   --gpus all --ipc=host --ulimit memlock=-1 --restart unless-stopped \
-  -p 8000:8080 -p 9393:9393 \
-  -v /path/to/models:/opt/models:ro \
-  -v /root/.cache/qengine:/root/.cache/qengine \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:9393:9393 \
+  -v "$PWD/models:/app/models:ro" \
+  -v "$PWD/kv-cache:/kv-cache" \
+  -v qengine-cache:/root/.cache/qengine \
   -e QE_GPUS=0,1,2,3 \
-  -e QE_MODEL=/opt/models/Hy4.1-Flash-W8A16 \
+  -e QE_MODEL=/app/models/Hy4.1-Flash-W8A16 \
   -e HY4_KV=ram \
   -e HY4_KV_RAM_TOKENS=4M \
   -e HY4_STATS=1 \
-  -e QE_EXTRA_ARGS="--served-name hy4.1-flash-w8a16 --max-ctx 1M --think 1 --reasoning-effort high --thinking-budget 0 --disk-cache /root/.cache/qengine/hy41-w8 --disk-cache-gb 200 --persist-idle 120 --preempt-max 16384 --vision 1 --max-image-pixels 8400000 --engram-ram 1" \
-  qengine-hy4
+  qengine --served-name hy4.1-flash-w8a16 --max-ctx 1M --think 1 --reasoning-effort high --thinking-budget 0 \
+  --disk-cache /kv-cache --disk-cache-gb 200 --persist-idle 120 --preempt-max 16384 \
+  --vision 1 --max-image-pixels 8400000 --engram-ram 1
 ```
 
 *(For dual-socket NUMA servers in Docker, add `--cap-add=SYS_NICE` so automatic `mbind(MPOL_INTERLEAVE)` succeeds without warning.)*

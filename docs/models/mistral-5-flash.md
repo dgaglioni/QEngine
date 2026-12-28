@@ -43,20 +43,56 @@ FFNs, 1-layer MoE MTP drafter, 30-layer Pixtral vision encoder, and a native **1
 - **GPU P2P is optional:** Probed automatically at startup; falls back cleanly to host-RAM collectives without P2P
   (`M5_NOP2P=1` forces host-RAM).
 
-## Build and start
+## Docker
+
+Standard QEngine Docker layout (see [Docker](../docker.md)): build once from this repository with PyTorch enabled
+(default `VISION=1`), download the official checkpoint into `./models/NemoChonk-Flash-422B-A24B-Preview`, and start
+with the standard `qengine-entrypoint`:
 
 ```bash
 # Download official checkpoint (240.5 GiB, no conversion needed)
 hf download mistralai/NemoChonk-Flash-422B-A24B-Preview --local-dir models/NemoChonk-Flash-422B-A24B-Preview
 
+# Build the QEngine image (add --build-arg CUDA_ARCHS=86 for RTX 3090 only, or --build-arg VISION=0 for text-only)
+docker build -t qengine --build-arg REVISION=$(git rev-parse HEAD) .
+
+# Run with standard QEngine mounts, lazy 0-VRAM vision, and persistent NVMe disk cache
+docker run -d --name qengine --restart unless-stopped \
+  --gpus all --ipc=host --ulimit memlock=-1 \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:9393:9393 \
+  -v "$PWD/models:/app/models:ro" \
+  -v "$PWD/kv-cache:/kv-cache" \
+  -v qengine-cache:/root/.cache/qengine \
+  -e QE_MODEL=/app/models/NemoChonk-Flash-422B-A24B-Preview \
+  qengine --vision 1 --archive-gib 32 \
+  --disk-cache /kv-cache --disk-cache-gb 200 --disk-replies-mb 64 --persist-idle 15
+```
+
+- Or with Docker Compose (`docker-compose.yml`):
+  ```bash
+  QE_MODELS_DIR="$PWD/models" \
+  QE_MODEL=/app/models/NemoChonk-Flash-422B-A24B-Preview \
+  QE_EXTRA_ARGS="--vision 1 --archive-gib 32" \
+  docker compose up -d
+  ```
+- Omit `--disk-cache ...` (and its `-v "$PWD/kv-cache:/kv-cache"` mount) if you only want in-RAM conversation archiving.
+  `--disk-replies-mb` is off by default (`0`); passing e.g. `64` asynchronously persists generated reply token IDs so
+  multi-turn conversations reproduce exact BPE splits and hit `.m5k` disk archives after a restart.
+- Pass `-e QE_GPUS=0,1,2` (or `QE_DEVICES`) to pick specific cards; for multi-socket NUMA servers add
+  `--cap-add=SYS_NICE` so automatic `mbind(MPOL_INTERLEAVE)` succeeds without warning. On SELinux hosts add
+  `--security-opt label=disable`.
+
+## Build and start from source
+
+```bash
 # Build portable library + CLI (override CUDA_ARCH="80;86;89;90", CPU_TUNE=generic, CXX, CU, OUT as needed)
 bash src/models/mistral5_flash/build.sh
 # Or via CMake:
 cmake -B build -G Ninja && cmake --build build --target m5flash_run qm5flash
 
 # Start unified QEngine server (OpenAI + Anthropic + :9393 dashboard + lazy vision + RAM/NVMe archive)
-server/run.sh 8080 --model models/NemoChonk-Flash-422B-A24B-Preview \
-  --vision 1 --archive-gib 32 --disk-cache /path/to/kvcache --disk-cache-gb 200 --persist-idle 15
+server/run.sh 8080 --model "$PWD/models/NemoChonk-Flash-422B-A24B-Preview" \
+  --vision 1 --archive-gib 32 --disk-cache "$PWD/kv-cache" --disk-cache-gb 200 --disk-replies-mb 64 --persist-idle 15
 ```
 
 ## Measured performance (4× RTX 3090, no P2P, EPYC 16C/32T DDR4)

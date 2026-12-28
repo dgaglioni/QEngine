@@ -49,7 +49,11 @@ foreach(_a IN LISTS _m5f_archs)
 endforeach()
 
 if(NOT DEFINED M5F_CPU_TUNE OR "${M5F_CPU_TUNE}" STREQUAL "")
-  set(M5F_CPU_TUNE "generic")
+  if(DEFINED QE_CPU_TUNE AND NOT "${QE_CPU_TUNE}" STREQUAL "")
+    set(M5F_CPU_TUNE "${QE_CPU_TUNE}")
+  else()
+    set(M5F_CPU_TUNE "generic")
+  endif()
 endif()
 message(STATUS "QEngine: Mistral 5 Flash CUDA archs: ${_m5f_archs} (SASS+PTX), CPU_TUNE=${M5F_CPU_TUNE}")
 

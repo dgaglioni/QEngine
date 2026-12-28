@@ -1190,6 +1190,7 @@ one server per directory (a second one runs without the cache and says so).
 | variable | default | what it does |
 |---|---|---|
 | `FLASH_DISK_CACHE`, `FLASH_DISK_CACHE_GB`, `FLASH_DISK_EAGER` | unset, `200`, `0` | the engine's form of the server flags: the server sets them from `--disk-cache DIR`, `--disk-cache-gb` and `--disk-eager` (`1`) and removes a `FLASH_DISK_CACHE` / `FLASH_DISK_EAGER` set by hand, so use the flags |
+| `--disk-replies-mb` / `QE_DISK_REPLIES_MB` | `0` (off) | opt-in with `--disk-cache` (Qwen, Hy4 / Hy4.1-Flash, Mistral 5 Flash): max MB of generated reply token IDs asynchronously persisted to `DIR/.qe_replies_<hash>.bin` off the scheduler thread (with a clean shutdown flush), so restarts reproduce the model's exact non-canonical BPE splits and hit persisted disk KV archives |
 | `FLASH_DISK_MIN_TOKENS` | `2048` | shorter conversations are not written |
 | `FLASH_DISK_MIN_S` | `60` | at most one file per conversation per this many seconds when it leaves VRAM |
 | `FLASH_DISK_LOAD_S` | `30` | how long a prompt waits for its file before it prefills |

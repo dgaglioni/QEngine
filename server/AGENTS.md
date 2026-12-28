@@ -28,7 +28,7 @@ Per-model facts (family, library, defaults, which switches apply): `model_profil
 | `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision_input`, `vision`, `vision_mistral*`, `vision_glimmer` (the tower is in the engine), `vision_hy4` (Hy4 SigLIP2 images), `video`, `image_*`, `steering` |
 | `engine.py`, `qe_capi.h`, `engine_stats.py` | ctypes wrapper; the C API contract; statistics line |
 | `model_profile.py`, `qe_env.py` | per-model defaults and knob table; env helpers |
-| `dsv4_*.py`, `hy4_engine.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: older, `QE_DSV4_LEGACY=1`); Hy4-flash virtual-slot adapter (`hy4_engine.py`) |
+| `dsv4_*.py`, `hy4_engine.py`, `m5flash_engine.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: older, `QE_DSV4_LEGACY=1`); Hy4-flash (`hy4_engine.py`) and Mistral 5 Flash (`m5flash_engine.py`) virtual-slot adapters |
 | `agents.py`, `content_markers.py`, `logtee.py` | agent-thread detection; template markers in message content stay text; rotated log file |
 | `assets.py`, `dflash_fetch.py`, `lsa_map.py` | 27B downloads: MTP head and draft ranking; DFlash2 drafter; LSA index map |
 | `metrics.py`, `qetop.py`, `dashboard.html`, `templates/` | monitoring port, terminal monitor, web dashboard; chat template |
@@ -56,7 +56,7 @@ Command line: `python3 server/app.py --help`. User settings: `docs/advanced.md`,
 ## Checks before a PR
 
 - No model needed: `tests/test_toolcall_parse.py`, `tests/test_parser_chunks.py`, `tests/test_sched.py`,
-  `tests/test_turn_key.py`, `tests/test_reply_ids.py`, `tests/test_prompt_keep.py`, `tests/test_read_ahead.py`, `tests/test_side_effort.py`, `tests/test_loop_guard.py`, `tests/test_content_markers.py`, `tests/test_hy4_format.py`.
+  `tests/test_turn_key.py`, `tests/test_reply_ids.py`, `tests/test_prompt_keep.py`, `tests/test_read_ahead.py`, `tests/test_side_effort.py`, `tests/test_loop_guard.py`, `tests/test_content_markers.py`, `tests/test_hy4_format.py`, `tests/test_mistral5_flash_profile.py`.
 - Mock engine, no GPU (`QE_MOCK_MODEL=<dir>`: the tokenizer, template and config of a Flash-Next or 27B checkpoint):
   `tests/test_server_mock.py`, `tests/test_async_prompt.py`, `tests/test_think_budget.py`, `tests/test_tool_choice.py`, `tests/test_logit_bias.py`,
   `tests/test_toolcall_truncated.py`.

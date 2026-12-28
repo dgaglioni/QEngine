@@ -122,12 +122,32 @@ def resolve_model_args(args):
             args.engine_lib = os.environ.get("QE_HY4_LIB") or os.path.join(ROOT, d["lib"])
         if args.stats_file == STATS_DEFAULT:
             args.stats_file = d["stats_file"]
+    elif prof.family == "mistral5-flash":
+        if args.prefill_chunk is None:
+            args.prefill_chunk = d["prefill_chunk"]
+        if not args.engine_lib:
+            lib = os.environ.get("QE_M5FLASH_LIB") or os.path.join(ROOT, d["lib"])
+            if not os.path.exists(lib):
+                sys.exit(f"Mistral 5 Flash engine library not built: {lib} is missing "
+                         f"(run bash src/models/mistral5_flash/build.sh)")
+            args.engine_lib = lib
+        if args.stats_file == STATS_DEFAULT:
+            args.stats_file = d["stats_file"]
     args.ink_lines = []
     if d.get("max_ctx") in ("model", "cap"):  # [ink-ctx-cap] Inkling: the model's limit (capped at the KV pool); cap: only a larger --max-ctx is cut to it
         mx = model_ctx_limit(prof.max_position)
+        hard = d.get("max_ctx_hard")  # optional profile ceiling for explicit --max-ctx above trained max_position_embeddings
         if d["max_ctx"] == "model" and not getattr(args, "max_ctx_given", True):
             args.max_ctx = mx or args.max_ctx
             args.max_ctx_model = True  # (review L1: the start-up context line says nothing is "lowered")
+        elif hard and mx and args.max_ctx > mx:
+            if args.max_ctx > hard:
+                args.ink_lines.append(f"[settings] --max-ctx {args.max_ctx:,} is above the {MODEL_NAMES[prof.family]} engine cap: "
+                                      f"capped at {hard:,} tokens")
+                args.max_ctx = hard
+            else:
+                args.ink_lines.append(f"[settings] --max-ctx {args.max_ctx:,} exceeds {MODEL_NAMES[prof.family]} trained "
+                                      f"max_position_embeddings ({mx:,}): allowed up to {hard:,}")
         elif mx and args.max_ctx > mx:  # (review L2)
             args.ink_lines.append(f"[settings] --max-ctx {args.max_ctx} is above what {MODEL_NAMES[prof.family]} serves: "
                                   f"capped at its {mx:,} tokens (and the KV pool)")
@@ -298,6 +318,15 @@ def hy4_flags(ap):
                    help="HY4: DFly2 / DFly2.1 confidence-head survival threshold (0 = always verify all drafts; default 0.45)")
 
 
+def m5flash_flags(ap):
+    """Mistral 5 Flash engine flags (ignored by other models; shared --kv-ram/--cpu-lane/--cpu-threads live below)."""
+    g = ap.add_argument_group("Mistral 5 Flash (NemoChonk-Flash-422B-A24B)")
+    g.add_argument("--no-mtp", action="store_true",
+                   help="Mistral 5 Flash: disable MTP speculative decoding")
+    g.add_argument("--mtp-tau", type=float, default=0.0,
+                   help="Mistral 5 Flash: MTP confidence threshold (0 = adaptive M5_DF_OPT)")
+
+
 def given_flags(ap, argv=None):
     """{dest: value} of the flags given on the command line (argparse's own parse with every default suppressed, so
     abbreviations and --x=v count as argparse reads them)."""
@@ -318,6 +347,7 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     dsv4_flags(ap)
     hy4_flags(ap)
+    m5flash_flags(ap)
     ap.add_argument("--model", default=os.path.join(ROOT, "models/Qwen3.8-27B-INT4"))
     default_tmpl = os.path.join(ROOT, "server/templates/qwen38_syssafe.jinja")
     ap.add_argument("--template", default=default_tmpl if os.path.exists(default_tmpl) else None,
@@ -528,6 +558,10 @@ def parse_args(argv=None):
     ap.add_argument("--stats-file", default=STATS_DEFAULT,
                     help="all-time monitoring totals (dashboard)")
     ap.add_argument("--disk-cache-gb", type=float, default=200)
+    ap.add_argument("--disk-replies-mb", type=float, default=env_float("QE_DISK_REPLIES_MB", 0.0),
+                    help="with --disk-cache: max MB of generated reply token IDs persisted asynchronously to disk so "
+                         "restarts reproduce exact BPE splits and hit disk KV archives (0 = off, default; "
+                         "e.g. 64 for 64 MB; env QE_DISK_REPLIES_MB)")
     ap.add_argument("--persist-idle", type=float, default=120,
                     help="seconds idle before live conversations are saved to the disk cache")
     ap.add_argument("--disk-eager", action="store_true",
@@ -544,7 +578,7 @@ def parse_args(argv=None):
     ap.add_argument("--engram-ram", type=int, choices=[0, 1], default=None,
                     help="Flash-Next / Hy4 n-gram / Engram table placement: 1 = pin in host RAM, 0 = NVMe / page-cache staged")
     ap.add_argument("--kv-ram", choices=["auto", "ram", "vram", "0", "1"], default=None,
-                    help="Flash-Next / Hy4 KV pool placement: ram/1 = host RAM, vram/0 = VRAM, auto = engine default")
+                    help="Flash-Next / Hy4 / Mistral-5-Flash KV pool placement: ram/1 = host RAM, vram/0 = VRAM, auto = engine default")
     ap.add_argument("--kv-ram-tokens", type=ctx_arg, default=None,
                     help="Flash-Next / Hy4 host RAM KV pool token capacity (e.g. 4M; overrides FLASH_KV_RAM_TOKENS / HY4_KV_RAM_TOKENS)")
     ap.add_argument("--pcie-bal", choices=["0", "1"], default=None,
@@ -566,11 +600,11 @@ def parse_args(argv=None):
     ap.add_argument("--kv-ec-restore", choices=["0", "1"], default=None,
                     help="Flash-Next W8A16: immediately restore/reseed streaming-KV EC slots after prefill (overrides FLASH_KV_EC_RESTORE, default 1)")
     ap.add_argument("--cpu-lane", choices=["auto", "0", "1"], default=None,
-                    help="Flash-Next W8A16: hybrid AVX2 CPU cold-expert decode lane (overrides FLASH_CPU_LANE, default auto)")
+                    help="Flash-Next W8A16 / Hy4 / Mistral-5-Flash: hybrid AVX2 CPU cold-expert decode lane (default auto)")
     ap.add_argument("--no-cpu-lane", action="store_true", default=False,
-                    help="Flash-Next W8A16: alias for --cpu-lane 0")
+                    help="Flash-Next W8A16 / Hy4 / Mistral-5-Flash: alias for --cpu-lane 0")
     ap.add_argument("--cpu-threads", type=int, default=None,
-                    help="Flash-Next W8A16: worker threads for CPU cold-expert lane (0 = auto, overrides FLASH_CPU_THREADS)")
+                    help="Flash-Next W8A16 / Hy4 / Mistral-5-Flash: worker threads for CPU cold-expert lane (0 = auto)")
     ap.add_argument("--os-cpus", type=int, default=None,
                     help="Flash-Next W8A16: unpinned OS cores reserved off TP/CPU-lane (auto: 4 if P>=28, 2 if P>=12, else 1; overrides FLASH_OS_CPUS)")
     ap.add_argument("--cpu-isa", choices=["auto", "avx2", "scalar"], default=None,
@@ -613,6 +647,8 @@ def parse_args(argv=None):
         print(f"[env] warning: QE_LOOP_GUARD_TURNS={args.loop_guard_turns} is not 0 (off) or 2 to {loop_guard.WINDOW}, "
               f"using the model's default", file=sys.stderr, flush=True)
         args.loop_guard_turns = None  # (resolve_model_args: the profile's default)
+    if args.disk_replies_mb < 0:
+        ap.error(f"--disk-replies-mb {args.disk_replies_mb}: must be >= 0 (0 = off)")
     if args.logit_bias_file:  # [logit-bias] absolute (replica workers run in another directory: replica.worker_argv)
         args.logit_bias_file = os.path.abspath(os.path.expanduser(args.logit_bias_file))
     if args.main_bonus is not None:  # (review M2: old command lines keep starting)
@@ -689,7 +725,7 @@ def parse_args(argv=None):
     os.environ.pop("HY4_DISK_CACHE", None)
     os.environ.pop("HY4_DISK_EAGER", None)
     os.environ.pop("QE_DISK_EAGER", None)
-    if args.disk_cache and args.disk_eager and not args.profile.is_flash and not args.profile.is_hy4:  # (27B: engine.cpp disk_eager_)
+    if args.disk_cache and args.disk_eager and not args.profile.is_flash and not args.profile.is_hy4 and not args.profile.is_mistral5_flash:  # (27B: engine.cpp disk_eager_)
         os.environ["QE_DISK_EAGER"] = "1"
     if args.disk_cache and args.profile.is_flash:
         os.environ["FLASH_DISK_CACHE"] = args.disk_cache
@@ -703,7 +739,7 @@ def parse_args(argv=None):
             os.environ["HY4_DISK_EAGER"] = "1"
     if args.disk_eager and not args.disk_cache:
         print("[settings] --disk-eager has no effect without --disk-cache DIR", flush=True)
-    elif args.disk_eager and not args.bg_archive and not args.profile.is_hy4:  # (review L3: the copy after a reply is the idle archiver's)
+    elif args.disk_eager and not args.bg_archive and not args.profile.is_hy4 and not args.profile.is_mistral5_flash:  # (review L3: the copy after a reply is the idle archiver's)
         print("[settings] --disk-eager has no effect with --bg-archive 0 (the idle archiver makes the copy it writes)", flush=True)
     if args.profile.is_flash:
         if args.engram_ram is not None:

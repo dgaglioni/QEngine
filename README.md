@@ -164,6 +164,7 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Qwen4-35B-A3B-KF4-DenseINT8-QEng
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB (not RTX 5000), 170 GB free RAM | 344 GB | 96 / 123 |
 | [Tencent Hy4 / Hy4.1-Flash](docs/models/hy4-flash.md) | 2-12 × 24 GB (4 × 24 GB + 192 GB RAM sweet spot) | 227-269 GB | 96 / 123 (4 cards, P2P) |
 | [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB, or [2](docs/models/mistral-5-nano.md#two-cards) × 24 GB, or [1](docs/models/mistral-5-nano.md#one-card) × 24 GB with 64 GB RAM (Linux), or, experimental, [4](docs/models/mistral-5-nano.md#four-cards) × 16 GB; RTX 5000 only seen with 4 cards, RTX 4000 untested | 59 GB | 535 / 671 (2 cards: 333 / 379, 1 card: 151 / 151) |
+| [Mistral 5 Flash](docs/models/mistral-5-flash.md) | 1–12 GPUs (tested on 4 × 24 GB), ~225 GB RAM | 241 GB | 86 / 107 (4 cards, MTP k=3; 1.2K tok/s prefill) |
 
 Decode speed of a single conversation, measured on RTX 3090 cards: one card for the first three models, three cards
 for the others. See [Benchmarks](docs/benchmarks.md) for prompt speed, quality and method.
@@ -285,7 +286,7 @@ front.
 
 ### Image input
 
-Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next and Mistral 5 Nano accept images. With Docker, use the image
+Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next, Mistral 5 Nano and Mistral 5 Flash accept images. With Docker, use the image
 `ghcr.io/bpx03/qengine:vision` and add `--vision 1` at the end of the command. From source, add `--vision 1`. On
 Windows, PyTorch has to be [installed separately](docs/windows.md#images). Muse Glimmer 1.5 accepts images too and needs
 none of this: image input is on, in every Docker image and on Windows.
@@ -315,6 +316,7 @@ Muse Glimmer 1.5 also reads videos, without their sound: see [how to send one](d
 | Muse Glimmer 1.5 | 1 × 24 GB |
 | DeepSeek-V4.1-Flash | 3 × 24 GB |
 | Mistral 5 Nano | 3 × 24 GB: about 750K with a desktop on one card, about 1.04M without, the full 1,048,576 with `M5_KV=ram`; 2 × 24 GB: 974,848; 1 × 24 GB: about 1,007,616 |
+| Mistral 5 Flash | 3–4 × 24 GB + ~225 GB RAM: full 1,048,576 native context (unified host KV + lazy line cache; explicit `--max-ctx` up to 4M) |
 
 The two Qwen3.8 models are extended beyond their trained length, which can lower quality on short prompts as well. For
 long documents with these models, start a separate server. See

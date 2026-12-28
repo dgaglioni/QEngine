@@ -121,6 +121,13 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/mistral5o
          && cp /src/build_mistral5_4/libqmistral5.so /src/mistral5out4/; \
        fi \
     && ccache -s
+# Mistral 5 Flash engine (libqm5flash.so; src/models/mistral5_flash/build.sh, portable baseline x86-64 + multi-arch SASS+PTX)
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/m5flashout \
+    && if [ -f src/models/mistral5_flash/build.sh ]; then \
+         PATH=/opt/ccache/bin:$PATH CXX=g++ CUDA_ARCH="${CUDA_ARCHS}" OUT=/src/build_mistral5_flash bash src/models/mistral5_flash/build.sh \
+         && cp /src/build_mistral5_flash/libqm5flash.so /src/m5flashout/; \
+       fi \
+    && ccache -s
 # Muse Glimmer 1.5 engine (libqglimmer.so; src/models/glimmer/build.sh with the distro GCC 13, code for CUDA_ARCHS, links only
 # libcuda; one library for one to three cards): built when the source tree has it; it lands in /src/glimmerout (empty otherwise)
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/glimmerout \
@@ -179,7 +186,7 @@ COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
 COPY tools/dsv4/gguf_set.py ./tools/dsv4/
 RUN set -u; n=0; ok=0; failed=""; \
     for t in test_agents test_assets test_bg_rearm test_content_markers test_dsv4_card_arrays test_dsv4_gguf_set test_dsv4_qetop \
-             glimmer_close_unit test_glimmer_format test_hy4_format \
+             glimmer_close_unit test_glimmer_format test_hy4_format test_mistral5_flash_profile \
              test_inkling_ctx test_inkling_pool_full test_inkling_toolcall \
              test_loop_guard test_lsa_map test_parser_chunks test_protect_ids test_qformats test_reasoning_effort \
              test_sched test_tool_arg_coerce test_tool_order test_toolcall_parse test_turn_key; do \
@@ -247,11 +254,13 @@ COPY --from=build /src/mistral5out4/ ./build_mistral5_4/
 COPY --from=build /src/glimmerout/ ./build_glimmer/
 # Tencent Hy4-flash / Hy4.1-flash engine (server default path build_hy4/libqhy4.so); it links cuBLAS too
 COPY --from=build /src/hy4out/ ./build_hy4/
+# Mistral 5 Flash engine (server default path build_mistral5_flash/libqm5flash.so); it links cuBLAS too
+COPY --from=build /src/m5flashout/ ./build_mistral5_flash/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
-# the DSV4 / gpt-oss / Inkling / Hy4 start-up line and /api/stats said 'build unknown')
-RUN for d in build_dsv4 build_gptoss build_srv build_mistral5 build_mistral5_1 build_mistral5_2 build_mistral5_4 build_glimmer build_hy4; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
+# the DSV4 / gpt-oss / Inkling / Hy4 / Mistral 5 Flash start-up line and /api/stats said 'build unknown')
+RUN for d in build_dsv4 build_gptoss build_srv build_mistral5 build_mistral5_1 build_mistral5_2 build_mistral5_4 build_glimmer build_hy4 build_mistral5_flash; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
 RUN if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
-       || [ -f build_srv/libqinkling.so ] || [ -f build_hy4/libqhy4.so ]; then \
+       || [ -f build_srv/libqinkling.so ] || [ -f build_hy4/libqhy4.so ] || [ -f build_mistral5_flash/libqm5flash.so ]; then \
       apt-get update && apt-get install -y --no-install-recommends \
         "libcublas-$(echo "$CUDA_VERSION" | cut -d. -f1-2 | tr . -)" \
       && rm -rf /var/lib/apt/lists/*; \

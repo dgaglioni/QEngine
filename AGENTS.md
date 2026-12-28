@@ -28,6 +28,7 @@ loads it through a C API. This file is the index for code work; read the AGENTS.
 | DeepSeek-V4.1-Flash | `src/models/dsv4` | `bash src/models/dsv4/build.sh` | `build_dsv4/libqdsv4.so`, `build_dsv4/dsv4_run` | 3 x 24 GB + about 170 GB host RAM, sm_86 / sm_89 |
 | Tencent Hy4-flash | `src/models/hy4` | `bash src/models/hy4/build.sh` | `build_hy4/libqhy4.so`, `build_hy4/hy4_run` | 2-12 x 24 GB (4 x 24 GB + 192 GB RAM sweet spot), multi-arch SASS+PTX (`CUDA_ARCH`) |
 | GLM-5.3-Flash | `src/models/glm` | `--target qglm` (Linux) | `build/libqglm.so` | 3 x 24 GB + about 192 GB host RAM |
+| Mistral 5 Flash | `src/models/mistral5_flash` | `bash src/models/mistral5_flash/build.sh` (or `--target m5flash_run qm5flash`) | `build_mistral5_flash/libqm5flash.so`, `build_mistral5_flash/m5flash_run` | 1-12 GPUs (e.g. 3-4 x 24 GB) + ~225 GB RAM, multi-arch SASS+PTX (`CUDA_ARCH`) |
 
 `--target X` means `cmake --build build --target X` after one `cmake -B build -G Ninja`. Requirements (CUDA Toolkit
 13.1, CMake 3.24, a host compiler nvcc accepts): docs/build.md. Build only the targets you touch. The

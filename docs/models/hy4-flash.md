@@ -73,7 +73,6 @@ docker run -d --name qengine-hy41 \
   -v "$PWD/models:/app/models:ro" \
   -v "$PWD/kv-cache:/kv-cache" \
   -v qengine-cache:/root/.cache/qengine \
-  -e QE_GPUS=0,1,2,3 \
   -e QE_MODEL=/app/models/Hy4.1-Flash-W8A16 \
   -e HY4_KV=ram \
   -e HY4_KV_RAM_TOKENS=4M \
@@ -83,7 +82,7 @@ docker run -d --name qengine-hy41 \
   --vision 1 --max-image-pixels 8400000 --engram-ram 1
 ```
 
-*(For dual-socket NUMA servers in Docker, add `--cap-add=SYS_NICE` so automatic `mbind(MPOL_INTERLEAVE)` succeeds without warning.)*
+*(Omit `QE_GPUS` to use all visible GPUs automatically across `1–12` cards, or pass `-e QE_GPUS=0,1,...` to select specific GPUs. For dual-socket NUMA servers in Docker, add `--cap-add=SYS_NICE` so automatic `mbind(MPOL_INTERLEAVE)` succeeds without warning.)*
 
 ---
 

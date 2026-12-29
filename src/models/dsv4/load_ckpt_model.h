@@ -335,14 +335,17 @@ static void ckpt_prepare(Engine* E) {
     snprintf(hx, sizeof(hx), "ckpt_%016llx", (unsigned long long)h);
     const std::string cache = o.cache_dir + "/" + hx;
     DCHECK(gm_mkdirs(cache), "cache dir %s: %s", cache.c_str(), strerror(errno));
+    E->ckpt_cache = cache;
     // Write codebooks.json (used only if user enables cb3 drafter; lossless FP4 path ignores codebooks)
     gm_write(cache + "/codebooks.json", GM_CODEBOOKS, strlen(GM_CODEBOOKS));
     // Ensure engram_hash.bin (exact 517,960 B)
     ckpt_ensure_engram_hash(o.ckpt, cache);
-    // Read expert usage ranks from --profile if provided (else uniform 0..NE-1)
+    // Read expert usage ranks from --profile if provided (supports --profile learned + DSV4_SAVE_PROFILE)
     std::vector<std::vector<double>> cnt;
     std::string prof_src;
-    if (!o.profile.empty() && o.profile != "learned") {
+    const bool learned = o.profile == "learned";
+    const std::string learned_file = cache + "/expert_profile.txt";
+    if (!learned && !o.profile.empty()) {
         if (gm_read_profile(o.profile, cnt)) prof_src = o.profile;
         else if (ckpt_file_exists(o.profile)) {
             Json pj = Json::parse(rd_file(o.profile));
@@ -353,13 +356,76 @@ static void ckpt_prepare(Engine* E) {
                 prof_src = o.profile + " (pack ranks)";
             }
         }
+    } else if (learned && gm_read_profile(learned_file, cnt)) {
+        prof_src = learned_file + " (learned, persisted)";
     }
+    const char* save_prof = getenv("DSV4_SAVE_PROFILE");
+    if (save_prof && *save_prof) {
+        // Fresh zero-initialized routing count accumulator for clean profile calibration
+        E->use_cnt.assign(NL, std::vector<double>(NE, 0.0));
+    } else if (learned) {
+        E->use_cnt = cnt.empty() ? std::vector<std::vector<double>>(NL, std::vector<double>(NE, 0.0)) : cnt;
+    }
+    // Global cross-layer ranking [0 .. NL*NE-1] across all 40x384 experts.
+    // For genuine routing-count profiles (dsv4-profile 1), normalize each layer by its total hit count so the global
+    // sort orders by exact conditional hit probability P(e | l) = cnt[l][e] / sum_e cnt[l][e]: mathematically maximizes
+    // expected VRAM hit rate sum_l sum_{e in VRAM} P(e | l) AND stays 100% immune to causal-cone / unequal layer counts!
+    // (Legacy rank-encoded profiles like expert_profile_maya_s.txt store 15360 - global_rank: unique integers 0..15359.)
     std::vector<std::vector<int>> rank(NL, std::vector<int>(NE));
-    for (int l = 0; l < NL; l++) {
-        std::vector<int> ord(NE);
-        std::iota(ord.begin(), ord.end(), 0);
-        if (!cnt.empty()) std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return cnt[l][a] > cnt[l][b]; });
-        for (int r = 0; r < NE; r++) rank[l][ord[r]] = r;
+    if (!cnt.empty()) {
+        std::vector<double> lsum(NL, 0.0);
+        double mxv = 0.0;
+        bool is_rank_perm = true;
+        std::vector<uint8_t> seen_r(NL * NE + 1, 0);
+        for (int l = 0; l < NL; l++) {
+            for (int e = 0; e < NE; e++) {
+                const double v = std::max(0.0, cnt[l][e]);
+                lsum[l] += v;
+                if (v > mxv) mxv = v;
+                const long long iv = (long long)llround(v);
+                if (is_rank_perm) {
+                    if (std::abs(v - (double)iv) > 1e-6 || iv < 0 || iv > NL * NE || seen_r[(size_t)iv])
+                        is_rank_perm = false;
+                    else seen_r[(size_t)iv] = 1;
+                }
+            }
+            if (lsum[l] <= 0.0) lsum[l] = 1.0;
+        }
+        std::vector<double> score(NL * NE, 0.0);
+        for (int l = 0; l < NL; l++)
+            for (int e = 0; e < NE; e++) {
+                const double v = std::max(0.0, cnt[l][e]);
+                score[l * NE + e] = is_rank_perm ? v : (v / lsum[l]);
+            }
+        std::vector<int> gord(NL * NE);
+        std::iota(gord.begin(), gord.end(), 0);
+        std::stable_sort(gord.begin(), gord.end(), [&](int a, int b) {
+            return score[a] > score[b];
+        });
+        for (int r = 0; r < NL * NE; r++) rank[gord[r] / NE][gord[r] % NE] = r;
+    } else {
+        for (int l = 0; l < NL; l++)
+            for (int e = 0; e < NE; e++) rank[l][e] = e * NL + l;
+    }
+    // Synthesize usage.json (per-layer normalized traffic share) for optimal multi-GPU expert split balancing
+    if (!cnt.empty()) {
+        std::string us = "{\"share\":[";
+        char num[32];
+        for (int l = 0; l < NL; l++) {
+            double sum = 0.0;
+            for (int e = 0; e < NE; e++) sum += std::max(0.0, cnt[l][e]);
+            if (sum <= 0.0) sum = (double)NE;
+            us += l ? ",[" : "[";
+            for (int e = 0; e < NE; e++) {
+                const double sh = (cnt[l][e] > 0.0 ? cnt[l][e] : 0.0) / sum;
+                snprintf(num, sizeof num, "%.6g", sh);
+                if (e) us += ",";
+                us += num;
+            }
+            us += "]";
+        }
+        us += "]}";
+        gm_write(cache + "/usage.json", us.data(), us.size());
     }
     // Determine exact Engram row counts directly from checkpoint tensor shapes
     const TensorInfo& eg0 = E->stf.get("layers.1.engram.embed.weight");

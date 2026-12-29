@@ -37,7 +37,8 @@ static const bool E_gahead_off = getenv("DSV4_NOGAHEAD") != nullptr;   // R19: n
 static const bool g_dshs = getenv("DSV4_NODSHS") == nullptr;
 static void moe_draft(Engine* E, Card& c, Layer& W, int R) {
     cudaStream_t st = c.st;
-    const bool shs = g_dshs && W.sh_w1.si;   // (int8 linears: own side-stream scratch)
+    // Wave 5: side-stream shared expert works for BOTH INT8 and native FP8 weights (linq uses dedicated c.xbs / c.f32s!)
+    const bool shs = g_dshs && !E_shs_off;
     if (shs) {   // needs only c.x, joined before the combine
         DCK(cudaEventRecord(c.ev_s0, st));
         DCK(cudaStreamWaitEvent(c.st2, c.ev_s0, 0));
@@ -104,10 +105,8 @@ static void moe_draft(Engine* E, Card& c, Layer& W, int R) {
         mxfp4_decode_w13(c.d_mx_plan, rids, W.d_slot, xq, R, W.xslots, XB, c.d_mx_xb, c.d_gu, st);
         if (E->xray.on) E->xray.mxfp4_mma_calls.fetch_add(1, std::memory_order_relaxed);
         DPT("moe fp4 mma gate/up", st);
-        k_moe_glu_q<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, st>>>(c.d_gu, rw, rids, W.d_slot, R, c.d_hh, nullptr);
-        DPT("moe glu + q", st);
-        mxfp4_decode_w2(c.d_mx_plan, rids, W.d_slot, c.d_hh, R, W.xslots, XB, c.d_mx_hb, c.d_yx, st);
-        DPT("moe fp4 mma down", st);
+        mxfp4_decode_glu_w2(c.d_mx_plan, c.d_gu, rw, rids, W.d_slot, R, W.xslots, XB, c.d_mx_hb, c.d_yx, st);
+        DPT("moe fp4 mma glu + down", st);
     } else {
     q_fp8(st, c.x, D, R, D, xq, D, nullptr, 0);
     k_moe_gemv5<8><<<dim3(2 * INTER / 64, TOPK * R), 256, 0, st>>>(xq, 0, rids, W.d_slot, W.xslots, XB, c.d_gu);

@@ -1,11 +1,10 @@
 // DSV4 engine: create(). Lines 3283-5740 of src/dsv4/dsv4.cu before the R5 split.
 // Holds: create() head (options, pack meta, peer setup); its body continues in load_cards.cuh, load_layers.cuh, load_slots.cuh, load_host.cuh.
 // A piece of engine.cu, included there inside namespace dsv4 after load_util.cuh; not a standalone header.
-// DSV4_NC (engine_plan.h card_count): the CUDA device of every rank, checked before anything is loaded; empty = DSV4_NC is
-// unset (the first three cards, checked where they always were). Throws with the reason when the box cannot run it.
+// DSV4_NC (engine_plan.h card_count): the CUDA device of every rank, checked before anything is loaded; unset/auto
+// selects clamp(visible, 2, 4) automatically across dsv4_run, libqdsv4, and server. Throws with reason on failure.
 static std::vector<int> pick_cards(const Options& o) {
-    const char* v = getenv("DSV4_NC");   // cards: 3 (default), 2 or 4 (opt-in)
-    if (!v || !*v) return {};
+    const char* v = getenv("DSV4_NC");   // cards: auto (2..4 visible), or explicit 2 / 3 / 4
     int nvis = 0;
     if (cudaGetDeviceCount(&nvis) != cudaSuccess) nvis = 0;
     cudaGetLastError();
@@ -479,6 +478,13 @@ Engine* create(const Options& opt) {
         g_pfxa_bytes = (size_t)E_pfxb_n * mx;
         logf_("prefill prefetch arena planned: %d slots (%.2f GB per card) in the borrowed tail for chunks of >= %d rows\n",
               E_pfxb_n, g_pfxa_bytes / 1e9, E_pfxb_min);
+    } else if (E->borrow && E->ckpt_native && E_pfxb_n > 0 && pfx_can) {
+        // Wave 5: unlock [dsv4-pf12-pfxb] host-expert prefetch arena for native FP4 long prefills (n >= 6145)!
+        // 24 FP4 slots/card (451 MB) x 4 cards = 96 cold experts (1.80 GB/layer) overlapped over PCIe during attention.
+        const int nslots = std::min(E_pfxb_n, 24);
+        g_pfxa_bytes = (size_t)nslots * expert_bytes(XF_FP4);
+        logf_("prefill prefetch arena planned (native FP4): %d slots (%.2f GB per card) in the borrowed tail for chunks of >= %d rows\n",
+              nslots, g_pfxa_bytes / 1e9, E_pfxb_min);
     }
     // Head split works both with P2P and through host memory (Q8_0 or BF16 staged copies)
     E->hsplit = o.hsplit && E->asplit;

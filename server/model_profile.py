@@ -6,6 +6,7 @@ the engine library and the chat-history cleanups that are on by default for the 
 """
 import json
 import os
+import subprocess
 
 from core.history import once
 
@@ -65,7 +66,7 @@ FAMILIES = {
         think_close="",           # the forced think close writes "</think>" alone: dsv4_chat renders reasoning + "</think>" + content
         adapter="dsv4_engine:Dsv4Engine",
         renderer="dsv4",          # dsv4_chat.encode instead of a jinja template
-        prefill_chunk=10240,      # the engine's prefill pass (2,048-token chunks cost -20 / -10 % aggregate at c = 4 / 8)
+        prefill_chunk=16384,      # 16K prefill pass eliminates 10K chunk-boundary cliff & cuts 90K from 9->6 chunks (auto-halves on <20GB)
         # [dsv4-rel8-ctxdef] without --max-ctx: 262144 with both context reservations (user 11-19). The lazy one (peer
         # access between every pair) holds memory for the base context only, the rest is lent by the expert pool on
         # demand; the static one maps every position at load (fewer experts in VRAM). An explicit --max-ctx always wins
@@ -507,9 +508,28 @@ def _card_ids(v):
     return [x.strip() for x in str(v or "").split(",") if x.strip()]
 
 
-def dsv4_cards():
-    """The cards the DSV4 engine uses: the first 3 visible ones, 2 with DSV4_NC=2, 4 with DSV4_NC=4 (it refuses any other value)."""
-    return {"2": 2, "4": 4}.get(os.environ.get("DSV4_NC", "").strip(), 3)
+def dsv4_cards(devices=None):
+    """The cards the DSV4 engine uses: auto-detect clamp(visible, 2, 4) when DSV4_NC is unset/auto, else 2/3/4."""
+    v = os.environ.get("DSV4_NC", "").strip()
+    if v in ("2", "3", "4"):
+        return int(v)
+    if devices:
+        n = len(_card_ids(devices))
+        if n >= 2:
+            return min(4, n)
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if cvd and cvd != "-1":
+        n = len(_card_ids(cvd))
+        if n >= 2:
+            return min(4, n)
+    try:
+        out = subprocess.check_output(["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        n = sum(1 for ln in out.splitlines() if ln.strip().startswith("GPU "))
+        if n >= 2:
+            return min(4, n)
+    except Exception:
+        pass
+    return 3
 
 
 class Knob:
@@ -593,7 +613,7 @@ FLAGS = {
     "kv_ec_restore": Knob({QFN}, when=lambda v, a: v is not None, note="post-prefill EC restore is a Flash-Next W8A16 option"),
     "cpu_lane": Knob({QFN, HY4, M5F}, when=lambda v, a: v is not None, note="CPU cold-expert decode lane is a Flash-Next W8A16 / Hy4 / Mistral-5-Flash option"),
     "no_cpu_lane": Knob({QFN, HY4, M5F}, when=lambda v, a: bool(v), note="CPU cold-expert decode lane is a Flash-Next W8A16 / Hy4 / Mistral-5-Flash option"),
-    "cpu_threads": Knob({QFN, HY4, M5F}, when=lambda v, a: v is not None, note="CPU cold-expert lane threads is a Flash-Next W8A16 / Hy4 / Mistral-5-Flash option"),
+    "cpu_threads": Knob({QFN, HY4, M5F, DSV4}, when=lambda v, a: v is not None, note="CPU cold-expert lane threads is a Flash-Next W8A16 / Hy4 / Mistral-5-Flash / DeepSeek-V4.1 option"),
     "os_cpus": Knob({QFN}, when=lambda v, a: v is not None, note="reserved OS cores is a Flash-Next W8A16 option"),
     "cpu_isa": Knob({QFN}, when=lambda v, a: v is not None, note="CPU cold-expert ISA dispatch is a Flash-Next W8A16 option"),
     "cpu_pct": Knob({QFN}, when=lambda v, a: v is not None, note="CPU cold-expert offload %% is a Flash-Next W8A16 option"),

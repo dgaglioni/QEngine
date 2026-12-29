@@ -367,6 +367,14 @@
             }
             c.used_slots = ns;
             if (E->ckpt_native && ns > 0) {
+                // Pre-warm cuBLAS GEMMs on the empty c.slots pool BEFORE seeding hot experts (eliminates ~1.5 s first-prefill cold stall!)
+                static const int bw_lvl = getenv("DSV4_BLASWARM") ? atoi(getenv("DSV4_BLASWARM")) : 2;
+                if (bw_lvl > 0 && bw_lvl <= 2) {
+                    const auto tw = clk::now();
+                    const int nw = blas_warm_buf(E, c, c.slots, (size_t)ns * XB, bw_lvl);
+                    if (nw > 0) logf_("card %d: cuBLAS warm-up (level %d): %d GEMMs on empty FP4 pool in %.0f ms\n",
+                                      c.dev, bw_lvl, nw, ms_since(tw));
+                }
                 // Parallel double-buffered zero-page-cache pread + async H2D (+ optional FB=544 B fragment relayout)
                 constexpr int BATCH = 16;
                 uint8_t* stg[2] = {nullptr, nullptr};

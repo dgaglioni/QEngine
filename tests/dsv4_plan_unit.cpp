@@ -136,7 +136,12 @@ static void cuts() {
 
 static void count() {
     std::string e;
-    CHECK(card_count(nullptr, 4, e) == 3 && card_count("", 8, e) == 3 && e.empty(), "unset = 3 whatever is visible");
+    CHECK(card_count(nullptr, 4, e) == 4 && card_count("", 8, e) == 4 && card_count(nullptr, 3, e) == 3 &&
+          card_count(nullptr, 2, e) == 2 && card_count("auto", 4, e) == 4 && e.empty(),
+          "unset/auto = clamp(visible, 2, 4)");
+    e.clear();
+    CHECK(card_count(nullptr, 1, e) == 0 && e.find("found 1") != std::string::npos, "unset with 1 GPU refused");
+    e.clear();
     CHECK(card_count("2", 4, e) == 2 && card_count("3", 4, e) == 3 && card_count("4", 4, e) == 4 && card_count("4", 6, e) == 4 && e.empty(),
           "2, 3 and 4");
     for (const char* v : {"5", "8", "0", "-4", "4x", "four", "3.5"}) {

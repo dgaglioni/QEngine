@@ -365,11 +365,15 @@ def engine_args(a):
         if not (0.0 <= a.drop_w <= 1.5):
             raise SystemExit("--drop-w: a value in [0, 1.5] (0 = exact routing)")
         args += f" --drop-w {a.drop_w}"
+    if getattr(a, "cpu_threads", None) is not None and int(a.cpu_threads) > 0:
+        args += f" --cpu-threads {int(a.cpu_threads)}"
     if a.engine_args:
         args += " " + a.engine_args
     # a fixed expert ranking at every start (greedy text = f(prompt, settings, files)); --engine-args "--profile
-    # learned" opts in to the persisted learned profile
-    prof = os.path.join(ROOT, "data", "dsv4", "expert_profile_maya_s.txt")
+    # learned" opts in to the persisted learned profile. Prefer native 1214 profile for --ckpt when present.
+    prof_1214 = os.path.join(ROOT, "data", "dsv4", "expert_profile_1214.txt")
+    prof_maya = os.path.join(ROOT, "data", "dsv4", "expert_profile_maya_s.txt")
+    prof = prof_1214 if (not is_gguf and os.path.exists(prof_1214)) else prof_maya
     if "--profile" not in (a.engine_args or "") and os.path.exists(prof):
         args += f" --profile {prof}"
     return args

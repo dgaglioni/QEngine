@@ -189,11 +189,16 @@ static inline void mhist_add(int m, XFmt f) {
 }
 // [dsv4-pf10-fxl]: default 448 (k_fxm above DSV4_FXLMIN rows; cuBLAS wins beyond ~450 rows), clamped to 0 .. 65536
 static int E_fx_max = std::clamp(getenv("DSV4_FXMAX") ? atoi(getenv("DSV4_FXMAX")) : (getenv("DSV4_NOFXL") ? 128 : 448), 0, 65536);
+static const int E_fx_fp4_max = std::clamp(getenv("DSV4_FX_FP4_MAX") ? atoi(getenv("DSV4_FX_FP4_MAX")) : 64, 0, 512);
 // [dsv4-pf2-cpu]: prefill host experts of <= DSV4_CPUPF_MAX rows (default 8, 0 = off) may run on the CPU (exact
-// bf16 weights, fp32 dot: order-only change), placed by the [dsv4-pf-lb] time model with the CPU as a 4th "card" of
-// DSV4_CPUPF_BW GB/s (default 70) for all its threads; DSV4_NOCPUPF=1 off
+// bf16 weights, fp32 dot: order-only change), placed by the [dsv4-pf-lb] time model with the CPU as an extra "card" of
+// DSV4_CPUPF_BW GB/s (default 100 for native MXFP4 AVX2, 70 for GGUF) for all its threads; DSV4_NOCPUPF=1 off
 static const int E_cpu_max = getenv("DSV4_NOCPUPF") ? 0 : std::clamp(getenv("DSV4_CPUPF_MAX") ? atoi(getenv("DSV4_CPUPF_MAX")) : 8, 0, 8);
 static const double E_cpu_bw = std::clamp(getenv("DSV4_CPUPF_BW") ? atof(getenv("DSV4_CPUPF_BW")) : 70.0, 1.0, 1000.0);   // (review cpu L5)
+static double cpu_pf_bw(const Engine* E) {
+    if (getenv("DSV4_CPUPF_BW")) return E_cpu_bw;
+    return (E && E->ckpt_native) ? 100.0 : E_cpu_bw;
+}
 static bool pfcpu_on(const Engine* E) { return E_cpu_max > 0 && (E->gg || E->ckpt_native) && E->o.cpu_threads >= 4; }
 // Wave 2: lossless Ampere Tensor-Core FP8 dense GEMM for R=2..8 verify passes (DSV4_F8_MMA=0 disables)
 static bool E_f8_mma = !getenv("DSV4_F8_MMA") || atoi(getenv("DSV4_F8_MMA")) != 0;
@@ -666,8 +671,12 @@ static bool linq(Card& c, const F8& W, const float* x, int ldx, int n, float* y,
     float* const ft = sx ? c.f32s : c.f32tmp;
     bf16* const xbt = sx ? c.xbs : c.xb;
     if (n <= MAXR) {
-        // Wave 2: lossless Ampere BF16 Tensor-Core MMA for R=2..8 verify/draft passes (reads unmodified F8_E4M3 + UE8M0)
-        if (E_f8_mma && n >= 2 && W.N % 16 == 0 && W.K % 32 == 0) {
+        // Wave 2/3: lossless Ampere BF16 Tensor-Core MMA gated strictly to shapes where RTX 3090 microbench
+        // beats k_gemv_f8t (wq_b N=9216 all R>=2 [1.47x], sh_w2 N=5120 R>=4 [1.33x], eg_kv N=25600 R>=4 [1.54x]);
+        // smaller-N shapes (wkv_a, wq_a, wo_a, wo_b, sh_w1) stay on k_gemv_f8t (1.5-2.5x faster!).
+        const bool use_f8_mma = E_f8_mma && W.N % 16 == 0 && W.K % 32 == 0 &&
+                                ((W.N >= 5120 && n >= 4) || (W.N >= 8192 && W.K <= 2048 && n >= 2));
+        if (use_f8_mma) {
             const float* xin = x;
             int lx = ldx, qx = 1;
             bool used = false;

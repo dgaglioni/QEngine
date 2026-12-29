@@ -305,7 +305,9 @@ inline CpuCoreMap build_cpu_core_map_from_topo(const std::vector<CpuInfo>& topo,
             break;
         }
     }
-    M.default_spin_us = spin_override_us >= 0 ? spin_override_us : (M.tp_lane_shared ? 0 : 3000);
+    // 8000 us on dedicated-core servers bridges the ~4.5 ms DSpark draft+head gap without Layer-0 futex wakeup;
+    // stays 0 us on compact/hybrid shared-core rigs (Generalization §2).
+    M.default_spin_us = spin_override_us >= 0 ? spin_override_us : (M.tp_lane_shared ? 0 : 8000);
     return M;
 }
 

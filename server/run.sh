@@ -74,9 +74,11 @@ if [ -n "${_model:-}" ] && [ -f "$_model/config.json" ] && grep -qsE '"model_typ
   _ds4=1
 fi
 if [ "$_ds4_ckpt" = 1 ] || { [ -n "$_gg" ] && LC_ALL=C grep -qa deepseek41 < <(head -c 65536 "$_gg"); }; then
-  _def_nc=3
-  [ "$_ds4_ckpt" = 1 ] && [ "${#_req[@]}" -ge 2 ] && [ "${#_req[@]}" -le 4 ] && _def_nc="${#_req[@]}"
+  _def_nc="$_avail"
+  [ "$_def_nc" -gt 4 ] && _def_nc=4
+  [ "${#_req[@]}" -ge 2 ] && [ "${#_req[@]}" -le 4 ] && _def_nc="${#_req[@]}"
   _nc="${DSV4_NC:-$_def_nc}"
+  [ "$_nc" = "auto" ] && _nc="$_def_nc"
   [ "$_nc" = 4 ] && _ds4=1
   case "$_nc" in
     2|3|4) ;;

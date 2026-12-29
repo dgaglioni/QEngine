@@ -221,7 +221,15 @@ static void gm_ranks(Engine* E, GmState& G, std::vector<std::vector<int>>& rank)
 }
 // the learned profile: decayed counts of what this machine routes (written at exit and every few thousand passes)
 static void gm_profile_save(Engine* E) {
-    if (!E->gm || E->use_cnt.empty() || E->o.profile != "learned") return;   // persistence is opt-in (--profile learned)
+    if (E->use_cnt.empty()) return;
+    const char* sp = getenv("DSV4_SAVE_PROFILE");
+    std::string dst;
+    if (sp && *sp) dst = sp;
+    else if (E->o.profile == "learned") {
+        if (E->gm) dst = E->gm->cache + "/expert_profile.txt";
+        else if (!E->ckpt_cache.empty()) dst = E->ckpt_cache + "/expert_profile.txt";
+    }
+    if (dst.empty()) return;
     std::string s = "dsv4-profile 1\n";
     char b[32];
     for (int l = 0; l < NL; l++) {
@@ -231,7 +239,7 @@ static void gm_profile_save(Engine* E) {
         }
         s += "\n";
     }
-    gm_write(E->gm->cache + "/expert_profile.txt", s.data(), s.size(), false);   // review rel M3: never aborts a reply
+    gm_write(dst, s.data(), s.size(), false);   // review rel M3: never aborts a reply
 }
 
 static const char* GM_CODEBOOKS =

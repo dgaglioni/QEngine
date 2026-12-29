@@ -273,7 +273,12 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
     auto t3 = clk::now();
     draft_window(E);
     if (plain_mode) E->have_draft = false;   // R17: a lookup pass in the plain mode: the window only
-    else draft_block(E, s + a + 1, g[a]);
+    else {
+        draft_block(E, s + a + 1, g[a]);
+        // Fire non-blocking Layer-1 Engram NVMe prewarm for next pass's candidate tokens!
+        const int pw_nd = std::clamp(E->o.dspark_n, 1, 5);
+        eg_prewarm_next(E, g[a], E->drafts, pw_nd);
+    }
     const double head_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     const double draft_ms = ms_since(t3);
     const double pass_ms = ms_since(t0);

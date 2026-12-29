@@ -125,18 +125,21 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
             if (E->fp4_mma) {
                 mxfp4_decode_w13(k.d_mx_plan, kids, kls, kxq, R, k.slots, XB, k.d_mx_xb, k.d_gu, k.st);
                 if (E->xray.on) E->xray.mxfp4_mma_calls.fetch_add(1, std::memory_order_relaxed);
+                if (!E_gluq_off) {
+                    mxfp4_decode_glu_w2(k.d_mx_plan, k.d_gu, kw, kids, kls, R, k.slots, XB, k.d_mx_hb, k.d_yx, k.st);
+                } else {
+                    k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, k.st>>>(k.d_gu, kw, kids, kls, R, k.d_hh, nullptr);
+                    q_fp8(k.st, k.d_hh, INTER, R * TOPK, INTER, k.d_hh, INTER, nullptr, 0);
+                    mxfp4_decode_w2(k.d_mx_plan, kids, kls, k.d_hh, R, k.slots, XB, k.d_mx_hb, k.d_yx, k.st);
+                }
             } else {
                 k_moe_gemv5<8><<<dim3(2 * INTER / 64, TOPK * R), 256, 0, k.st>>>(kxq, 0, kids, kls, k.slots, XB, k.d_gu);
-            }
-            if (!E_gluq_off)   // R10: GLU + q_fp8 in one launch
-                k_moe_glu_q<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, k.st>>>(k.d_gu, kw, kids, kls, R, k.d_hh, nullptr);
-            else {
-            k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, k.st>>>(k.d_gu, kw, kids, kls, R, k.d_hh, nullptr);
-            q_fp8(k.st, k.d_hh, INTER, R * TOPK, INTER, k.d_hh, INTER, nullptr, 0);
-            }
-            if (E->fp4_mma) {
-                mxfp4_decode_w2(k.d_mx_plan, kids, kls, k.d_hh, R, k.slots, XB, k.d_mx_hb, k.d_yx, k.st);
-            } else {
+                if (!E_gluq_off)   // R10: GLU + q_fp8 in one launch
+                    k_moe_glu_q<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, k.st>>>(k.d_gu, kw, kids, kls, R, k.d_hh, nullptr);
+                else {
+                    k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, k.st>>>(k.d_gu, kw, kids, kls, R, k.d_hh, nullptr);
+                    q_fp8(k.st, k.d_hh, INTER, R * TOPK, INTER, k.d_hh, INTER, nullptr, 0);
+                }
                 k_moe_gemv5<8><<<dim3(D / 64, TOPK * R), 256, 0, k.st>>>(k.d_hh, 1, kids, kls, k.slots, XB, k.d_yx);
             }
             k_ypush<<<R * TOPK, 256, 0, k.st>>>(kids, kls, k.d_yx, c.rx5 + (size_t)j * MAXR * TOPK * YW,
@@ -195,19 +198,24 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
         k_moe_cb3<8><<<dim3(2 * INTER / 32, TOPK * R), 256, 0, st>>>(xq, 0, rids, W.d_dslot, c.dpool, XB3, c.d_cb,
                                                                      c.d_gu);
     xlog(c, "own: gate GEMV", xtag);
-    if (!E_gluq_off)
-        k_moe_glu_q<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, st>>>(c.d_gu, rw, rids, ls, R, c.d_hh,
-                                                                          c.ndyn ? dls : nullptr);
-    else {
-    k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, st>>>(c.d_gu, rw, rids, ls, R, c.d_hh,
-                                                                    c.ndyn ? dls : nullptr);
-    q_fp8(st, c.d_hh, INTER, R * TOPK, INTER, c.d_hh, INTER, nullptr, 0);
+    if (!nofp4 && E->fp4_mma && !c.ndyn && !E_gluq_off) {
+        mxfp4_decode_glu_w2(c.d_mx_plan, c.d_gu, rw, rids, ls, R, c.slots, XB, c.d_mx_hb, c.d_yx, st);
+        xlog(c, "own: fused GLU+w2", xtag);
+    } else {
+        if (!E_gluq_off)
+            k_moe_glu_q<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, st>>>(c.d_gu, rw, rids, ls, R, c.d_hh,
+                                                                              c.ndyn ? dls : nullptr);
+        else {
+        k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, st>>>(c.d_gu, rw, rids, ls, R, c.d_hh,
+                                                                        c.ndyn ? dls : nullptr);
+        q_fp8(st, c.d_hh, INTER, R * TOPK, INTER, c.d_hh, INTER, nullptr, 0);
+        }
+        xlog(c, "own: GLU", xtag);
+        if (nofp4) DCK(cudaMemsetAsync(c.d_yx, 0, (size_t)R * TOPK * D * sizeof(float), st));
+        else if (E->fp4_mma) mxfp4_decode_w2(c.d_mx_plan, rids, ls, c.d_hh, R, c.slots, XB, c.d_mx_hb, c.d_yx, st);
+        else k_moe_gemv5<8><<<dim3(D / 64, TOPK * R), 256, 0, st>>>(c.d_hh, 1, rids, ls, c.slots, XB, c.d_yx);
+        xlog(c, "own: zero fill", xtag);
     }
-    xlog(c, "own: GLU", xtag);
-    if (nofp4) DCK(cudaMemsetAsync(c.d_yx, 0, (size_t)R * TOPK * D * sizeof(float), st));
-    else if (E->fp4_mma) mxfp4_decode_w2(c.d_mx_plan, rids, ls, c.d_hh, R, c.slots, XB, c.d_mx_hb, c.d_yx, st);
-    else k_moe_gemv5<8><<<dim3(D / 64, TOPK * R), 256, 0, st>>>(c.d_hh, 1, rids, ls, c.slots, XB, c.d_yx);
-    xlog(c, "own: zero fill", xtag);
     if (c.ndyn && E->gg)
         gg_moe(E, W.card, l, 1, c.d_hh, rids, dls, c.d_yx, R, st);
     else if (c.ndyn && pool_fmt(E, l) == XF_M23) {

@@ -46,7 +46,9 @@ class Server:
         smp = (self.kv.get("general.sampling.temp"), self.kv.get("general.sampling.top_p"))
         self.def_t = a.temperature if a.temperature is not None else (smp[0] if smp[0] is not None else 1.0)
         self.def_p = a.top_p if a.top_p is not None else (smp[1] if smp[1] is not None else 1.0)
-        args = f"--gguf {a.model} --ctx {a.max_ctx} --dspark {0 if a.no_dspark else 1}"
+        is_gguf = os.path.isdir(a.model) and any(f.endswith(".gguf") for f in os.listdir(a.model))
+        flag = "--gguf" if is_gguf else "--ckpt"
+        args = f"{flag} {a.model} --ctx {a.max_ctx} --dspark {0 if a.no_dspark else 1}"
         if a.tier_reset:
             args += " --tier-reset 1"
         args += f" --archive-gib {a.archive_gib}"   # [dsv4-rel1-arch]
@@ -65,8 +67,10 @@ class Server:
         if a.engine_args:
             args += " " + a.engine_args
         # a fixed expert ranking at every start (greedy text = f(prompt, settings, files)); --engine-args "--profile
-        # learned" opts in to the persisted learned profile
-        prof = os.path.join(ROOT, "data", "dsv4", "expert_profile_maya_s.txt")
+        # learned" opts in to the persisted learned profile. Prefer native 1214 profile for --ckpt when present.
+        prof_1214 = os.path.join(ROOT, "data", "dsv4", "expert_profile_1214.txt")
+        prof_maya = os.path.join(ROOT, "data", "dsv4", "expert_profile_maya_s.txt")
+        prof = prof_1214 if (not is_gguf and os.path.exists(prof_1214)) else prof_maya
         if "--profile" not in (a.engine_args or "") and os.path.exists(prof):
             args += f" --profile {prof}"
         ma = mem_available()
@@ -677,7 +681,7 @@ def main(argv, version_info=None):
                     help="adaptive top-k at decode: a 5th / 6th expert choice whose routing weight (of 1.5) is below this value is "
                          "left out (lossy: NLL +0.016 at 0.1, no speed gain measured). Default 0 = exact routing (every chosen expert "
                          "runs); also DSV4_DROP_W")
-    ap.add_argument("--prefill-chunk", type=int, default=10240,
+    ap.add_argument("--prefill-chunk", type=int, default=16384,
                     help="time-sliced service: a prompt is fed in chunks of this many tokens while other requests are in service "
                          "(alone: in one call); 0 = whole prompts. Default = the engine's prefill pass (a prefill call streams most "
                          "experts whatever its size: 2,048-token chunks cost -20 / -10 %% aggregate at c = 4 / 8)")

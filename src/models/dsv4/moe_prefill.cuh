@@ -1,7 +1,6 @@
 // DSV4 engine: MoE prefill. Lines 8547-9743 of src/dsv4/dsv4.cu before the R5 split.
 // Holds: moe_prefill.
 // A piece of engine.cu, included there inside namespace dsv4 after tier_plan.cuh; not a standalone header.
-static const int E_fx_fp4_max = std::clamp(getenv("DSV4_FX_FP4_MAX") ? atoi(getenv("DSV4_FX_FP4_MAX")) : 64, 0, 512);
 static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     cudaStream_t st = c.st;
     const bool pf = pf_on();   // [dsv4-pf-pprof]
@@ -22,6 +21,16 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     g_route_sync += ms_since(trs);
     const double pf_rs = ms_since(trs);
     if (pf) g_pf.lh[l].rsync += pf_rs;
+    // Opt-in router profile calibration (DSV4_SAVE_PROFILE=<path>): accumulate exact prefill routing hits (0 cost when unset)
+    static const bool save_pf_prof = getenv("DSV4_SAVE_PROFILE") && *getenv("DSV4_SAVE_PROFILE");
+    if (save_pf_prof && !E->use_cnt.empty()) {
+        auto& u = E->use_cnt[l];
+        const size_t ntot = (size_t)n * TOPK;
+        for (size_t i = 0; i < ntot; i++) {
+            const int e = E->h_pids[i];
+            if (e >= 0 && e < NE) u[e] += 1.0;
+        }
+    }
     // [dsv4-pf8-xqh] xq to the helpers (and the CPU workers) at about half the bytes: E4M3 codes + one power-of-2
     // exponent per 32 values (k_q_fp8_pk, written beside the bf16 rows), pushed by the owner's side stream into the
     // tail of each helper's xb (free in the MoE phase: the front holds at most n x 5120 bf16 rows: linq's q_fp8 of
@@ -45,7 +54,9 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         q_fp8(st, c.x, D, n, D, nullptr, 0, xq, D);
     // (a chunk of < DSV4_CPUPF_MINN rows, default 512, keeps every expert on the GPUs: an 18-token prompt ran +23 ms with
     // the CPU path, each expert being one worker's ~2-3 ms)
-    static const int cpu_minn = getenv("DSV4_CPUPF_MINN") ? atoi(getenv("DSV4_CPUPF_MINN")) : 512;
+    // Native FP4 uses the fast 130 GB/s multi-row AVX2 CPU lane from 128 rows up; GGUF keeps 512 default
+    static const int cpu_minn_env = getenv("DSV4_CPUPF_MINN") ? atoi(getenv("DSV4_CPUPF_MINN")) : -1;
+    const int cpu_minn = cpu_minn_env >= 0 ? cpu_minn_env : (E->ckpt_native ? 128 : 512);
     const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && n <= E->o.chunk && n >= cpu_minn &&
                        !getenv("DSV4_PDCHK");   // [dsv4-pf2-cpu]
     if (cpu_l || xqh) {   // xq to the host beside the shared expert (its own stream: st does not wait for the D2H)
@@ -251,7 +262,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 // per worker: the aggregate rate / threads (microbench: m <= 2 ~95, 4 ~80, 8 ~55-60 GB/s at 23 threads;
                 // DSV4_CPUPF_BW absorbs the DRAM shared with the links: review cpu M2)
                 const double tcpu = (double)expert_bytes((XFmt)W.hfmt[e]) * (double)cpl.size() /
-                                    (E_cpu_bw * 1e6 * (m <= 2 ? 1.0 : m <= 4 ? 0.88 : 0.66));
+                                    (cpu_pf_bw(E) * 1e6 * (m <= 2 ? 1.0 : m <= 4 ? 0.88 : 0.66));
                 auto it = std::min_element(cpl.begin(), cpl.end());
                 if (*it + tcpu < fb - 1e-9) {
                     asg[oi] = NC;

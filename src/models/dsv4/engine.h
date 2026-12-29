@@ -221,11 +221,11 @@ struct Options {
     int ctx_static = 0;          // [dsv4-rel8-ctxdef] > 0: maxctx is the server's default (not the user's): with the static
                                  // context reservation (no lazy one: no peer access between every pair, DSV4_NOCTXLAZY)
                                  // the context is this instead (--ctx-static; the dsv4 profile passes 262144, user 11-19)
-    int chunk = 10240;           // prefill tokens per layer-major pass
+    int chunk = 16384;           // prefill tokens per layer-major pass (auto-halves on smaller cards in load_slots)
     int kv_pool_mib = 0;         // [dsv4-rel4-p2] compressed K/V pool beyond one sequence's capacity (MiB per card): parked
                                  // sequences stay in VRAM there; 0 = the pool holds one maxctx sequence (parked ones live
                                  // in what the active one does not use yet)
-    int cpu_threads = 24;
+    int cpu_threads = 0;         // 0 = portable auto-size from CpuCoreMap (build_cpu_core_map); >0 = explicit override
     double reserve_gb = 0.6;     // per card, left free after the slots
     int attn_tc = 1;             // prefill attention on tensor cores (fp16 q / P); 0 = fp32 SIMT kernel
     int dyn = 1;                 // dynamic expert tier (cb3 copies admitted into VRAM at decode); 0 = off
@@ -239,7 +239,7 @@ struct Options {
                                  // fixtures worse at 0.1; speed equal within noise (-2.4 / +4.9 / -0.6 %)
     float nv_cap = 4.f;          // NVMe-sourced (checkpoint FP4) admissions per token, engine-wide; 0 = no limit.
                                  // NVMe ~6.6 GB/s / 18.8 MB = ~350 per second: uncapped they cap decode (R7 plan)
-    int small_prefill = 32;      // prompts up to this many tokens prefill in rows of MAXR on the decode path; 0 = off
+    int small_prefill = 96;      // prompts up to this many tokens prefill in rows of MAXR on the decode path (avoids 1+ s borrow/PCIe cliff); 0 = off
     int prefetch = 3;            // decode: predict each layer's experts (router on the pre-attention stream) and load
                                  // up to this many predicted cold experts into the CPU caches while the GPU works; 0 off
     int pf_early = 2;            // R11 default (R11-5; 0 = off): one layer earlier: layer l's router on layer l-1's FFN input (at l-1's routing);

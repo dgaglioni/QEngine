@@ -370,6 +370,7 @@ struct Card {
     Mxfp4Plan* d_mx_plan = nullptr;   // [1] unique-expert decode/verify plan
     bf16* d_mx_xb = nullptr;          // [MAXR][D] BF16 activation scratch for MXFP4 MMA
     bf16* d_mx_hb = nullptr;          // [MAXR][TOPK][INTER] BF16 hidden scratch for MXFP4 w2 MMA
+    bool blas_warmed = false;         // cuBLAS pre-warmed on empty expert pool before seeding
 };
 
 struct EgTable {
@@ -779,7 +780,7 @@ struct EgReader {
     }
     // submit rows (both layers: li per row) into dst (264 B per row); returns at once
     bool q6k = false;   // [dsv4-rel-q6k]: one 210 B Q6_K row per job (GGUF tables), else FP8 weight + e8m0 scale rows
-    void submit(const std::vector<std::pair<int, int64_t>>& rows, uint8_t* dst) {
+    void submit(const std::vector<std::pair<int, int64_t>>& rows, uint8_t* dst, bool prewarm = false) {
         // review pf M1: the previous batch fully done (a per-layer wait may have returned before its last done_l
         // increments; none may land after the counters are reset below)
         while (done.load(std::memory_order_acquire) < njobs || done_l[0].load(std::memory_order_acquire) + done_l[1].load() < njobs) _mm_pause();
@@ -791,12 +792,13 @@ struct EgReader {
         n_l[0] = n_l[1] = 0;
         const bool big = rows.size() >= 4096;
         const bool um[2] = {big && mirror_ok(0), big && mirror_ok(1)};   // review pf17b M2: checked once per prefill batch
-        const bool xr_on = xray && xray->on;
+        const bool xr_on = xray && xray->on && !prewarm;
         long long c_hit = 0, c_miss = 0, s_ram = 0, n_io = 0;
         for (size_t i = 0; i < rows.size(); i++) {
             int li = rows[i].first;
             int64_t r = rows[i].second;
             if (q6k) {
+                if (prewarm) continue;
                 // [dsv4-pf17-egmirror] prefill batches: every second row of a layer through its mirror inode (btrfs
                 // serializes O_DIRECT reads per inode: ~490-520 K reads/s per file with 8 rings)
                 const bool mi = um[li] && (i & 1);
@@ -806,12 +808,14 @@ struct EgReader {
                 continue;
             }
             // Native lossless FP8 Engram: check RAM scales (0 IOPS) and lock-free 2-way hot-row weight cache (0 IOPS)
-            if (use_scale_ram && scale_ram.read_scale(li, r, dst + i * 264 + 256)) {
-                s_ram++;
-            } else {
-                jobs.push_back({fds[li], offs[li] + (size_t)r * 8, 8, dst + i * 264 + 256, li, -1, -1});
-                n_l[li]++;
-                n_io++;
+            if (!prewarm) {
+                if (use_scale_ram && scale_ram.read_scale(li, r, dst + i * 264 + 256)) {
+                    s_ram++;
+                } else {
+                    jobs.push_back({fds[li], offs[li] + (size_t)r * 8, 8, dst + i * 264 + 256, li, -1, -1});
+                    n_l[li]++;
+                    n_io++;
+                }
             }
             if (row_cache.get(li, r, dst + i * 264)) {
                 c_hit++;
@@ -1020,6 +1024,7 @@ public:
     bool ckpt_native = false;  // Native lossless --ckpt safetensors directory (no --packed required)
     bool fp4_mma = false;      // Wave 2: VRAM FP4 slots stored in FB=544 B fragment layout for Ampere Tensor-Core MMA
     bool img_from_ckpt = false; // Vision bias_vl served directly from native checkpoint E->stf
+    std::string ckpt_cache;     // Derived cache directory for native --ckpt (for --profile learned / usage)
     bool has_images() const { return img_st != nullptr || img_from_ckpt; }
     CpuCoreMap cpu_map;        // Portable CPU topology core partitioning (os / enq / lane)
     XrayState xray;            // X-Ray diagnostic telemetry & adaptive DSpark optimizer

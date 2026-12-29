@@ -104,6 +104,9 @@ static bool borrow_ws(Engine* E, bool on, int C = 0) {
             c.w13 = (bf16*)take((size_t)2 * INTER * D * 2);
             c.w2 = (bf16*)take((size_t)D * INTER * 2);
             for (int i = 0; i < NST; i++) c.stage[i] = take(XB);
+            const size_t ab = pfxa_need(Cs);
+            c.pfa = ab ? take(ab) : nullptr;
+            c.pfa_bytes = ab;
             DCHECK(p <= c.slots + (size_t)c.used_slots * XB, "borrowed region overflow");
             c.big = true;
         }

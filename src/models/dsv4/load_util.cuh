@@ -1374,66 +1374,78 @@ static void ovl_init(Engine* E) {
         c.sxc = s; c.blas2 = h; c.ev_ox = e0; c.ev_oxe = e1;
     }
 }
+static int blas_warm_buf(Engine* E, Card& c, uint8_t* p, size_t pb, int lvl) {
+    if (c.blas_warmed || lvl <= 0 || lvl > 2) return 0;
+    DevGuard dg(c.dev);
+    const int nmax = std::max(MAXR + 1, std::min(E->o.chunk, lvl >= 2 ? 16384 : 2048));
+    const size_t need = (size_t)nmax * HC * D * 4 + (size_t)nmax * D * 4 + (size_t)2 * INTER * D * 2 + (64 << 20);
+    if (!p || pb < need) return 0;
+    int ncall = 0;
+    float* X = (float*)p;                                       // [nmax][HC * D] fp32 (also read as bf16)
+    float* Y = (float*)(p + (size_t)nmax * HC * D * 4);         // [nmax][D] fp32 (>= [nmax][2 * INTER])
+    bf16* Wb = (bf16*)((uint8_t*)Y + (size_t)nmax * D * 4);     // [2 * INTER][D] bf16 (any weight)
+    bool ok = true;
+    auto gb = [&](const bf16* x, int ldx, int ldc, int n, int N, int K) {   // = gemm_bf16 without the abort
+        if (!ok) return;
+        float al = 1.f, be = 0.f;
+        ok = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, N, n, K, &al, Wb, CUDA_R_16BF, ldx, x, CUDA_R_16BF, ldx, &be, Y,
+                          CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+        ncall += ok;
+    };
+    auto sg = [&](int ldx, int ldc, int n, int N, int K) {   // = sgemm without the abort
+        if (!ok) return;
+        float al = 1.f, be = 0.f;
+        ok = cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, N, n, K, &al, (const float*)Wb, ldx, X, ldx, &be, Y, ldc) ==
+             CUBLAS_STATUS_SUCCESS;
+        ncall += ok;
+    };
+    DCK(cudaMemsetAsync(p, 0, need, c.st));                     // (zeros: no NaN / denormal paths)
+    std::vector<int> ns;
+    if (lvl == 1) ns = {std::min(nmax, 512)};
+    else for (int n = 16; n <= nmax; n *= 2) ns.push_back(n);
+    if (lvl >= 2 && ns.back() != nmax) ns.push_back(nmax);
+    for (int n : ns) {
+        sg(HC * D, NMIX, n, NMIX, HC * D);           // hc mixes
+        sg(D, NE, n, NE, D);                         // router
+        gb((const bf16*)X, D, NE, n, NE, D);         // [dsv4-pf3-pfx] predictor
+    }
+    // routed experts on the cuBLAS path (> DSV4_FXMAX rows): w1 / w3 and w2
+    std::vector<int> ms;
+    if (lvl == 1) ms = {256};
+    else for (int m = 129; m <= std::min(nmax, 4096); m = m < 512 ? m + 64 : m * 3 / 2) ms.push_back(m);
+    for (int m : ms) {
+        gb((const bf16*)X, D, 2 * INTER, m, 2 * INTER, D);
+        gb((const bf16*)X, INTER, D, m, D, INTER);
+    }
+    const cudaError_t se = cudaStreamSynchronize(c.st);
+    if (!ok || se != cudaSuccess) {
+        logf_("WARNING card %d: cuBLAS warm-up stopped (%s): its kernels load at the first prefill\n", c.dev,
+              se != cudaSuccess ? cudaGetErrorString(se) : "cuBLAS error");
+        (void)cudaGetLastError();
+    } else {
+        c.blas_warmed = true;
+    }
+    return ncall;
+}
 static void blas_warm(Engine* E) {
     static const int lvl = getenv("DSV4_BLASWARM") ? atoi(getenv("DSV4_BLASWARM")) : 2;
     if (lvl <= 0 || lvl > 2) return;
     const auto t0 = clk::now();
-    int ncall = 0;
+    int ncall = 0, nalready = 0;
     for (auto& c : E->cards) {
-        DevGuard dg(c.dev);
+        if (c.blas_warmed) { nalready++; continue; }
         const size_t pb = c.dpool_bytes ? c.dpool_bytes : 0;
-        const int nmax = std::max(MAXR + 1, std::min(E->o.chunk, lvl >= 2 ? 10240 : 2048));
+        const int nmax = std::max(MAXR + 1, std::min(E->o.chunk, lvl >= 2 ? 16384 : 2048));
         const size_t need = (size_t)nmax * HC * D * 4 + (size_t)nmax * D * 4 + (size_t)2 * INTER * D * 2 + (64 << 20);
         if (!c.dpool || pb < need) {   // (review pf3 L3: only the split pool has a byte size here)
             if (c.dpool && pb) logf_("card %d: cuBLAS warm-up skipped (pool %.2f GB < %.2f GB scratch)\n", c.dev, pb / 1e9, need / 1e9);
             else logf_("card %d: cuBLAS warm-up skipped (no split pool to use as scratch)\n", c.dev);
             continue;
         }
-        uint8_t* p = c.dpool;
-        float* X = (float*)p;                                       // [nmax][HC * D] fp32 (also read as bf16)
-        float* Y = (float*)(p + (size_t)nmax * HC * D * 4);         // [nmax][D] fp32 (>= [nmax][2 * INTER])
-        bf16* Wb = (bf16*)((uint8_t*)Y + (size_t)nmax * D * 4);     // [2 * INTER][D] bf16 (any weight)
-        bool ok = true;
-        auto gb = [&](const bf16* x, int ldx, int ldc, int n, int N, int K) {   // = gemm_bf16 without the abort
-            if (!ok) return;
-            float al = 1.f, be = 0.f;
-            ok = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, N, n, K, &al, Wb, CUDA_R_16BF, ldx, x, CUDA_R_16BF, ldx, &be, Y,
-                              CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
-            ncall += ok;
-        };
-        auto sg = [&](int ldx, int ldc, int n, int N, int K) {   // = sgemm without the abort
-            if (!ok) return;
-            float al = 1.f, be = 0.f;
-            ok = cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, N, n, K, &al, (const float*)Wb, ldx, X, ldx, &be, Y, ldc) ==
-                 CUBLAS_STATUS_SUCCESS;
-            ncall += ok;
-        };
-        DCK(cudaMemsetAsync(p, 0, need, c.st));                     // (zeros: no NaN / denormal paths)
-        std::vector<int> ns;
-        if (lvl == 1) ns = {std::min(nmax, 512)};
-        else for (int n = 16; n <= nmax; n *= 2) ns.push_back(n);
-        if (lvl >= 2 && ns.back() != nmax) ns.push_back(nmax);
-        for (int n : ns) {
-            sg(HC * D, NMIX, n, NMIX, HC * D);           // hc mixes
-            sg(D, NE, n, NE, D);                         // router
-            gb((const bf16*)X, D, NE, n, NE, D);         // [dsv4-pf3-pfx] predictor
-        }
-        // routed experts on the cuBLAS path (> DSV4_FXMAX rows): w1 / w3 and w2
-        std::vector<int> ms;
-        if (lvl == 1) ms = {256};
-        else for (int m = 129; m <= std::min(nmax, 4096); m = m < 512 ? m + 64 : m * 3 / 2) ms.push_back(m);
-        for (int m : ms) {
-            gb((const bf16*)X, D, 2 * INTER, m, 2 * INTER, D);
-            gb((const bf16*)X, INTER, D, m, D, INTER);
-        }
-        const cudaError_t se = cudaStreamSynchronize(c.st);
-        if (!ok || se != cudaSuccess) {
-            logf_("WARNING card %d: cuBLAS warm-up stopped (%s): its kernels load at the first prefill\n", c.dev,
-                  se != cudaSuccess ? cudaGetErrorString(se) : "cuBLAS error");
-            (void)cudaGetLastError();
-        }
+        ncall += blas_warm_buf(E, c, c.dpool, pb, lvl);
     }
-    logf_("cuBLAS warm-up (level %d): %d GEMMs on %zu cards in %.0f ms\n", lvl, ncall, E->cards.size(), ms_since(t0));
+    if (ncall > 0 || nalready == 0)
+        logf_("cuBLAS warm-up (level %d): %d GEMMs on %zu cards in %.0f ms\n", lvl, ncall, E->cards.size(), ms_since(t0));
 }
 // [dsv4-pf17-egmirror] review pf17b M3: the extents of [off, off + len) of fd, merged where both the logical and the
 // physical ranges continue; false (err set) on an ioctl failure, a hole or an extent whose bytes are not plainly on disk

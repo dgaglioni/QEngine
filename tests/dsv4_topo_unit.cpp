@@ -34,7 +34,7 @@ int main() {
         auto M = build_cpu_core_map_from_topo(t, 0, 1);
         assert(M.n_phys == 32 && M.flattened_l3 && M.ccx_width == 8);
         assert(M.os_cpus.size() == 4 && M.enq_cpus.size() == 1 && M.lane_cpus.size() == 27);
-        assert(!M.tp_lane_shared && M.default_spin_us == 3000);
+        assert(!M.tp_lane_shared && M.default_spin_us == 8000);
         // Stride-8 striping: first 4 lane CPUs should span buckets 0, 8, 16, 24!
         assert(M.lane_cpus[0] == 0 && M.lane_cpus[1] == 8 && M.lane_cpus[2] == 16 && M.lane_cpus[3] == 24);
         check_no_dup(M.lane_cpus, "epyc32_vm");
@@ -48,7 +48,7 @@ int main() {
         for (int c = 0; c < 64; c++) t.push_back({64 + c, 0, c, (c / 8) * 8, 0, false, true});
         auto M = build_cpu_core_map_from_topo(t, 0, 1);
         assert(M.n_phys == 64 && !M.flattened_l3 && M.n_l3_domains == 8 && M.ccx_width == 8);
-        assert(M.lane_cpus.size() == 32 && !M.tp_lane_shared && M.default_spin_us == 3000);
+        assert(M.lane_cpus.size() == 32 && !M.tp_lane_shared && M.default_spin_us == 8000);
         for (int c : M.lane_cpus) assert(c < 64);  // strictly physical cores
         assert(M.lane_cpus[0] == 0 && M.lane_cpus[1] == 8 && M.lane_cpus[7] == 56);
         printf("PASS 2: 64C/128T 1P EPYC (8 CCDs striped, SMT deduped, 1P cap=32)\n");

@@ -202,8 +202,11 @@
                 }
             }
             // Native FP4 swap tier: resident non-tail experts don't need 3,700 redundant pinned host copies
-            // (line 630 converts them to empty hfree buffers anyway); keeping 64 swap homes saves ~64 GiB RAM & ~25 s load!
+            // (line 630 converts them to empty hfree buffers anyway); keeping 256 swap homes (scaled down on tighter RAM)
+            // prevents 4-pass in-flight swap starvation across 40 layers while saving ~60 GiB RAM & ~25 s load!
             const bool trim_swap_homes = E->ckpt_native && E->swap && !m23pool;
+            const int swap_home_keep = (budget - need > 48.0 * 1073741824.0) ? 256
+                                     : (budget - need > 24.0 * 1073741824.0) ? 128 : 64;
             if (need + opt > budget || trim_swap_homes) {
                 std::sort(optl.begin(), optl.end());
                 int nnt = 0;   // review r13 L1: only non-tail copies can become homes
@@ -219,7 +222,7 @@
                     Layer& W = E->L[pr.second / NE];
                     int e = pr.second % NE;
                     if (in_tail(E, W.h_slot[e])) continue;   // review r9 H1
-                    if (E->swap && nnt - ndrop <= 64) break;   // R13: keep >= 64 non-tail copies as the first homes
+                    if (E->swap && nnt - ndrop <= swap_home_keep) break;   // R13: keep >= swap_home_keep non-tail copies as homes
                     if (m23pool) {   // review r16 M1: seeded from the checkpoint, static in its slot, no host copy
                         if (ndl[pr.second / NE] >= nsa[pr.second / NE]) continue;   // review r20 M1
                         ndl[pr.second / NE]++;
@@ -762,6 +765,7 @@
         DCK(cudaHostGetDevicePointer((void**)&E->d_hpred2, p, 0));
         E->prev_ids.assign(NL * TOPK, -1);
         E->cpu_map = build_cpu_core_map(o.cpu_threads, 1);
+        E->o.cpu_threads = (int)E->cpu_map.lane_cpus.size();
         E->runahead = false;   // run-ahead decode comes with the enqueue thread (alone ~1 % slower than the synchronous path, R3-3)
         E->enq_thread = getenv("DSV4_NOENQT") == nullptr;   // R9 default (R9-5); DSV4_NOENQT=1: one host thread
         if (E->enq_thread) {
@@ -858,7 +862,7 @@
         if (cudaHostAlloc((void**)&E->h_cxq, (size_t)o.chunk * D * 2, cudaHostAllocPortable) == cudaSuccess &&
             cudaHostAlloc((void**)&E->h_cy, (size_t)NE * E_cpu_max * D * 4, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
             E->pfcpu.start(cpus);
-            logf_("prefill CPU experts: <= %d rows on %d CPU threads (%.0f GB/s modelled)\n", E_cpu_max, (int)cpus.size(), E_cpu_bw);
+            logf_("prefill CPU experts: <= %d rows on %d CPU threads (%.0f GB/s modelled)\n", E_cpu_max, (int)cpus.size(), cpu_pf_bw(E));
         } else {
             cudaGetLastError();
             if (E->h_cxq) { cudaFreeHost(E->h_cxq); E->h_cxq = nullptr; }

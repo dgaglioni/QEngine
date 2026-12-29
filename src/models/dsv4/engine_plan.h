@@ -117,20 +117,27 @@ double layer_cut(int nc, int nl, int last_max, F value, std::vector<int>& cut) {
     return best;
 }
 
-// DSV4_NC: unset / empty = 3 (whatever the box has), "2", "3", "4"; anything else is refused. Returns the card
-// count, or 0 with the reason in err.
+// DSV4_NC: unset / empty / "auto" = auto-detect clamp(visible, 2, 4) so 2-, 3-, and 4-GPU rigs all work out of the
+// box across dsv4_run, libqdsv4, and server; explicit "2", "3", "4" pins strictly. Returns card count, or 0 + err.
 inline int card_count(const char* v, int visible, std::string& err) {
-    if (!v || !*v) return 3;
+    if (!v || !*v || std::string(v) == "auto") {
+        if (visible < 2) {
+            err = "DeepSeek-V4.1-Flash needs at least 2 visible GPUs, found " + std::to_string(visible) +
+                  " (CUDA_VISIBLE_DEVICES)";
+            return 0;
+        }
+        return visible >= 4 ? 4 : visible;
+    }
     char* end = nullptr;
     const long n = strtol(v, &end, 10);
     if (end == v || *end || (n != 2 && n != 3 && n != 4)) {
         err = std::string("DSV4_NC=") + v +
-              ": DeepSeek runs on 3 cards (the default), 2 (DSV4_NC=2, opt-in) or 4 (DSV4_NC=4)";
+              ": DeepSeek runs on 2, 3, or 4 cards (or unset / auto to use all visible GPUs up to 4)";
         return 0;
     }
     if (visible < n) {
         err = std::string("DSV4_NC=") + v + " needs " + std::to_string(n) + " visible GPUs, found " + std::to_string(visible) +
-              " (CUDA_VISIBLE_DEVICES); unset DSV4_NC for 3 cards";
+              " (CUDA_VISIBLE_DEVICES); unset DSV4_NC to auto-detect";
         return 0;
     }
     return (int)n;

@@ -311,6 +311,34 @@ __global__ void __launch_bounds__(128) k_mxfp4_w13_mma(const Mxfp4Plan* __restri
     }
 }
 
+// Fused GLU + FP8-round + BF16 write into hb (resident) OR zero-fill yx (non-resident) in ONE launch!
+// Replaces k_moe_glu_q (FP32 write) + k_mxfp4_h2b_and_zero (FP32 read -> BF16 write + zero yx): bit-exact!
+// Grid: dim3(D / 256, R * TOPK) = dim3(20, R * TOPK), block: 256 (8 warps/block).
+__global__ void __launch_bounds__(256) k_mxfp4_glu_q_hb(const float* __restrict__ gu,
+                                                        const float* __restrict__ w,
+                                                        const int* __restrict__ ids,
+                                                        const int* __restrict__ ls,
+                                                        int R,
+                                                        bf16* __restrict__ hb,
+                                                        float* __restrict__ yx) {
+    const int rk = blockIdx.y;
+    const int ex = ids[rk];
+    const int sl = (ex >= 0 && ex < NE) ? ls[ex] : -1;
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (sl < 0) {
+        if (c < D) yx[(size_t)rk * D + c] = 0.f;
+        return;
+    }
+    if (c >= INTER) return;
+    const float g = fminf(gu[(size_t)rk * 2 * INTER + c], CLAMP);
+    const float u = fminf(fmaxf(gu[(size_t)rk * 2 * INTER + INTER + c], -CLAMP), CLAMP);
+    const float v = w[rk] * (siluf_(g) * u);
+    const float am = fmaxf(warp_max(fabsf(v)), 1e-4f);
+    const float s8 = pow2ceil_f(am * (1.f / 448.f));
+    const float vf = e4m3_rne(fminf(fmaxf(v / s8, -448.f), 448.f)) * s8;
+    hb[(size_t)rk * INTER + c] = __float2bfloat16_rn(vf);
+}
+
 // Convert d_hh[R * TOPK][INTER] FP32 -> hb[R * TOPK][INTER] BF16 (only for resident pairs) and zero d_yx for non-resident pairs.
 __global__ void __launch_bounds__(256) k_mxfp4_h2b_and_zero(const float* __restrict__ hh,
                                                             const int* __restrict__ ids,
@@ -638,6 +666,14 @@ inline void mxfp4_decode_w2(const Mxfp4Plan* d_plan, const int* ids, const int* 
                             const float* hh, int R, const uint8_t* slots, size_t xbytes,
                             bf16* d_hb, float* d_yx, cudaStream_t st) {
     k_mxfp4_h2b_and_zero<<<dim3(8, R * TOPK), 256, 0, st>>>(hh, ids, ls, R, d_hb, d_yx);
+    k_mxfp4_w2_mma<<<dim3(D / 16, R * TOPK), 128, 0, st>>>(d_plan, d_hb, slots, xbytes, R, d_yx);
+}
+
+inline void mxfp4_decode_glu_w2(const Mxfp4Plan* d_plan, const float* d_gu, const float* rw,
+                                const int* ids, const int* ls, int R,
+                                const uint8_t* slots, size_t xbytes,
+                                bf16* d_hb, float* d_yx, cudaStream_t st) {
+    k_mxfp4_glu_q_hb<<<dim3(D / 256, R * TOPK), 256, 0, st>>>(d_gu, rw, ids, ls, R, d_hb, d_yx);
     k_mxfp4_w2_mma<<<dim3(D / 16, R * TOPK), 128, 0, st>>>(d_plan, d_hb, slots, xbytes, R, d_yx);
 }
 

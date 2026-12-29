@@ -138,18 +138,25 @@ static const cpu_set_t g_init_aff = [] {   // review pf M2: the allowed CPUs at 
     return a;
 }();
 static void pf_helper_pin(const Engine* E, int i) {
-    // review pf M2: a CPU of the allowed set outside the lane (CPUs 0 .. cpu_threads - 1) and not the enqueue thread's
-    // (the last allowed one), counted from the top; none -> the allowed set minus the lane (or minus CPU 0)
-    const cpu_set_t al = g_init_aff;   // (the caller is pinned to CPU 0: the process's mask from before any pinning)
-    const int t = E->o.cpu_threads;
-    std::vector<int> fr;
-    for (int k = CPU_SETSIZE - 1; k >= 0; k--)
-        if (CPU_ISSET(k, &al) && k >= t) fr.push_back(k);
+    // Portable topology-aware prefill helper pinning: pick from os_cpus (disjoint from lane_cpus and enq_cpus),
+    // falling back to any allowed CPU outside lane_cpus (never collides with striped CCD lane workers!)
     cpu_set_t cs;
     CPU_ZERO(&cs);
-    if ((int)fr.size() > 1 + i) CPU_SET(fr[1 + i], &cs);   // fr[0]: the enqueue thread's CPU
-    else if (!fr.empty()) for (int k : fr) CPU_SET(k, &cs);
-    else for (int k = 1; k < CPU_SETSIZE; k++) if (CPU_ISSET(k, &al)) CPU_SET(k, &cs);
+    if (!E->cpu_map.os_cpus.empty()) {
+        CPU_SET(E->cpu_map.os_cpus[(size_t)i % E->cpu_map.os_cpus.size()], &cs);
+    } else {
+        const cpu_set_t al = g_init_aff;
+        std::vector<int> fr;
+        for (int k = CPU_SETSIZE - 1; k >= 0; k--) {
+            if (!CPU_ISSET(k, &al)) continue;
+            bool in_lane = false;
+            for (int lc : E->cpu_map.lane_cpus) if (lc == k) { in_lane = true; break; }
+            if (!in_lane) fr.push_back(k);
+        }
+        if ((int)fr.size() > i) CPU_SET(fr[i], &cs);
+        else if (!fr.empty()) for (int k : fr) CPU_SET(k, &cs);
+        else for (int k = 1; k < CPU_SETSIZE; k++) if (CPU_ISSET(k, &al)) CPU_SET(k, &cs);
+    }
     if (CPU_COUNT(&cs) == 0 || pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs) != 0) {
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) logf_("warning: prefill helper thread pinning failed (it runs with the caller's mask)\n");
@@ -162,7 +169,11 @@ struct IlvModel {
     // review pf2 M1: a fused expert (fx_test: 52 us at m <= 8, 66 at 18, 99-115 at 33-64, 199-221 at 95-128) holds
     // its stage buffer until k_fx2 ends (stage free = its whole compute)
     static double comp_fx(int m) { return 0.05 + 0.0013 * m; }
-    static bool fx(int m, XFmt f) { return !E_fx_off && m <= E_fx_max && fx_ok(f); }
+    static bool fx(int m, XFmt f) {
+        if (E_fx_off) return false;
+        if (f == XF_FP4) return m <= E_fx_fp4_max;
+        return m <= E_fx_max && fx_ok(f);
+    }
     static double cost(int m, XFmt f) { return fx(m, f) ? comp_fx(m) : comp(m); }
     static double dq(int m, XFmt f) { return fx(m, f) ? comp_fx(m) : DQ; }
 };

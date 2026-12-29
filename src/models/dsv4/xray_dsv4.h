@@ -15,6 +15,7 @@
 // - DSV4_EG_SCALE_RAM=1|0    : Toggle native Engram scales preloaded in RAM (2x fewer NVMe IOPS)
 // - DSV4_EG_CACHE_GIB=auto|N : Hot-row Engram FP8 weight cache size in GiB (0 = off)
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -59,15 +60,19 @@ struct XrayM {
     double lane_bytes = 0.0;
 };
 
-// Adaptive 2-parameter Huber-reweighted RLS model of verify pass latency T(R) = a + b * R
-// + online per-position conditional acceptance calibration p_cal(j) (ported from GLM-5.3-Flash).
+// Adaptive 2-parameter per-R exponentially-weighted binned WLS model of verify pass latency T(R) = a + b * R
+// + online per-position conditional acceptance calibration p_cal(j).
+// Each R in [1..6] keeps independent bin memory so narrow-R stretches never collapse the slope b,
+// and Huber outlier clipping (delta=15 ms) suppresses OS/thermal spikes without clipping genuine hit-rate variance.
 struct DsparkOpt {
-    bool enabled = false;
-    double a = 14.0;      // fixed pass overhead ms (attention + dense + head + draft)
-    double b = 2.8;       // marginal cost per extra verify row ms (cold MoE + extra compute)
-    double p00 = 10.0, p01 = 0.0, p11 = 1.0;  // 2x2 RLS inverse covariance
-    double lambda = 0.97; // forgetting factor
-    double huber_delta = 3.0;
+    bool enabled = false;  // Opt-in via DSV4_DF_OPT=1 (stock dspark_tau=0.50 won Probe C A/B on narrative+code)
+    double a = 11.0;      // fixed pass overhead ms (attention + dense + head + draft)
+    double b = 11.0;      // marginal cost per extra verify row ms (hybrid CPU cold MoE; adapts to any rig)
+    double a0 = 11.0, b0 = 11.0;   // gentle prior anchor
+    double bin_t[7] = {0.0, 22.0, 33.0, 44.0, 55.0, 66.0, 77.0};
+    double bin_w[7] = {};
+    double bin_decay = 0.985;
+    double huber_delta = 15.0;
     long n_obs = 0;
     // Per-depth calibration scale: ratio of realized accept to raw sigmoid(dconf)
     double cal_num[5] = {8.0, 8.0, 8.0, 8.0, 8.0};
@@ -76,34 +81,56 @@ struct DsparkOpt {
     double pred_err_sum = 0.0;
 
     void reset() {
-        a = 14.0; b = 2.8;
-        p00 = 10.0; p01 = 0.0; p11 = 1.0;
+        a = a0; b = b0;
+        for (int r = 1; r <= 6; r++) { bin_t[r] = a0 + b0 * (double)r; bin_w[r] = 0.0; }
         n_obs = 0; pred_err_sum = 0.0;
         for (int i = 0; i < 5; i++) { cal_num[i] = 8.0; cal_den[i] = 8.0; }
         for (int i = 0; i < 6; i++) k_hist[i] = 0;
     }
 
+    void refit() {
+        // Weighted least squares over per-R bins + adaptive prior anchor (vanishes once >=2 R bins have data!)
+        double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+        int nbins = 0;
+        for (int r = 1; r <= 6; r++) {
+            if (bin_w[r] <= 0.0) continue;
+            nbins++;
+            const double w = std::min(bin_w[r], 25.0);
+            const double x = (double)r;
+            const double y = bin_t[r];
+            sw += w; sx += w * x; sy += w * y; sxx += w * x * x; sxy += w * x * y;
+        }
+        const double wp = (nbins >= 2 && sw >= 10.0) ? (0.25 / (1.0 + 0.1 * sw)) : 0.5;
+        for (int r : {1, 6}) {
+            const double yr = a0 + b0 * (double)r;
+            sw += wp; sx += wp * r; sy += wp * yr; sxx += wp * r * r; sxy += wp * r * yr;
+        }
+        const double det = sw * sxx - sx * sx;
+        if (det > 1e-9) {
+            const double na = (sxx * sy - sx * sxy) / det;
+            const double nb = (sw * sxy - sx * sy) / det;
+            a = std::clamp(na, 1.0, 500.0);
+            b = std::clamp(nb, 0.05, 100.0);
+        }
+    }
+
     void observe_pass(int R, double pass_ms) {
-        if (R < 1 || R > 8 || !(pass_ms > 0.1 && pass_ms < 5000.0)) return;
-        const double x0 = 1.0, x1 = (double)R;
-        const double yhat = a * x0 + b * x1;
+        if (R < 1 || R > 6 || !(pass_ms > 0.1 && pass_ms < 5000.0)) return;
+        const double yhat = a + b * (double)R;
         const double err = pass_ms - yhat;
         pred_err_sum += std::abs(err);
-        // Huber weight suppresses thermal/OS spikes without discarding steady-state shifts
-        const double w = (std::abs(err) <= huber_delta) ? 1.0 : (huber_delta / std::abs(err));
-        const double il = 1.0 / lambda;
-        const double q00 = p00 * il, q01 = p01 * il, q11 = p11 * il;
-        const double px0 = q00 * x0 + q01 * x1;
-        const double px1 = q01 * x0 + q11 * x1;
-        const double denom = (1.0 / w) + x0 * px0 + x1 * px1;
-        if (denom <= 1e-12) return;
-        const double k0 = px0 / denom, k1 = px1 / denom;
-        a = std::clamp(a + k0 * err, 1.0, 500.0);
-        b = std::clamp(b + k1 * err, 0.05, 100.0);
-        p00 = std::max(1e-6, q00 - k0 * px0);
-        p01 = q01 - k0 * px1;
-        p11 = std::max(1e-6, q11 - k1 * px1);
+        if (bin_w[R] <= 0.0) {
+            bin_t[R] = pass_ms;
+            bin_w[R] = 1.0;
+        } else {
+            const double berr = pass_ms - bin_t[R];
+            const double hw = (std::abs(berr) <= huber_delta) ? 1.0 : (huber_delta / std::abs(berr));
+            const double nw = bin_w[R] * bin_decay + hw;
+            bin_t[R] = (bin_t[R] * bin_w[R] * bin_decay + pass_ms * hw) / nw;
+            bin_w[R] = std::min(nw, 50.0);
+        }
         n_obs++;
+        refit();
     }
 
     void observe_accept(int nd, int accepted, const float* raw_p) {
@@ -124,7 +151,8 @@ struct DsparkOpt {
         double exp_toks = 1.0;
         for (int k = 0; k <= max_nd; k++) {
             if (k > 0) {
-                const double scale = std::clamp(cal_num[k - 1] / std::max(1e-6, cal_den[k - 1]), 0.35, 1.35);
+                // Clamp calibration scale <= 1.0 so high-confidence (0.9->1.0) hits never over-inflate boundary drafts!
+                const double scale = std::clamp(cal_num[k - 1] / std::max(1e-6, cal_den[k - 1]), 0.40, 1.00);
                 const double pj = std::clamp((double)raw_p[k - 1] * scale, 0.0, 0.995);
                 cum_p *= pj;
                 exp_toks += cum_p;
@@ -189,7 +217,7 @@ struct XrayState {
         const char* st = getenv("DSV4_STAMP");
         stamp = (st && *st) ? atoi(st) : 0;
         const char* dfo = getenv("DSV4_DF_OPT");
-        df_opt.enabled = dfo && *dfo && atoi(dfo) != 0;
+        df_opt.enabled = (dfo && *dfo && atoi(dfo) != 0);
         const char* jp = getenv("DSV4_XRAY_JSONL");
         std::string np = (jp && *jp) ? jp : "";
         if (np != jsonl_path) {

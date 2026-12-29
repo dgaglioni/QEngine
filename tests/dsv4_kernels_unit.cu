@@ -261,16 +261,28 @@ int main() {
         snprintf(label, sizeof label, "2b. mxfp4_decode_w2  R=%d", R);
         check_eq_f32(label, yx_ref, yx_mma, 1e-5f);
 
+        // Verify fused k_mxfp4_glu_q_hb + w2 is bit-exact to k_moe_glu_q + mxfp4_decode_w2!
+        DCK(cudaMemset(d_yx_mma, 0x3f, (size_t)R * TOPK * D * sizeof(float)));
+        mxfp4_decode_glu_w2(d_plan, d_gu_ref, d_wt, d_ids, d_ls, R, d_frag, xbytes, d_hb, d_yx_mma, 0);
+        DCK(cudaDeviceSynchronize());
+        std::vector<float> yx_fused(R * TOPK * D);
+        DCK(cudaMemcpy(yx_fused.data(), d_yx_mma, yx_fused.size() * 4, cudaMemcpyDeviceToHost));
+        size_t fdiff = 0;
+        for (size_t i = 0; i < yx_fused.size(); i++) fdiff += (memcmp(&yx_fused[i], &yx_mma[i], 4) != 0);
+        printf("[%s] 2c. mxfp4_glu_q_hb R=%d bit-exact diffs=%zu / %zu\n", fdiff == 0 ? "PASS" : "FAIL", R, fdiff, yx_fused.size());
+        if (fdiff != 0) g_fail++;
+
         if (R == 1 || R == 6) {
             float us_ref = bench_us([&]() {
                 k_moe_gemv5<8><<<dim3((2 * INTER + 63) / 64, R * TOPK), 256>>>(d_xq, 0, d_ids, d_ls, d_canon, xbytes, d_gu_ref);
+                k_moe_glu_q<<<(unsigned)(((size_t)R * TOPK * INTER + 255) / 256), 256>>>(d_gu_ref, d_wt, d_ids, d_ls, R, d_hh);
                 k_moe_gemv5<8><<<dim3((D + 63) / 64, R * TOPK), 256>>>(d_hh, 1, d_ids, d_ls, d_canon, xbytes, d_yx_ref);
             });
             float us_mma = bench_us([&]() {
                 mxfp4_decode_w13(d_plan, d_ids, d_ls, d_xq, R, d_frag, xbytes, d_xb, d_gu_mma, 0);
-                mxfp4_decode_w2(d_plan, d_ids, d_ls, d_hh, R, d_frag, xbytes, d_hb, d_yx_mma, 0);
+                mxfp4_decode_glu_w2(d_plan, d_gu_mma, d_wt, d_ids, d_ls, R, d_frag, xbytes, d_hb, d_yx_mma, 0);
             });
-            printf("   bench R=%d: k_moe_gemv5=%.1f us vs mxfp4_mma=%.1f us (%.2fx speedup!)\n",
+            printf("   bench R=%d: gemv5+glu=%.1f us vs mxfp4_fused=%.1f us (%.2fx speedup!)\n",
                    R, us_ref, us_mma, us_ref / us_mma);
         }
     }

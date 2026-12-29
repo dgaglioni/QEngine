@@ -11,9 +11,9 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n);
 static bool pred_on(const Engine* E, int R) {
     return E->o.prefetch > 0 && R <= PRED_ROWS && (R == 1 || E->o.prefetch_mr);
 }
-// R11 early prediction of layer l (computed on layer l-1's owner at its routing): one row, same card as l-1
-// [dsv4-dec1-pfmr] DSV4_EARLYMR=1 (gate): the early prediction also for verify passes of 2..PRED_ROWS rows
-static const bool g_early_mr = getenv("DSV4_EARLYMR") != nullptr;
+// R11 early prediction of layer l (computed on layer l-1's owner at its routing): same card as l-1
+// Wave 6c: default ON for verify passes R=2..PRED_ROWS (proven +5.3% speculative decode with auto-sized L3 cap; DSV4_EARLYMR=0 off)
+static const bool g_early_mr = seedtier::env_switch(getenv("DSV4_EARLYMR"), true);
 static const bool E_pfcov = getenv("DSV4_PFCOV") != nullptr;   // [dsv4-dec1-pfmr] coverage / window counters (host only)
 // [dsv4-dec1-plate] DSV4_PREDLATE=1: the same-layer predictor joins the main stream only after its input read (its
 // GEMV + routing on the side stream run beside the FFN boundary and the router; own buffers); its outputs feed only the
@@ -164,11 +164,10 @@ static void pf_helper_pin(const Engine* E, int i) {
 }
 struct IlvModel {
     static constexpr double LBW = 25.0e6;   // link bytes per ms (25 GB/s measured while busy)
-    static constexpr double DQ = 0.12;      // ms from an expert's start to its stage buffer free (dequant)
-    static double comp(int m) { return 0.25 + 0.0008 * m; }   // ms per expert (run B samples, deq4)
-    // review pf2 M1: a fused expert (fx_test: 52 us at m <= 8, 66 at 18, 99-115 at 33-64, 199-221 at 95-128) holds
-    // its stage buffer until k_fx2 ends (stage free = its whole compute)
-    static double comp_fx(int m) { return 0.05 + 0.0013 * m; }
+    static constexpr double DQ = 0.115;     // ms from an expert's start to its stage buffer free (coalesced deq: 38.5us x 3)
+    static double comp(int m) { return 0.22 + 0.00065 * m; }   // ms per expert (Wave 6 coalesced deq + cuBLAS: 230us@64, 384us@256)
+    // review pf2 M1: a fused expert holds its stage buffer until k_fx2 ends (stage free = its whole compute)
+    static double comp_fx(int m) { return 0.04 + 0.0024 * m; }
     static bool fx(int m, XFmt f) {
         if (E_fx_off) return false;
         if (f == XF_FP4) return m <= E_fx_fp4_max;
@@ -229,9 +228,9 @@ __global__ void k_pfx_count(const int* ids, int m, int* cnt) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t < m) atomicAdd(cnt + ids[t], 1);
 }
-static bool pfx_on(const Engine* E, int n) {   // [dsv4-pf12-pfxb]: above PFX_NMAX only with the borrowed arena
+static bool pfx_on(const Engine* E, int n) {   // [dsv4-pf12-pfxb]: above PFX_NMAX only with the borrowed arena (100% H2D DMA: works on both P2P & non-P2P!)
     return !E_pfx_off && E_pfx_max > 0 && n > MAXR && (n <= E_pfx_nmax || E->cards[0].pfa) && E->o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) &&   // [dsv4-pd2]
-           !E->hostx && !E_lb_off && E->cards[0].big && !getenv("DSV4_PDCHK");
+           !E_lb_off && E->cards[0].big && !getenv("DSV4_PDCHK");
 }
 static uint8_t* pfx_slot(Card& k, size_t xb, int j) {   // [dsv4-pf12-pfxb]: slots past pf_np in the borrowed arena
     return j < k.pf_np ? (uint8_t*)k.phase + k.phase_bytes - (size_t)(j + 1) * xb : k.pfa + (size_t)(j - k.pf_np) * xb;

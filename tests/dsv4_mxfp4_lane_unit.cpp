@@ -55,40 +55,52 @@ static double check_parity(int N, int K, int M, bool test_subnormal_scale) {
     std::vector<std::vector<float>> y_sc(M, std::vector<float>(N, 0.f));
     std::vector<std::vector<float>> y_f32(M, std::vector<float>(N, 0.f));
     std::vector<std::vector<float>> y_i16(M, std::vector<float>(N, 0.f));
-    float *yp_sc[8], *yp_f32[8], *yp_i16[8];
+    std::vector<std::vector<float>> y_i16_2r(M, std::vector<float>(N, 0.f));
+    float *yp_sc[8], *yp_f32[8], *yp_i16[8], *yp_i16_2r[8];
     for (int m = 0; m < M; m++) {
         yp_sc[m] = y_sc[m].data();
         yp_f32[m] = y_f32[m].data();
         yp_i16[m] = y_i16[m].data();
+        yp_i16_2r[m] = y_i16_2r[m].data();
     }
 
     matvec_scalar(q.data(), s.data(), K, 0, N, xe_fp, xo_fp, M, yp_sc);
     matvec_f32_avx2(q.data(), s.data(), K, 0, N, xe_fp, xo_fp, M, yp_f32, N);
     matvec_i16_avx2(q.data(), s.data(), K, 0, N, xeo_ip, xsc_p, M, yp_i16, N);
+    alignas(64) int16_t xp2[8 * 5120];
+    alignas(64) float sp2[8 * (5120 / 32)];
+    if (M == 1) matvec_i16_packed_2r_avx2(q.data(), s.data(), K, 0, N, xeo_ip[0], xsc_p[0], 1, yp_i16_2r, N);
+    else {
+        pack_group_major_i16(xeo_ip, xsc_p, K, M, xp2, sp2);
+        matvec_i16_packed_2r_avx2(q.data(), s.data(), K, 0, N, xp2, sp2, M, yp_i16_2r, N);
+    }
 
-    double ref_l2 = 0.0, d_f32 = 0.0, d_i16 = 0.0;
+    double ref_l2 = 0.0, d_f32 = 0.0, d_i16 = 0.0, d_2r = 0.0;
     for (int m = 0; m < M; m++) {
         for (int r = 0; r < N; r++) {
             double ref = y_sc[m][r];
             double df = y_f32[m][r] - ref;
             double di = y_i16[m][r] - ref;
-            if (!std::isfinite(y_f32[m][r]) || !std::isfinite(y_i16[m][r])) {
+            double d2 = y_i16_2r[m][r] - ref;
+            if (!std::isfinite(y_f32[m][r]) || !std::isfinite(y_i16[m][r]) || !std::isfinite(y_i16_2r[m][r])) {
                 fprintf(stderr, "FAIL: non-finite N=%d K=%d M=%d\n", N, K, M);
                 exit(1);
             }
             ref_l2 += ref * ref;
             d_f32 += df * df;
             d_i16 += di * di;
+            d_2r += d2 * d2;
         }
     }
     double rel_f32 = std::sqrt(d_f32 / std::max(ref_l2, 1e-30));
     double rel_i16 = std::sqrt(d_i16 / std::max(ref_l2, 1e-30));
-    if (rel_f32 > 1e-5 || rel_i16 > 1e-4) {
-        fprintf(stderr, "FAIL: N=%d K=%d M=%d sub=%d rel_f32=%.3e rel_i16=%.3e\n",
-                N, K, M, (int)test_subnormal_scale, rel_f32, rel_i16);
+    double rel_2r = std::sqrt(d_2r / std::max(ref_l2, 1e-30));
+    if (rel_f32 > 1e-5 || rel_i16 > 1e-4 || rel_2r > 1e-4) {
+        fprintf(stderr, "FAIL: N=%d K=%d M=%d sub=%d rel_f32=%.3e rel_i16=%.3e rel_2r=%.3e\n",
+                N, K, M, (int)test_subnormal_scale, rel_f32, rel_i16, rel_2r);
         exit(1);
     }
-    return rel_i16;
+    return std::max(rel_i16, rel_2r);
 }
 
 // Persistent spin-barrier pool (matches real CpuLane — zero thread-spawn noise!)
@@ -141,6 +153,13 @@ static void bench_persistent(const std::vector<int>& cpus, int nt, int M, int mo
                     for (int m = 0; m < M; m++) yp[m] = out.data() + ((size_t)e * M + m) * N;
                     matvec_i16_packed_avx2(qp, qp + qb, K, r0, r1, xp.data(), sp.data(), M, yp, r1);
                 }
+            } else if (mode == 3) {
+                for (int e = 0; e < NMAT; e++) {
+                    const uint8_t* qp = weights.data() + (size_t)e * eb;
+                    float* yp[8];
+                    for (int m = 0; m < M; m++) yp[m] = out.data() + ((size_t)e * M + m) * N;
+                    matvec_i16_packed_2r_avx2(qp, qp + qb, K, r0, r1, xp.data(), sp.data(), M, yp, r1);
+                }
             } else if (mode == 1) {
                 // Separate DRAM pass per m (true un-grouped M1 cost)
                 for (int m = 0; m < M; m++) {
@@ -192,6 +211,13 @@ static void bench_persistent(const std::vector<int>& cpus, int nt, int M, int mo
                 for (int m = 0; m < M; m++) yp[m] = out.data() + ((size_t)e * M + m) * N;
                 matvec_i16_packed_avx2(qp, qp + qb, K, r0, r1, xp.data(), sp.data(), M, yp, r1);
             }
+        } else if (mode == 3) {
+            for (int e = 0; e < NMAT; e++) {
+                const uint8_t* qp = weights.data() + (size_t)e * eb;
+                float* yp[8];
+                for (int m = 0; m < M; m++) yp[m] = out.data() + ((size_t)e * M + m) * N;
+                matvec_i16_packed_2r_avx2(qp, qp + qb, K, r0, r1, xp.data(), sp.data(), M, yp, r1);
+            }
         } else if (mode == 1) {
             for (int m = 0; m < M; m++)
                 for (int e = 0; e < NMAT; e++) {
@@ -224,7 +250,7 @@ static void bench_persistent(const std::vector<int>& cpus, int nt, int M, int mo
     double bytes = (double)NMAT * (double)eb;
     double eff_gb_s = bytes / dt / 1e9;
     double ms_per_expert = (dt * 1e3) * (3.0 / (double)NMAT);
-    const char* mname = mode == 0 ? "multi-row" : mode == 1 ? "M1-DRAM" : "M1-grouped";
+    const char* mname = mode == 0 ? "multi-1r" : mode == 3 ? "multi-2r" : mode == 1 ? "M1-DRAM" : "M1-grouped";
     printf("  nt=%2d M=%d %-11s: %5.2f ms / 200.5MB | eff_BW=%6.1f GB/s | %.3f ms / 18.8MB expert\n",
            nt, M, mname, dt * 1e3, eff_gb_s, ms_per_expert);
 }
@@ -242,13 +268,15 @@ int main() {
     printf("ALL PARITY CHECKS PASSED (worst rel_err=%.2e)\n\n", worst);
 
     auto map = build_cpu_core_map(30, 1);
-    printf("=== Persistent-Pool Thread Sweep (M=1, 200.5 MB pure DRAM streaming) ===\n");
-    for (int nt : {16, 20, 24, 27, 28, 30}) {
-        if (nt <= (int)map.lane_cpus.size()) bench_persistent(map.lane_cpus, nt, 1, 0);
+    printf("=== Wave 6 Multi-Row Sweep (nt=27): 1-row vs 2-row tiled across M=1..6 ===\n");
+    for (int M : {1, 2, 3, 4, 5, 6}) {
+        bench_persistent(map.lane_cpus, 27, M, 0);
+        if (M >= 2) bench_persistent(map.lane_cpus, 27, M, 3);
     }
-    printf("\n=== Verify Pass M=6 (nt=27): M1-DRAM vs M1-grouped(bpx03) vs Multi-Row Packed ===\n");
+    printf("\n=== Verify Pass M=6 (nt=27): M1-DRAM vs M1-grouped(bpx03) vs Multi-1r vs Multi-2r ===\n");
     bench_persistent(map.lane_cpus, 27, 6, 1);
     bench_persistent(map.lane_cpus, 27, 6, 2);
     bench_persistent(map.lane_cpus, 27, 6, 0);
+    bench_persistent(map.lane_cpus, 27, 6, 3);
     return 0;
 }

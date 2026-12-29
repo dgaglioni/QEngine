@@ -105,12 +105,22 @@ int main() {
         printf("PASS 6: Intel 8P/16T+16E (OS on E-cores, enq=P-SMT:%d, lane=8P, shared->spin=0)\n", M.enq_cpus[0]);
     }
 
-    // 7. Live host topology + probe_l3_mb()
+    // 7. Live host topology + detect_l3_mb() (sysfs domain sum on bare metal, persistent-barrier probe on KVM/ESXi)
     auto live = build_cpu_core_map();
-    int l3_mb = probe_l3_mb(live.lane_cpus);
-    printf("PASS 7: LIVE HOST n_phys=%d pcores=%d sockets=%d l3_dom=%d flat=%d ccx=%d os=%zu enq=%zu lane=%zu spin=%d probe_l3=%d MiB\n",
+    const char* l3_src = nullptr;
+    int l3_mb = detect_l3_mb(live, &l3_src);
+    assert(l3_mb >= 16 && l3_src != nullptr);
+    // On >= 24 physical cores (e.g., 32C EPYC 7R13), aggregate physical L3 across CCDs must be >= 64 MiB (not broken 32 MiB!).
+    if (live.n_phys >= 24 && !getenv("DSV4_L3_MB")) {
+        if (l3_mb < 64) {
+            fprintf(stderr, "FAIL: detect_l3_mb=%d MiB [%s] unexpectedly small for %d physical cores\n",
+                    l3_mb, l3_src, live.n_phys);
+            return 1;
+        }
+    }
+    printf("PASS 7: LIVE HOST n_phys=%d pcores=%d sockets=%d l3_dom=%d flat=%d ccx=%d os=%zu enq=%zu lane=%zu spin=%d detect_l3=%d MiB [%s] (pfcap=%d MiB)\n",
            live.n_phys, live.n_pcores, live.n_sockets, live.n_l3_domains, (int)live.flattened_l3,
            live.ccx_width, live.os_cpus.size(), live.enq_cpus.size(), live.lane_cpus.size(),
-           live.default_spin_us, l3_mb);
+           live.default_spin_us, l3_mb, l3_src, (l3_mb * 3) / 4);
     return 0;
 }

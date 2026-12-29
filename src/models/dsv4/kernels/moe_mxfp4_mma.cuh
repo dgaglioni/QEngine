@@ -422,52 +422,64 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_mma(const Mxfp4Plan* __restric
 // ---------------- Prefill: Direct Dequant from Fragment Layout + Fused Small-m MXFP4 MMA ----------------
 
 // Fast prefill dequant of ONE fragment-ordered matrix [N/16][K/64][544 B] -> row-major BF16 [N][K].
-// One warp per 544 B block (16 rows x 64 cols = 1,024 BF16 outputs = 32 values per lane, exact!).
+// Wave 6: Coalesced shared-memory tile transpose + pure BF16 power-of-2 scaling (exact for all e >= 2,
+// exact FP32 fallback for subnormal e <= 1) -> 128-byte coalesced uint4 row-major stores!
+// Launch with blockDim = 256 (8 warps = 8 blocks of 16x64 per CTA), grid = cdiv(nblk * 32, 256).
+__device__ __forceinline__ uint32_t mx_scale_bf2_exact(uint32_t p, uint32_t e) {
+    if (e >= 2u && e <= 252u) {
+        const uint32_t s = (e << 7) & 0xFFFFu;
+        return mx_bmul2(p, s | (s << 16));
+    }
+    const float sc = mx_e8f(e);
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const bf162*>(&p));
+    const bf162 r = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+
 __global__ void __launch_bounds__(256) k_deq_fp4_frag(const uint8_t* __restrict__ src, int N, int K,
                                                       bf16* __restrict__ out) {
+    __shared__ __align__(16) bf16 sm[8][16][72];  // 72 bf16 = 144 B (16B-aligned for uint4 & 0 bank conflicts)
     const int NCK = K / 64;
     const size_t nblk = (size_t)(N / 16) * NCK;
     const size_t blk = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (blk >= nblk) return;
-    const int lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
     const int t = (int)(blk / NCK), c = (int)(blk - (size_t)t * NCK);
     const uint8_t* bp = src + blk * MX_FB;
     const uint4 w = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
     const uint32_t sw = __ldg(reinterpret_cast<const uint32_t*>(bp + 512) + g);
     const uint32_t q[4] = {w.x, w.y, w.z, w.w};
-    const int ra = t * 16 + g, rb = ra + 8;
+    const uint32_t ea0 = sw & 0xffu, eb0 = (sw >> 8) & 0xffu;
+    const uint32_t ea1 = (sw >> 16) & 0xffu, eb1 = (sw >> 24) & 0xffu;
 #pragma unroll
     for (int s = 0; s < 4; s++) {
-        const int gi = s >> 1;
-        const float sa = mx_e8f((sw >> (16 * gi)) & 0xffu);
-        const float sb = mx_e8f((sw >> (16 * gi + 8)) & 0xffu);
-        const int k0 = c * 64 + s * 16 + 2 * tq;
-        // Decode all 4 pairs of E2M1 nibbles -> BF16 -> scale -> store!
-        // a0 = (rb, k0+8), (ra, k0+8)? Check bit positions in mx_e2m1_bf:
-        // mx_e2m1_bf reads bits 12..15 (low half of bf16x2 = b_even) and 28..31 (high half = b_odd).
-        // From k_mxfp4_exp_to_frag:
-        //   b=0..7 at shifts 0,4,8,12,16,20,24,28:
-        //   b=3 (bits 12-15) = (ra, k0),   b=7 (bits 28-31) = (ra, k0+1)  -> mx_e2m1_bf(qs)
-        //   b=2 (bits 8-11)  = (rb, k0),   b=6 (bits 24-27) = (rb, k0+1)  -> mx_e2m1_bf(qs << 4)
-        //   b=1 (bits 4-7)   = (ra, k0+8), b=5 (bits 20-23) = (ra, k0+9)  -> mx_e2m1_bf(qs << 8)
-        //   b=0 (bits 0-3)   = (rb, k0+8), b=4 (bits 16-19) = (rb, k0+9)  -> mx_e2m1_bf(qs << 12)
+        const uint32_t ea = (s < 2) ? ea0 : ea1;
+        const uint32_t eb = (s < 2) ? eb0 : eb1;
+        const int kin = s * 16 + 2 * tq;
         const uint32_t qs = q[s];
-        const uint32_t p0 = mx_bmul2(mx_e2m1_bf(qs), MX_BF_2P126);
-        const uint32_t p1 = mx_bmul2(mx_e2m1_bf(qs << 4), MX_BF_2P126);
-        const uint32_t p2 = mx_bmul2(mx_e2m1_bf(qs << 8), MX_BF_2P126);
-        const uint32_t p3 = mx_bmul2(mx_e2m1_bf(qs << 12), MX_BF_2P126);
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const bf162*>(&p0));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const bf162*>(&p1));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const bf162*>(&p2));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const bf162*>(&p3));
-        *reinterpret_cast<bf162*>(out + (size_t)ra * K + k0) = __floats2bfloat162_rn(f0.x * sa, f0.y * sa);
-        *reinterpret_cast<bf162*>(out + (size_t)rb * K + k0) = __floats2bfloat162_rn(f1.x * sb, f1.y * sb);
-        *reinterpret_cast<bf162*>(out + (size_t)ra * K + k0 + 8) = __floats2bfloat162_rn(f2.x * sa, f2.y * sa);
-        *reinterpret_cast<bf162*>(out + (size_t)rb * K + k0 + 8) = __floats2bfloat162_rn(f3.x * sb, f3.y * sb);
+        const uint32_t p0 = mx_scale_bf2_exact(mx_bmul2(mx_e2m1_bf(qs), MX_BF_2P126), ea);
+        const uint32_t p1 = mx_scale_bf2_exact(mx_bmul2(mx_e2m1_bf(qs << 4), MX_BF_2P126), eb);
+        const uint32_t p2 = mx_scale_bf2_exact(mx_bmul2(mx_e2m1_bf(qs << 8), MX_BF_2P126), ea);
+        const uint32_t p3 = mx_scale_bf2_exact(mx_bmul2(mx_e2m1_bf(qs << 12), MX_BF_2P126), eb);
+        *reinterpret_cast<uint32_t*>(&sm[warp][g][kin]) = p0;
+        *reinterpret_cast<uint32_t*>(&sm[warp][g + 8][kin]) = p1;
+        *reinterpret_cast<uint32_t*>(&sm[warp][g][kin + 8]) = p2;
+        *reinterpret_cast<uint32_t*>(&sm[warp][g + 8][kin + 8]) = p3;
+    }
+    __syncwarp();
+    // 128-byte coalesced row-major uint4 stores (8 adjacent lanes write 1 full 64-bf16 = 128 B row!)
+    bf16* dst_base = out + (size_t)(t * 16) * K + c * 64;
+#pragma unroll
+    for (int it = 0; it < 4; it++) {
+        const int idx = it * 32 + lane;
+        const int rl = idx >> 3;
+        const int cu4 = idx & 7;
+        *reinterpret_cast<uint4*>(dst_base + (size_t)rl * K + cu4 * 8) =
+            *reinterpret_cast<const uint4*>(&sm[warp][rl][cu4 * 8]);
     }
 }
 
-// Fused on-the-fly prefill MXFP4 MMA for small-m (1 <= m <= 64) routed experts!
+// Fused on-the-fly prefill MXFP4 MMA for small-m (1 <= m <= 80 FRAG / <= 48 CANON) routed experts!
 // Eliminates writing 70.8 MB of BF16 dequantized weights to VRAM + re-reading in cuBLAS.
 // Works for BOTH canonical XF_FP4 (FRAG=false, e.g. host-staged experts) and FB=544 B fragment slots (FRAG=true)!
 // Each block handles ONE 16-row output tile and up to 8 token rows (tile_m = blockIdx.y, rows [8*tile_m, min(m, 8*tile_m+8))).

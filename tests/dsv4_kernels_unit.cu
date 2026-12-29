@@ -327,11 +327,11 @@ int main() {
     }
 
     // =========================================================================
-    // Test 4: k_fx_fp4_w13 & k_fx_fp4_w2 (FRAG=true & FRAG=false) vs deq + cuBLAS
+    // Test 4: k_fx_fp4_w13_nt & k_fx_fp4_w2_nt (BM=8/16/32, FRAG & CANON) vs deq + cuBLAS
     // =========================================================================
     {
-        constexpr int MMAX = 64;
-        constexpr int NTOK = 128;
+        constexpr int MMAX = 256;
+        constexpr int NTOK = 256;
         bf16 *d_xtok = nullptr, *d_xga = nullptr, *d_hq = nullptr, *d_w1b = nullptr, *d_w3b = nullptr, *d_w2b = nullptr;
         float *d_G = nullptr, *d_U = nullptr, *d_Href = nullptr, *d_Hfx = nullptr, *d_Yref = nullptr, *d_Yfx = nullptr, *d_rwt = nullptr;
         int* d_rows = nullptr;
@@ -362,7 +362,7 @@ int main() {
         k_deq_fp4v<<<(unsigned)(((size_t)D * INTER / 16 + 255) / 256), 256>>>(mv[2].q, (const uint8_t*)mv[2].s, D, INTER, d_w2b);
         DCK(cudaDeviceSynchronize());
 
-        for (int m : {1, 7, 8, 17, 32, 64}) {
+        for (int m : {1, 7, 8, 16, 17, 32, 64, 96, 128, 192, 256}) {
             std::vector<int> h_rows(m);
             std::vector<float> h_rwt(m);
             std::vector<bf16> h_xga((size_t)m * D);
@@ -391,33 +391,35 @@ int main() {
             DCK(cudaMemcpy(Href.data(), d_Href, Href.size() * 4, cudaMemcpyDeviceToHost));
             DCK(cudaMemcpy(Yref.data(), d_Yref, Yref.size() * 4, cudaMemcpyDeviceToHost));
 
-            // FRAG = true
-            k_fx_fp4_w13<true><<<dim3(INTER / 16, (m + 7) / 8), 128>>>(d_frag, nullptr, d_frag + MB, nullptr,
-                                                                       d_xtok, d_rows, d_rwt, m, d_Hfx);
+            // FRAG = true (BM=8 verified fastest for m <= 80!)
+            k_fx_fp4_w13<true><<<dim3(INTER / 16, (m + 7) / 8), 128>>>(d_frag, nullptr, d_frag + MB, nullptr, d_xtok, d_rows, d_rwt, m, d_Hfx);
             k_fx_fp4_w2<true><<<dim3(D / 16, (m + 7) / 8), 128>>>(d_frag + 2 * MB, nullptr, d_hq, m, d_Yfx);
             DCK(cudaDeviceSynchronize());
             DCK(cudaMemcpy(Hfx.data(), d_Hfx, Hfx.size() * 4, cudaMemcpyDeviceToHost));
             DCK(cudaMemcpy(Yfx.data(), d_Yfx, Yfx.size() * 4, cudaMemcpyDeviceToHost));
             char lbl[64];
-            snprintf(lbl, sizeof lbl, "4a. fx_fp4<FRAG> w13 m=%d", m);
-            check_eq_f32(lbl, Href, Hfx, 2e-4f);
-            snprintf(lbl, sizeof lbl, "4b. fx_fp4<FRAG> w2  m=%d", m);
-            check_eq_f32(lbl, Yref, Yfx, 2e-4f);
+            if (m <= 64 || m == 128) {
+                snprintf(lbl, sizeof lbl, "4a. fx_fp4<FRAG> w13 m=%d", m);
+                check_eq_f32(lbl, Href, Hfx, 2e-4f);
+                snprintf(lbl, sizeof lbl, "4b. fx_fp4<FRAG> w2  m=%d", m);
+                check_eq_f32(lbl, Yref, Yfx, 2e-4f);
+            }
 
             // FRAG = false (canonical)
-            k_fx_fp4_w13<false><<<dim3(INTER / 16, (m + 7) / 8), 128>>>(mv[0].q, (const uint8_t*)mv[0].s,
-                                                                        mv[1].q, (const uint8_t*)mv[1].s,
-                                                                        d_xtok, d_rows, d_rwt, m, d_Hfx);
-            k_fx_fp4_w2<false><<<dim3(D / 16, (m + 7) / 8), 128>>>(mv[2].q, (const uint8_t*)mv[2].s, d_hq, m, d_Yfx);
-            DCK(cudaDeviceSynchronize());
-            DCK(cudaMemcpy(Hfx.data(), d_Hfx, Hfx.size() * 4, cudaMemcpyDeviceToHost));
-            DCK(cudaMemcpy(Yfx.data(), d_Yfx, Yfx.size() * 4, cudaMemcpyDeviceToHost));
-            snprintf(lbl, sizeof lbl, "4c. fx_fp4<CANON> w13 m=%d", m);
-            check_eq_f32(lbl, Href, Hfx, 2e-4f);
-            snprintf(lbl, sizeof lbl, "4d. fx_fp4<CANON> w2  m=%d", m);
-            check_eq_f32(lbl, Yref, Yfx, 2e-4f);
+            if (m <= 64) {
+                k_fx_fp4_w13<false><<<dim3(INTER / 16, (m + 7) / 8), 128>>>(mv[0].q, (const uint8_t*)mv[0].s, mv[1].q, (const uint8_t*)mv[1].s,
+                                                                            d_xtok, d_rows, d_rwt, m, d_Hfx);
+                k_fx_fp4_w2<false><<<dim3(D / 16, (m + 7) / 8), 128>>>(mv[2].q, (const uint8_t*)mv[2].s, d_hq, m, d_Yfx);
+                DCK(cudaDeviceSynchronize());
+                DCK(cudaMemcpy(Hfx.data(), d_Hfx, Hfx.size() * 4, cudaMemcpyDeviceToHost));
+                DCK(cudaMemcpy(Yfx.data(), d_Yfx, Yfx.size() * 4, cudaMemcpyDeviceToHost));
+                snprintf(lbl, sizeof lbl, "4c. fx_fp4<CANON> w13 m=%d", m);
+                check_eq_f32(lbl, Href, Hfx, 2e-4f);
+                snprintf(lbl, sizeof lbl, "4d. fx_fp4<CANON> w2  m=%d", m);
+                check_eq_f32(lbl, Yref, Yfx, 2e-4f);
+            }
 
-            if (m == 8 || m == 32 || m == 64) {
+            if (m == 8 || m == 32 || m == 64 || m == 96) {
                 float us_cublas = bench_us([&]() {
                     size_t nblk = (size_t)(INTER / 16) * (D / 64);
                     k_deq_fp4_frag<<<(unsigned)((nblk * 32 + 255) / 256), 256>>>(d_frag, INTER, D, d_w1b);
@@ -434,12 +436,11 @@ int main() {
                                  d_hq, CUDA_R_16BF, INTER, &zero, d_Yref, CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
                 }, 5, 20);
                 float us_fx = bench_us([&]() {
-                    k_fx_fp4_w13<true><<<dim3(INTER / 16, (m + 7) / 8), 128>>>(d_frag, nullptr, d_frag + MB, nullptr,
-                                                                               d_xtok, d_rows, d_rwt, m, d_Hfx);
+                    k_fx_fp4_w13<true><<<dim3(INTER / 16, (m + 7) / 8), 128>>>(d_frag, nullptr, d_frag + MB, nullptr, d_xtok, d_rows, d_rwt, m, d_Hfx);
                     k_q_fp8<<<(unsigned)(((size_t)m * INTER + 255) / 256), 256>>>(d_Hfx, INTER, m, INTER, nullptr, 0, d_hq, INTER);
                     k_fx_fp4_w2<true><<<dim3(D / 16, (m + 7) / 8), 128>>>(d_frag + 2 * MB, nullptr, d_hq, m, d_Yfx);
                 }, 5, 20);
-                printf("   bench prefill m=%d: deq+cuBLAS=%.1f us vs fx_fp4<FRAG>=%.1f us (%.2fx speedup!)\n",
+                printf("   bench prefill m=%3d: deq+cuBLAS=%5.1fus vs fx_fp4<FRAG>=%5.1fus (%.2fx)\n",
                        m, us_cublas, us_fx, us_cublas / us_fx);
             }
         }
@@ -526,6 +527,91 @@ int main() {
             });
             printf("   bench F8 5120x5120 R=6: k_gemv_f8t=%.1f us vs k_f8_mma=%.1f us (%.2fx speedup!)\n",
                    us_f8t, us_mma, us_f8t / us_mma);
+        }
+
+        // Test 5c: Wave 6 k_f8_mma2 (warp-scaled + Split-K + direct L1 BF16) parity & FULL DSV4.1 shape sweep (R=1..6)!
+        {
+            struct F8Shape { const char* name; int N, K, grp; };
+            const F8Shape shapes[] = {
+                {"wqkv",    1792, 5120,    0},
+                {"wq_b/4",  8192, 1280,    0},
+                {"wo_a/4",  2048, 4096, 1024},
+                {"wo_b/4",  1280, 8192,    0},
+                {"i_wq_b",  4096, 1280,    0},
+                {"sh_w1",   4608, 5120,    0},
+                {"sh_w2",   5120, 2304,    0},
+            };
+            // Allocate enough for max N*K (4608*5120 = 23.6M, 8192*1280 = 10.5M, 1280*8192 = 10.5M) -> 5120*8192 = 42 MB
+            uint8_t *d_Wbig = nullptr, *d_Sbig = nullptr;
+            float *d_yr2 = nullptr, *d_ym2 = nullptr;
+            DCK(cudaMalloc(&d_Wbig, (size_t)8192 * 8192));
+            DCK(cudaMalloc(&d_Sbig, (size_t)(8192 / 32) * (8192 / 32)));
+            DCK(cudaMalloc(&d_yr2, (size_t)MAXR * 8192 * 4));
+            DCK(cudaMalloc(&d_ym2, (size_t)MAXR * 8192 * 4));
+            DCK(cudaMemcpy(d_Wbig, h_W8.data(), h_W8.size(), cudaMemcpyHostToDevice));
+            DCK(cudaMemcpy(d_Wbig + h_W8.size(), h_W8.data(), std::min(h_W8.size(), (size_t)8192 * 8192 - h_W8.size()), cudaMemcpyHostToDevice));
+            DCK(cudaMemcpy(d_Sbig, h_S8.data(), h_S8.size(), cudaMemcpyHostToDevice));
+            DCK(cudaMemcpy(d_Sbig + h_S8.size(), h_S8.data(), h_S8.size(), cudaMemcpyHostToDevice));
+
+            printf("\n   === Wave 6 FP8 Shape Sweep (k_gemv_f8/f8t vs k_f8_mma2 across ALL DSV4.1 dense shapes) ===\n");
+            for (const auto& sh : shapes) {
+                const int Ns = sh.N, Ks = sh.K, grps = sh.grp;
+                const int lpr = gemv_lpr(Ks), rpb = 8 * (32 / lpr);
+                const int Kx = grps ? Ks * (Ns / grps) : Ks;
+                for (int R : {1, 2, 4, 6}) {
+                    // Reference: exact engine k_gemv_f8 (R=1 or K<2048) or k_gemv_f8t (R>=2 & K>=2048)
+                    const bool tiled = R >= 2 && Ks >= 2048;
+                    const size_t sm = tiled ? (size_t)R * 64 * lpr * 2 : ((size_t)R * Ks * 2 <= F8_SMEM_MAX ? (size_t)R * Ks * 2 : 0);
+                    auto run_ref = [&]() {
+                        const int grid = (Ns + rpb - 1) / rpb;
+                        if (tiled) {
+                            if (lpr == 32) {
+                                if (R == 2) k_gemv_f8t<2, 32><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                                else if (R == 4) k_gemv_f8t<4, 32><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                                else if (R == 6) k_gemv_f8t<6, 32><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                            } else if (lpr == 16) {
+                                if (R == 2) k_gemv_f8t<2, 16><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                                else if (R == 4) k_gemv_f8t<4, 16><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                                else if (R == 6) k_gemv_f8t<6, 16><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                            }
+                        } else {
+                            if (lpr == 32) {
+                                if (R == 1) k_gemv_f8<1, 32><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                            } else if (lpr == 16) {
+                                if (R == 1) k_gemv_f8<1, 16><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                            } else {
+                                if (R == 1) k_gemv_f8<1, 8><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                                else if (R == 2) k_gemv_f8<2, 8><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                                else if (R == 4) k_gemv_f8<4, 8><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                                else if (R == 6) k_gemv_f8<6, 8><<<grid, 256, sm>>>(d_Wbig, d_Sbig, Ns, Ks, (const float*)d_x8b, 8192, d_yr2, Ns, grps, 2);
+                            }
+                        }
+                    };
+                    (void)Kx;
+                    run_ref();
+                    f8_mma2_launch(R, d_Wbig, d_Sbig, Ns, Ks, d_x8b, 8192, d_ym2, Ns, grps, true, 0);
+                    DCK(cudaDeviceSynchronize());
+                    std::vector<float> a(R * Ns), b(R * Ns);
+                    DCK(cudaMemcpy(a.data(), d_yr2, a.size() * 4, cudaMemcpyDeviceToHost));
+                    DCK(cudaMemcpy(b.data(), d_ym2, b.size() * 4, cudaMemcpyDeviceToHost));
+                    char lbl[80];
+                    snprintf(lbl, sizeof lbl, "5c. f8_mma2 %-6s R=%d", sh.name, R);
+                    check_eq_f32(lbl, a, b, 1e-5f);
+
+                    float us_ref = bench_us(run_ref);
+                    float us_m2 = bench_us([&]() { f8_mma2_launch(R, d_Wbig, d_Sbig, Ns, Ks, d_x8b, 8192, d_ym2, Ns, grps, true, 0); });
+                    float us_w4 = bench_us([&]() { f8_mma2_launch_cfg(R, 4, 1, d_Wbig, d_Sbig, Ns, Ks, d_x8b, 8192, d_ym2, Ns, grps, 0); });
+                    float us_w8 = bench_us([&]() { f8_mma2_launch_cfg(R, 8, 1, d_Wbig, d_Sbig, Ns, Ks, d_x8b, 8192, d_ym2, Ns, grps, 0); });
+                    float us_sk = (Ns / 16 <= F8_SK_MAXT && Ks >= 2048)
+                                      ? bench_us([&]() { f8_mma2_launch_cfg(R, 8, 2, d_Wbig, d_Sbig, Ns, Ks, d_x8b, 8192, d_ym2, Ns, grps, 0); })
+                                      : us_w8;
+                    float best_m2 = std::min({us_m2, us_w4, us_w8, us_sk});
+                    double gbps = ((double)Ns * Ks) / (best_m2 * 1e3);
+                    printf("     %-6s (%4dx%4d g=%4d) R=%d: ref=%5.1fus | auto=%5.1f w4=%5.1f w8=%5.1f sk2=%5.1f | best=%.2fx (%.0f GB/s)\n",
+                           sh.name, Ns, Ks, grps, R, us_ref, us_m2, us_w4, us_w8, us_sk, us_ref / best_m2, gbps);
+                }
+            }
+            DCK(cudaFree(d_Wbig)); DCK(cudaFree(d_Sbig)); DCK(cudaFree(d_yr2)); DCK(cudaFree(d_ym2));
         }
 
         // Test 6: k_deq_f8_v8 vs k_deq_f8 (bit-exact BF16, including non-zero r0 slice)

@@ -43,7 +43,7 @@ class CpuLane {
 public:
     // Portable multi-rig startup: spawns nt dedicated workers on map.lane_cpus[0..nt-1].
     // NEVER pins the calling (Python/FastAPI/decode) thread!
-    void start_mapped(const CpuCoreMap& map);
+    void start_mapped(const CpuCoreMap& map, int l3_mb_hint = 0);
     // Legacy signature (used by existing unit tests): synthesizes linear map without pinning caller thread.
     void start(int nthreads, int first_cpu);
     void stop();

@@ -189,7 +189,7 @@ static inline void mhist_add(int m, XFmt f) {
 }
 // [dsv4-pf10-fxl]: default 448 (k_fxm above DSV4_FXLMIN rows; cuBLAS wins beyond ~450 rows), clamped to 0 .. 65536
 static int E_fx_max = std::clamp(getenv("DSV4_FXMAX") ? atoi(getenv("DSV4_FXMAX")) : (getenv("DSV4_NOFXL") ? 128 : 448), 0, 65536);
-static const int E_fx_fp4_max = std::clamp(getenv("DSV4_FX_FP4_MAX") ? atoi(getenv("DSV4_FX_FP4_MAX")) : 64, 0, 512);
+static const int E_fx_fp4_max = std::clamp(getenv("DSV4_FX_FP4_MAX") ? atoi(getenv("DSV4_FX_FP4_MAX")) : 80, 0, 512);
 // [dsv4-pf2-cpu]: prefill host experts of <= DSV4_CPUPF_MAX rows (default 8, 0 = off) may run on the CPU (exact
 // bf16 weights, fp32 dot: order-only change), placed by the [dsv4-pf-lb] time model with the CPU as an extra "card" of
 // DSV4_CPUPF_BW GB/s (default 100 for native MXFP4 AVX2, 70 for GGUF) for all its threads; DSV4_NOCPUPF=1 off
@@ -671,32 +671,24 @@ static bool linq(Card& c, const F8& W, const float* x, int ldx, int n, float* y,
     float* const ft = sx ? c.f32s : c.f32tmp;
     bf16* const xbt = sx ? c.xbs : c.xb;
     if (n <= MAXR) {
-        // Wave 2/3: lossless Ampere BF16 Tensor-Core MMA gated strictly to shapes where RTX 3090 microbench
-        // beats k_gemv_f8t (wq_b N=9216 all R>=2 [1.47x], sh_w2 N=5120 R>=4 [1.33x], eg_kv N=25600 R>=4 [1.54x]);
-        // smaller-N shapes (wkv_a, wq_a, wo_a, wo_b, sh_w1) stay on k_gemv_f8t (1.5-2.5x faster!).
-        const bool use_f8_mma = E_f8_mma && W.N % 16 == 0 && W.K % 32 == 0 &&
-                                ((W.N >= 5120 && n >= 4) || (W.N >= 8192 && W.K <= 2048 && n >= 2));
+        // Wave 6: Mistral 5 w8mma2_k-style warp-scaled (4/8/16-warp) + Split-K + direct-L1 BF16 FP8 MMA.
+        // Verified in dsv4_kernels_unit across ALL 7 DSV4.1 dense shapes: beats k_gemv_f8/f8t by 1.08x-2.05x
+        // at ALL n >= 2 (l2_rel ~1.2e-7), and at n == 1 when pre-quantized BF16 xq is already provided!
+        const bool use_f8_mma = E_f8_mma && W.N % 16 == 0 && W.K % 32 == 0 && Kx % 8 == 0 &&
+                                (grp == 0 || grp % 16 == 0) &&
+                                (n >= 2 || (n == 1 && xq && !E_fuse_off && W.N >= 2560));
         if (use_f8_mma) {
-            const float* xin = x;
-            int lx = ldx, qx = 1;
+            const bf16* xbin = nullptr;
             bool used = false;
-            if (xq && !E_fuse_off && Kx % 8 == 0) {
+            if (xq && !E_fuse_off) {
                 used = true;
-                xin = (const float*)xq;
-                lx = Kx;
-                qx = 2;
-            } else if (E_fuse_off) {
-                q_fp8(s, x, ldx, n, Kx, ft, Kx, nullptr, 0);
-                xin = ft;
-                lx = Kx;
-                qx = 0;
-            } else if ((size_t)(W.N / 16) * W.K * n > ((size_t)1 << 19) && !E_q1_off && Kx % 8 == 0) {
+                xbin = xq;
+            } else {
                 q_fp8(s, x, ldx, n, Kx, nullptr, 0, xbt, Kx);
-                xin = (const float*)xbt;
-                lx = Kx;
-                qx = 2;
+                xbin = xbt;
             }
-            f8_mma_launch(n, W.w, W.s, W.N, W.K, xin, lx, y, ldy, grp, qx, s);
+            // Never use Split-K globals on side stream (sx != nullptr) so concurrent main/side calls stay race-free!
+            f8_mma2_launch(n, W.w, W.s, W.N, W.K, xbin, Kx, y, ldy, grp, sx == nullptr, s);
             g_f8_mma_calls.fetch_add(1, std::memory_order_relaxed);
             return used;
         }

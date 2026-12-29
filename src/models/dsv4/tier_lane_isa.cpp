@@ -503,55 +503,58 @@ void CpuLane::ISA_FN(prefetch_work)(int id, uint64_t g) {
     PfAcc acc = pf_zero();
     long lines = 0;
     const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
-    for (int x = 0; x < P.n; x++) {
-        if (*P.stop == P.stopval || lines >= max_lines) break;
-        MatView mv[3];
-        const int fm = P.xs[x].fmt;   // read once
-        expert_views((XFmt)fm, P.xs[x].base, mv);
-        for (int m = 0; m < 3; m++) {
+    // Wave 6b (GLM g_pf_gu_first): prefetch Phase-1 gate/up (m=0,1) across all predicted experts FIRST,
+    // then Phase-3 down (m=2) SECOND, so an early routing arrival leaves Phase-1 tiles maximally L3-warm!
+    for (int phase = 0; phase < 2; phase++) {
+        const int m_lo = phase == 0 ? 0 : 2, m_hi = phase == 0 ? 2 : 3;
+        for (int x = 0; x < P.n; x++) {
+            if (*P.stop == P.stopval || lines >= max_lines) goto done;
+            MatView mv[3];
+            const int fm = P.xs[x].fmt;   // read once
+            expert_views((XFmt)fm, P.xs[x].base, mv);
+            for (int m = m_lo; m < m_hi; m++) {
 #if DSV4_ISA_AVX512 && !DSV4_ISA_SKX
-            // [d14-200-s1t7-wire] a sparse job reads w2T (not this copy's w2) and, with T7, a row subset of w3 that is
-            // known only after w1: neither is prefetched
-            if (P.xs[x].w2t && (m == 2 || (m == 1 && P.xs[x].t3 >= 0.f))) continue;
+                if (P.xs[x].w2t && (m == 2 || (m == 1 && P.xs[x].t3 >= 0.f))) continue;
 #endif
-            int b0, b1;
-            split_blocks(Nm[m] / 16, id, nt, b0, b1);
-            const int mf = mat_fmt((XFmt)fm, m);   // R16: per-matrix format (M23)
-            if (P.xs[x].nat[0]) {   // [dsv4-rel-ram]: GGUF rows in place (blocks of cbytes + 2, d inside)
-                const size_t rb = (size_t)(Km[m] / 256) * (gg_cbytes(mf) + gg_sbytes(mf));
-                const uint8_t* q0 = P.xs[x].nat[m] + (size_t)b0 * 16 * rb;
-                const uint8_t* q1 = P.xs[x].nat[m] + (size_t)b1 * 16 * rb;
-                int chk = 0;
-                for (const uint8_t* p = (const uint8_t*)((uintptr_t)q0 & ~(uintptr_t)63); p < q1; p += 64) {
-                    if (++chk == 128) {
-                        chk = 0;
-                        if (*P.stop == P.stopval || gen_.load(std::memory_order_relaxed) != g) goto done;
+                int b0, b1;
+                split_blocks(Nm[m] / 16, id, nt, b0, b1);
+                const int mf = mat_fmt((XFmt)fm, m);   // R16: per-matrix format (M23)
+                if (P.xs[x].nat[0]) {   // [dsv4-rel-ram]: GGUF rows in place (blocks of cbytes + 2, d inside)
+                    const size_t rb = (size_t)(Km[m] / 256) * (gg_cbytes(mf) + gg_sbytes(mf));
+                    const uint8_t* q0 = P.xs[x].nat[m] + (size_t)b0 * 16 * rb;
+                    const uint8_t* q1 = P.xs[x].nat[m] + (size_t)b1 * 16 * rb;
+                    int chk = 0;
+                    for (const uint8_t* p = (const uint8_t*)((uintptr_t)q0 & ~(uintptr_t)63); p < q1; p += 64) {
+                        if (++chk == 128) {
+                            chk = 0;
+                            if (*P.stop == P.stopval || lines >= max_lines || gen_.load(std::memory_order_relaxed) != g) goto done;
+                        }
+                        acc = pf_or(acc, p);
+                        lines++;
                     }
-                    acc = pf_or(acc, p);
-                    lines++;
+                    continue;
                 }
-                continue;
-            }
-            const size_t rb = row_bytes(mf, Km[m]), sb = srow_bytes(mf, Km[m]);
-            const uint8_t* q0 = mv[m].q + (size_t)b0 * 16 * rb;
-            const uint8_t* q1 = mv[m].q + (size_t)b1 * 16 * rb;
-            int chk = 0;
-            for (const uint8_t* p = (const uint8_t*)((uintptr_t)q0 & ~(uintptr_t)63); p < q1; p += 256) {
+                const size_t rb = row_bytes(mf, Km[m]), sb = srow_bytes(mf, Km[m]);
+                const uint8_t* q0 = mv[m].q + (size_t)b0 * 16 * rb;
+                const uint8_t* q1 = mv[m].q + (size_t)b1 * 16 * rb;
+                int chk = 0;
+                for (const uint8_t* p = (const uint8_t*)((uintptr_t)q0 & ~(uintptr_t)63); p < q1; p += 256) {
                     if (++chk == 32) {   // every 8 KB (review r4 M2): stop as soon as the routing has landed
                         chk = 0;
                         if (*P.stop == P.stopval || lines >= max_lines || gen_.load(std::memory_order_relaxed) != g) goto done;
                     }
-                acc = pf_or(acc, p);
-                if (p + 64 < q1) acc = pf_or(acc, p + 64);
-                if (p + 128 < q1) acc = pf_or(acc, p + 128);
-                if (p + 192 < q1) acc = pf_or(acc, p + 192);
-                lines += 4;
-            }
-            const uint8_t* s0 = (const uint8_t*)mv[m].s + (size_t)b0 * 16 * sb;
-            const uint8_t* s1 = (const uint8_t*)mv[m].s + (size_t)b1 * 16 * sb;
-            for (const uint8_t* p = (const uint8_t*)((uintptr_t)s0 & ~(uintptr_t)63); p < s1; p += 64) {
-                acc = pf_or(acc, p);
-                lines++;
+                    acc = pf_or(acc, p);
+                    if (p + 64 < q1) acc = pf_or(acc, p + 64);
+                    if (p + 128 < q1) acc = pf_or(acc, p + 128);
+                    if (p + 192 < q1) acc = pf_or(acc, p + 192);
+                    lines += 4;
+                }
+                const uint8_t* s0 = (const uint8_t*)mv[m].s + (size_t)b0 * 16 * sb;
+                const uint8_t* s1 = (const uint8_t*)mv[m].s + (size_t)b1 * 16 * sb;
+                for (const uint8_t* p = (const uint8_t*)((uintptr_t)s0 & ~(uintptr_t)63); p < s1; p += 64) {
+                    acc = pf_or(acc, p);
+                    lines++;
+                }
             }
         }
     }
@@ -882,10 +885,54 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
             split_blocks(BG, v, nt, a0, a1);
             unit1(u / (a1 - a0), a0 + u % (a1 - a0), a1);
         }, prof ? &stolen1 : nullptr);
+    // Wave 6b (GLM bar_touch / Mistral 5 wait_touch): fast workers waiting at the Phase-1 / Phase-2 barriers
+    // warm their own upcoming Phase-3 w2 rows into L2/L3 cache instead of spinning idle! (DSV4_NOBARTOUCH=1 off)
+    static const bool bar_touch_on = !(getenv("DSV4_NOBARTOUCH") && atoi(getenv("DSV4_NOBARTOUCH")) != 0);
+    int bt_gg = 0, bt_r = 0;
+    int bt_d0 = 0, bt_d1 = 0;
+    split_blocks(D / 16, id, nt, bt_d0, bt_d1);
+    bt_r = bt_d0 * 16;
+    auto bar_touch_w2 = [&] {
+        if (prof) {
+            const auto tn = clk::now();
+            prof_[id].ph[ph++] += std::chrono::duration<double, std::milli>(tn - tp).count();
+            tp = tn;
+        }
+        nb++;
+        uint64_t target = nb * (uint64_t)nt;
+        bar_.fetch_add(1, std::memory_order_acq_rel);
+        while (bar_.load(std::memory_order_acquire) < target) {
+            if (bar_touch_on && bt_gg < ng && bt_r < bt_d1 * 16) {
+                const CpuJob& J0 = jobs_[gj_[gs_[bt_gg]]];
+                const int mf = mat_fmt((XFmt)J0.fmt, 2);
+                if (mf == XF_FP4 && !J0.w2t) {
+                    MatView mv[3];
+                    expert_views((XFmt)J0.fmt, J0.base, mv);
+                    const char* qr = (const char*)(mv[2].q + (size_t)bt_r * (INTER / 2));
+                    for (int off = 0; off < INTER / 2; off += 64) _mm_prefetch(qr + off, _MM_HINT_T1);
+                    const char* sr = (const char*)((const uint8_t*)mv[2].s + (size_t)bt_r * (INTER / 32));
+                    _mm_prefetch(sr, _MM_HINT_T1);
+                    _mm_prefetch(sr + 64, _MM_HINT_T1);
+                    if (++bt_r >= bt_d1 * 16) { bt_r = bt_d0 * 16; bt_gg++; }
+                    continue;
+                } else {
+                    bt_gg++;
+                    continue;
+                }
+            }
+            _mm_pause();
+        }
+        if (prof) {
+            const auto ta = clk::now();
+            prof_[id].wait += std::chrono::duration<double, std::milli>(ta - tp).count();
+            tp = ta;
+            if (ph == 5) prof_[id].n++;
+        }
+    };
     if (sv1) saved_.fetch_add(sv1, std::memory_order_relaxed);   // [d14-200-s1t7-wire]
     if (nw3) sp_w3.fetch_add(nw3, std::memory_order_relaxed);
     nw3 = 0;
-    bar();
+    bar_touch_w2();
     auto t2 = clk::now();
     // phase 2: GLU, FP8 rounding (as the reference's lin_q on h), int8 per row in the job's layout.
     // R13: (job, 128-column group) units over the threads (was one thread per job, ~30 us of a ~160 us layer);
@@ -987,7 +1034,7 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         } else
             quant_row(h, INTER, nullptr, nullptr, &hq_[(size_t)j * INTER], sums, &sums[INTER / 32]);
     }
-    bar();
+    bar_touch_w2();
     auto t3 = clk::now();
     // phase 3: down, 16-row blocks of (job)
     const int BD = D / 16;

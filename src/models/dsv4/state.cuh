@@ -280,6 +280,7 @@ struct Card {
     uint8_t* natbuf[NST] = {};                   // [dsv4-rel-ram]: pinned re-pack buffers of no-copy GGUF experts (prefill staging)
     bool hrows_off = false;                      // its allocation failed: no expert rows from this card
     float* hrows = nullptr;                      // [dsv4-rel-hostx]: this card's distributed-prefill result rows for the owner (pinned, mapped)
+    cudaEvent_t ev_hxq = nullptr;                // Wave 6c: non-P2P async pinned-host xq/rows/rwt H2D completion event
     int stg_l = -1;
     // [dsv4-pf4-asplit] prefill attention split: cublasLt (shares run with the algorithm of the full slice), workspace,
     // events (0: owner X1 ready, 1: o2 columns ready, 2: o2 pulls done, 3: wo_b rows ready), the selection held (tag)
@@ -1148,8 +1149,10 @@ public:
     int* h_egoff = nullptr;
     uint8_t* h_egbits = nullptr;
     int* h_rows = nullptr;
+    float* h_rwt = nullptr;
     float* h_rw = nullptr;
     int* h_pids = nullptr;
+    bool hxq_pending[MAXCARDS] = {};
     StepTimes* tm = nullptr;
     int dump_step = -1;          // -1: prefill dumps (when o.dump set), >= 0: decode step index
 };

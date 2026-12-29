@@ -127,12 +127,12 @@ void CpuLane::set_codebooks(const float* cb3, const float* cb2) {
     snap(cb2, 4, lut2_, &eff2_);
 }
 
-void CpuLane::start_mapped(const CpuCoreMap& map) {
+void CpuLane::start_mapped(const CpuCoreMap& map, int l3_mb_hint) {
     nt_ = std::max(1, (int)map.lane_cpus.size());
     ccx_size_ = std::max(1, map.ccx_width);
     spin_us_ = map.default_spin_us;
-    const int probed_mb = probe_l3_mb(map.lane_cpus);
-    l3_cap_bytes_ = (size_t)std::max(8, probed_mb) * (size_t)(768 * 1024);  // 75% of real L3!
+    const int probed_mb = l3_mb_hint > 0 ? l3_mb_hint : detect_l3_mb(map);
+    l3_cap_bytes_ = (size_t)std::max(8, probed_mb) * (size_t)(768 * 1024);  // 75% of real aggregate L3!
     isa_ = cpu_isa();
     scalar_mode_ = cpu_isa_force_scalar() || (isa_ < 0);
     use_fp4_f32_ = getenv("DSV4_CPU_FP32") && atoi(getenv("DSV4_CPU_FP32")) != 0;

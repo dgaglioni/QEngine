@@ -240,10 +240,10 @@ struct Options {
     float nv_cap = 4.f;          // NVMe-sourced (checkpoint FP4) admissions per token, engine-wide; 0 = no limit.
                                  // NVMe ~6.6 GB/s / 18.8 MB = ~350 per second: uncapped they cap decode (R7 plan)
     int small_prefill = 96;      // prompts up to this many tokens prefill in rows of MAXR on the decode path (avoids 1+ s borrow/PCIe cliff); 0 = off
-    int prefetch = 3;            // decode: predict each layer's experts (router on the pre-attention stream) and load
-                                 // up to this many predicted cold experts into the CPU caches while the GPU works; 0 off
-    int pf_early = 2;            // R11 default (R11-5; 0 = off): one layer earlier: layer l's router on layer l-1's FFN input (at l-1's routing);
-                                 // its top-N cold picks are prefetched from the end of lane l-1 until l's own prediction
+    int prefetch = 6;            // decode: predict each layer's experts (router on the pre-attention stream) and load
+                                 // up to this many predicted cold experts into L3 (self-bounded by auto-detected l3_cap_bytes_); 0 off
+    int pf_early = 4;            // R11 + Wave 6c: one layer earlier: layer l's router on layer l-1's FFN input (at l-1's routing);
+                                 // its top-N cold picks are prefetched from the end of lane l-1 until l's own prediction (self-bounded by L3 cap)
     int prefetch_mr = 1;         // also predict / prefetch for passes of 2..6 rows (DSpark verify); 0 = one row only
     int pool_min = 0;            // FP4 dynamic tier: at least this many reassignable slots per card; must-resident
                                  // experts of the lowest ranks get FP4 host copies from the checkpoint to make them

@@ -115,8 +115,8 @@
             // bounce buffers are pinned beside the experts: both come off it here
             const double fixed = (double)etot + (E->dyn_fp4 ? (double)NC * XJ_PER_CARD * XJ_BYTES : 0.0) +   // r7 L11
                                  (E->m23conv ? m23_conv_bytes() : 0.0) +   // review r16 L6
-                                 // no P2P with more than 3 cards: the prefill result rows of every card (moe_prefill hrows)
-                                 (E->hostx && NC > 3 ? (double)NC * 2 * std::max(o.chunk, MAXR) * D * 4 : 0.0);
+                                 // no P2P: prefill partial-sum host rows of every card (1x chunk with Wave 6b hsum)
+                                 (E->hostx ? (double)NC * std::max(o.chunk, MAXR) * D * 4 : 0.0);
             double budget = E->hbudget - fixed;
             double need = 0, opt = 0;
             std::vector<std::pair<int, int>> optl;   // (rank, l * NE + e)
@@ -688,6 +688,7 @@
         DCK(cudaHostAlloc(&E->h_egoff, (size_t)1024 * EG_ROWS * 4, cudaHostAllocPortable));
         DCK(cudaHostAlloc(&E->h_egbits, (size_t)1024 * EG_ROWS, cudaHostAllocPortable));
         DCK(cudaHostAlloc(&E->h_rows, (size_t)o.chunk * TOPK * 4, cudaHostAllocPortable));
+        DCK(cudaHostAlloc(&E->h_rwt, (size_t)o.chunk * TOPK * 4, cudaHostAllocPortable));
         DCK(cudaHostAlloc(&E->h_rw, (size_t)o.chunk * TOPK * 4, cudaHostAllocPortable));
         DCK(cudaHostAlloc(&E->h_pids, (size_t)o.chunk * TOPK * 4, cudaHostAllocPortable));
     }
@@ -848,11 +849,13 @@
         else if (!E_fx_off) logf_("prefill fused experts: k_fx up to %d rows (k_fxm off)\n", E_fx_max);
     }
     // Portable CPU topology-aware lane start (dedicated workers, never pins caller/Python thread, scalar fallback if non-AVX2!)
-    const int l3_mb = probe_l3_mb(E->cpu_map.lane_cpus);
-    E->lane.start_mapped(E->cpu_map);
-    logf_("CPU lane: %d dedicated workers (P=%d E=%d sockets=%d L3dom=%d%s L3~%dMB ccx=%d os=%zu enq=%zu spin=%dus), %s kernels%s\n",
+    const char* l3_src = "probed";
+    const int l3_mb = detect_l3_mb(E->cpu_map, &l3_src);
+    E->lane.start_mapped(E->cpu_map, l3_mb);
+    logf_("CPU lane: %d dedicated workers (P=%d E=%d sockets=%d L3dom=%d%s L3=%dMB[%s] pfcap=%zuMB ccx=%d os=%zu enq=%zu spin=%dus), %s kernels%s\n",
           E->lane.threads(), E->cpu_map.n_pcores, E->cpu_map.n_ecores, E->cpu_map.n_sockets,
-          E->cpu_map.n_l3_domains, E->cpu_map.flattened_l3 ? "(flat-VM)" : "", l3_mb,
+          E->cpu_map.n_l3_domains, E->cpu_map.flattened_l3 ? "(flat-VM)" : "", l3_mb, l3_src,
+          E->lane.l3_cap_bytes() >> 20,
           E->cpu_map.ccx_width, E->cpu_map.os_cpus.size(), E->cpu_map.enq_cpus.size(),
           E->cpu_map.default_spin_us, cpu_isa_name(E->lane.isa()),
           getenv("DSV4_CPU_ISA") ? " (DSV4_CPU_ISA)" : "");
@@ -868,6 +871,30 @@
             if (E->h_cxq) { cudaFreeHost(E->h_cxq); E->h_cxq = nullptr; }
             logf_("WARNING: prefill CPU experts off (no pinned buffers)\n");
         }
+    }
+    // Wave 6c (non-P2P hostx): pre-allocate pinned xq broadcast buffer + 1x-chunk per-card hrows at startup
+    // (avoids 1.8s lazy cudaHostAlloc stall on first prefill & eliminates blocking non-P2P D2D driver serialization!)
+    if (E->hostx && o.pdist && E->asplit && o.chunk > MAXR) {
+        if (!E->h_cxq && cudaHostAlloc((void**)&E->h_cxq, (size_t)o.chunk * D * 2, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            E->h_cxq = nullptr;
+        }
+        const size_t hc = (size_t)std::max(o.chunk, MAXR);
+        int npre = 0;
+        for (int k = 0; k < NC; k++) {
+            Card& r = E->cards[k];
+            if (!r.hrows && !r.hrows_off) {
+                if (cudaHostAlloc((void**)&r.hrows, hc * D * 4, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+                    npre++;
+                } else {
+                    cudaGetLastError();
+                    r.hrows = nullptr;
+                    r.hrows_off = true;
+                }
+            }
+        }
+        if (npre) logf_("non-P2P hostx prefill staging pre-allocated: %d cards x %.2f GiB hrows + pinned FP8 xq broadcast\n",
+                        npre, (double)(hc * D * 4) / (1024.0 * 1024.0 * 1024.0));
     }
     E->lane.set_codebooks(E->cb[0], E->cb[1]);
     E->jobs.reserve(MAXR * TOPK);

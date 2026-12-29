@@ -47,7 +47,9 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
                 DevGuard dg(p.dev);
                 DCK(cudaStreamWaitEvent(p.st, E->ev_hx, 0));
                 const int N = E->hr[k + 1] - E->hr[k];
-                linq(p, E->head_qk[k], E->h_hx, D, m, p.d_logits, N);
+                // Wave 6b (non-P2P): copy tiny x (<=120 KB) once into local VRAM p.d_hx instead of repeated PCIe reads!
+                DCK(cudaMemcpyAsync(p.d_hx, E->h_hx, (size_t)m * D * 4, cudaMemcpyHostToDevice, p.st));
+                linq(p, E->head_qk[k], p.d_hx, D, m, p.d_logits, N);
                 DCK(cudaMemcpyAsync(E->h_hl[k], p.d_logits, (size_t)m * N * 4, cudaMemcpyDeviceToHost, p.st));
                 DCK(cudaEventRecord(E->ev_hd[k], p.st));
             }
@@ -102,8 +104,15 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
             DevGuard dg(p.dev);
             DCK(cudaStreamWaitEvent(p.st, E->ev_hx, 0));
             const int N = E->hr[k + 1] - E->hr[k];
-            if (tc) head_mma_dispatch(m, E->head_k[k], N, E->h_hx, p.d_logits, N, p.st);
-            else GEMV_DISPATCH(k_gemv_bf16, m, cdiv(N, 8), p.st, E->head_k[k], N, D, E->h_hx, D, p.d_logits, N);
+            // Wave 6b (non-P2P): copy tiny x (<=120 KB) once into local VRAM p.d_hx so all 4040 blocks read fast VRAM!
+            DCK(cudaMemcpyAsync(p.d_hx, E->h_hx, (size_t)m * D * 4, cudaMemcpyHostToDevice, p.st));
+            if (tc) {
+                head_mma_dispatch(m, E->head_k[k], N, p.d_hx, p.d_logits, N, p.st);
+            } else if (m >= 2) {
+                GEMV_DISPATCH(k_gemv_bf16t, m, cdiv(N, 8), p.st, E->head_k[k], N, D, p.d_hx, D, p.d_logits, N);
+            } else {
+                GEMV_DISPATCH(k_gemv_bf16, m, cdiv(N, 8), p.st, E->head_k[k], N, D, p.d_hx, D, p.d_logits, N);
+            }
             DCK(cudaMemcpyAsync(E->h_hl[k], p.d_logits, (size_t)m * N * 4, cudaMemcpyDeviceToHost, p.st));
             DCK(cudaEventRecord(E->ev_hd[k], p.st));
         }

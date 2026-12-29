@@ -41,14 +41,18 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         if (k.xb_n * 2 < pkb + (size_t)n * D * 2 + 512) return nullptr;
         return (uint8_t*)(((uintptr_t)k.xb + k.xb_n * 2 - pkb) & ~(uintptr_t)255);
     };
-    const bool xqh = E->o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && !E->hostx && !E_xqh_off && !getenv("DSV4_PDCHK") &&
+    const bool pd_early = E->o.pdist && E->asplit && (int)E->cards.size() >= (E_pd2 ? 2 : 3) && !getenv("DSV4_PDCHK");
+    const bool hxq_host = E->hostx && pd_early && E->h_cxq != nullptr && n <= E->o.chunk;
+    const bool hxq_pk = hxq_host && !E_xqh_off &&
+                        std::all_of(E->cards.begin(), E->cards.end(), [&](Card& k) { return xb_tail(k) != nullptr; });
+    const bool xqh = pd_early && !E->hostx && !E_xqh_off &&
                      std::all_of(E->cards.begin(), E->cards.end(), [&](Card& k) { return xb_tail(k) != nullptr; });
-    uint8_t* opk = xqh ? xb_tail(c) : nullptr;
+    uint8_t* opk = (xqh || hxq_pk) ? xb_tail(c) : nullptr;
     // pushed early from the owner (beside the shared expert) for chunks of >= DSV4_XQH_PUSH_MIN rows (default 4096; 10K
     // 5.895 pulled -> 5.785 s pushed), pulled by the helpers after c.ev below (2.5K: 1.711 pulled vs 1.730 pushed)
     static const int xqh_pmin = getenv("DSV4_XQH_PUSH_MIN") ? atoi(getenv("DSV4_XQH_PUSH_MIN")) : 4096;
     const bool xq_pull = E_xqh_pull || n < xqh_pmin;
-    if (xqh)
+    if (xqh || hxq_pk)
         k_q_fp8_pk<<<cdiv((size_t)n * D, 256), 256, 0, st>>>(c.x, D, n, D, xq, D, opk, (int8_t*)(opk + (size_t)n * D));
     else
         q_fp8(st, c.x, D, n, D, nullptr, 0, xq, D);
@@ -59,7 +63,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     const int cpu_minn = cpu_minn_env >= 0 ? cpu_minn_env : (E->ckpt_native ? 128 : 512);
     const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && n <= E->o.chunk && n >= cpu_minn &&
                        !getenv("DSV4_PDCHK");   // [dsv4-pf2-cpu]
-    if (cpu_l || xqh) {   // xq to the host beside the shared expert (its own stream: st does not wait for the D2H)
+    if (cpu_l || xqh || hxq_host) {   // xq to the host beside the shared expert (its own stream: st does not wait for the D2H)
         if (!c.cxs) {
             DCK(cudaStreamCreateWithFlags(&c.cxs, cudaStreamNonBlocking));
             DCK(cudaEventCreateWithFlags(&c.ev_cxq, cudaEventDisableTiming));
@@ -68,6 +72,21 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         }
         if (!c.ev_xqd) DCK(cudaEventCreateWithFlags(&c.ev_xqd, cudaEventDisableTiming));
         DCK(cudaEventRecord(c.ev_q, st));   // xq written (the D2H is enqueued once the layer has CPU jobs: review cpu L2)
+    }
+    if (hxq_host) {
+        // Wave 6c (non-P2P): ensure previous layer's async H2D pulls finished (already done ~50ms ago -> ~0.001ms),
+        // then overlap 1x async D2H of packed FP8 (or BF16) xq with the shared expert so all 3 helpers pull in parallel!
+        for (int k = 0; k < (int)E->cards.size(); k++)
+            if (E->hxq_pending[k]) {
+                DCK(cudaEventSynchronize(E->cards[k].ev_hxq));
+                E->hxq_pending[k] = false;
+            }
+        DCK(cudaStreamWaitEvent(c.cxs, c.ev_q, 0));
+        if (hxq_pk)
+            DCK(cudaMemcpyAsync(E->h_cxq, opk, pkb, cudaMemcpyDeviceToHost, c.cxs));
+        else
+            DCK(cudaMemcpyAsync(E->h_cxq, xq, (size_t)n * D * 2, cudaMemcpyDeviceToHost, c.cxs));
+        DCK(cudaEventRecord(c.ev_cxq, c.cxs));
     }
     if (xqh && !xq_pull) {   // [dsv4-pf8-xqh] the pushes (the helper threads wait ev_xqd, then rebuild the bf16 rows)
         DCK(cudaStreamWaitEvent(c.cxs, c.ev_q, 0));
@@ -194,16 +213,20 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         acc += cnt[e];
     }
     std::vector<int> fill(NE, 0);
-    std::vector<float> wts((size_t)n * TOPK);
     for (int i = 0; i < n; i++)
         for (int k = 0; k < TOPK; k++) {
             int e = E->h_pids[i * TOPK + k];
             int p = base[e] + fill[e]++;
             E->h_rows[p] = i;
-            wts[p] = E->h_rw[i * TOPK + k];
+            E->h_rwt[p] = E->h_rw[i * TOPK + k];
         }
     DCK(cudaMemcpyAsync(c.rows, E->h_rows, (size_t)acc * 4, cudaMemcpyHostToDevice, st));
-    DCK(cudaMemcpyAsync(c.rwt, wts.data(), (size_t)acc * 4, cudaMemcpyHostToDevice, st));
+    DCK(cudaMemcpyAsync(c.rwt, E->h_rwt, (size_t)acc * 4, cudaMemcpyHostToDevice, st));
+    if (hxq_host) {
+        if (!c.ev_hxq) DCK(cudaEventCreateWithFlags(&c.ev_hxq, cudaEventDisableTiming));
+        DCK(cudaEventRecord(c.ev_hxq, st));
+        E->hxq_pending[W.card] = true;
+    }
     // R11 distributed prefill: every expert of `order` is computed on one card: the owner's own residents (and the cb3
     // band / borrowed / seeded ones) on the owner, another card's residents on that card (no 17.7 MB P2P staging), host
     // experts balanced by staged bytes over the cards (each card stages over its own PCIe link); a remote card writes
@@ -367,26 +390,28 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             if (asg[oi] == NC) {
                 const int e = order[oi];
                 cjob[oi] = (int)cjobs.size();
-                cjobs.push_back({W.hx[e], (uint8_t)W.hfmt[e], cnt[e], E->h_rows + base[e], wts.data() + base[e], E->h_cy + off * D});
+                cjobs.push_back({W.hx[e], (uint8_t)W.hfmt[e], cnt[e], E->h_rows + base[e], E->h_rwt + base[e], E->h_cy + off * D});
                 off += (size_t)cnt[e];
             }
     }
     const auto cpu_t0 = clk::now();
-    // review cpu L3: the workers read cjobs / wts / h_rows: every exit from here on waits for them first
+    // review cpu L3: the workers read cjobs / h_rwt / h_rows: every exit from here on waits for them first
     struct CpuJoin { PfCpu* p = nullptr; ~CpuJoin() { if (p) p->wait_all(); } } cpu_join;
     if (!cjobs.empty()) {
-        DCK(cudaStreamWaitEvent(c.cxs, c.ev_q, 0));
-        if (xqh)   // [dsv4-pf8-xqh] the packed rows (after the pushes: same stream)
-            DCK(cudaMemcpyAsync(E->h_cxq, opk, pkb, cudaMemcpyDeviceToHost, c.cxs));
-        else
-            DCK(cudaMemcpyAsync(E->h_cxq, xq, (size_t)n * D * 2, cudaMemcpyDeviceToHost, c.cxs));
-        DCK(cudaEventRecord(c.ev_cxq, c.cxs));
+        if (!hxq_host) {
+            DCK(cudaStreamWaitEvent(c.cxs, c.ev_q, 0));
+            if (xqh)   // [dsv4-pf8-xqh] the packed rows (after the pushes: same stream)
+                DCK(cudaMemcpyAsync(E->h_cxq, opk, pkb, cudaMemcpyDeviceToHost, c.cxs));
+            else
+                DCK(cudaMemcpyAsync(E->h_cxq, xq, (size_t)n * D * 2, cudaMemcpyDeviceToHost, c.cxs));
+            DCK(cudaEventRecord(c.ev_cxq, c.cxs));
+        }
         cpu_join.p = &E->pfcpu;
         cudaEvent_t exq = c.ev_cxq, ely = E->cy_last;
         E->pfcpu.run(E->h_cxq, (int)cjobs.size(), cjobs.data(), [exq, ely] {
             DCK(cudaEventSynchronize(exq));
             if (ely) DCK(cudaEventSynchronize(ely));
-        }, xqh ? (const int8_t*)((const uint8_t*)E->h_cxq + (size_t)n * D) : nullptr);
+        }, (xqh || hxq_pk) ? (const int8_t*)((const uint8_t*)E->h_cxq + (size_t)n * D) : nullptr);
     }
     // remote work first (it runs beside the owner's own loop)
     std::vector<int> yoff(order.size(), -1), pxi(order.size(), -1);
@@ -395,8 +420,9 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     std::unique_ptr<std::atomic<uint8_t>[]> spk(new std::atomic<uint8_t>[NC]);   // cards whose gq8s packs W13 slots (any thread)
     for (int k = 0; k < NC; k++) spk[k].store(0, std::memory_order_relaxed);
     // [dsv4-pf9-hsum] helpers that add their experts' rows into one dense partial sum S_k (their own order); the owner
-    // adds its own / CPU rows in `order`, then S_1, S_2 (order-only: the sums are regrouped). DSV4_NOHSUM=1 off
-    const bool hsum = pd && !E_hsum_off && !E->hostx && !pdchk;
+    // adds its own / CPU rows in `order`, then S_1, S_2 (order-only: the sums are regrouped). DSV4_NOHSUM=1 off.
+    // Wave 6b: also enabled on non-P2P (E->hostx), cutting helper->owner PCIe prefill traffic 2-3x & eliminating 300+ scatter-adds!
+    const bool hsum = pd && !E_hsum_off && !pdchk;
     std::vector<char> hsk(NC, 0);
     std::vector<int> mmax_k(NC, 0);
     std::unique_ptr<std::atomic<uint8_t>[]> hsr(new std::atomic<uint8_t>[NC]);   // S_k's event recorded
@@ -430,22 +456,22 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             size_t trows = 0;
             for (size_t oi = 0; oi < order.size(); oi++)
                 if (asg[oi] == k) trows += (size_t)cnt[order[oi]];
-            const size_t rbmax = n < E_hsum_tmaxn ? (size_t)(E_hsum_tail * (double)trows) : 0;
+            const size_t rbmax = (E->hostx || n >= E_hsum_tmaxn) ? 0 : (size_t)(E_hsum_tail * (double)trows);
             const size_t fixed_hs = fixed + ((size_t)n + mmax + rbmax) * D * 4;
             if (hsum && trows - rbmax >= (size_t)n && avail >= fixed_hs) {
                 hsk[k] = 1;
                 cap_rows = (size_t)-1 / 2;
             }
-            if (E->hostx) {   // [dsv4-rel-hostx]: the host rows buffer (one chunk of rows)
-                // (one chunk of rows; two with more than 3 cards, else the owner keeps half of a full chunk's expert rows)
-                const size_t hc = (size_t)std::max(E->o.chunk, MAXR) * (NC > 3 ? 2 : 1);
+            if (E->hostx) {   // [dsv4-rel-hostx]: the host rows buffer (1x chunk: hsum uses n rows, else <= chunk)
+                const size_t hc = (size_t)std::max(E->o.chunk, MAXR);
                 if (!r.hrows && !r.hrows_off && cudaHostAlloc((void**)&r.hrows, hc * D * 4, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
                     cudaGetLastError();   // no host RAM for it now: this card helps no more, the owner computes its experts
                     r.hrows = nullptr;
                     r.hrows_off = true;
                     logf_("warning: no pinned host RAM for the prefill rows of card %d: long prompts run slower until a restart\n", k);
                 }
-                cap_rows = r.hrows ? std::min(cap_rows, hc) : 0;
+                if (!r.hrows) { hsk[k] = 0; cap_rows = 0; }
+                else if (!hsk[k]) cap_rows = std::min(cap_rows, hc);
             }
             int nback = 0;
             for (size_t oi = 0; oi < order.size(); oi++)
@@ -471,6 +497,10 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             if (hsk[k] && !r.ev_hs) {
                 DevGuard dg(r.dev);
                 DCK(cudaEventCreateWithFlags(&r.ev_hs, cudaEventDisableTiming));
+            }
+            if (hxq_host && !r.ev_hxq) {
+                DevGuard dg(r.dev);
+                DCK(cudaEventCreateWithFlags(&r.ev_hxq, cudaEventDisableTiming));
             }
             if ((int)r.ev_px.size() < NE) {   // (created here, before any helper thread reads the vector)
                 DevGuard dg(r.dev);
@@ -498,20 +528,36 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             float* rH = hs ? rS + ((size_t)n + rbmax) * D : rY + rows * D;
             float* rhf = rH + (size_t)mmax * 2 * INTER;
             bf16* rhq = (bf16*)(rhf + (size_t)mmax * INTER);
-            if (xqh) {   // [dsv4-pf8-xqh] the pushed packed rows -> bf16 rows (bit-exact), then the lists
+            if (hxq_host) {   // Wave 6c (non-P2P): parallel async H2D from pinned host RAM (zero blocking D2D serialization!)
+                DCK(cudaStreamWaitEvent(rs, c.ev_cxq, 0));
+                if (pf) pf_rec(E, k, 0, rs, l, PK_RWAIT);
+                if (hxq_pk) {
+                    uint8_t* rpk = xb_tail(r);
+                    DCK(cudaMemcpyAsync(rpk, E->h_cxq, pkb, cudaMemcpyHostToDevice, rs));
+                    k_fp8_unpk<<<cdiv((size_t)n * D / 8, 256), 256, 0, rs>>>(rpk, (const int8_t*)(rpk + (size_t)n * D), n, D, rxq);
+                } else {
+                    DCK(cudaMemcpyAsync(rxq, E->h_cxq, (size_t)n * D * 2, cudaMemcpyHostToDevice, rs));
+                }
+                DCK(cudaMemcpyAsync(r.rows, E->h_rows, (size_t)acc * 4, cudaMemcpyHostToDevice, rs));
+                DCK(cudaMemcpyAsync(r.rwt, E->h_rwt, (size_t)acc * 4, cudaMemcpyHostToDevice, rs));
+                DCK(cudaEventRecord(r.ev_hxq, rs));
+                E->hxq_pending[k] = true;
+            } else if (xqh) {   // [dsv4-pf8-xqh] the pushed packed rows -> bf16 rows (bit-exact), then the lists
                 uint8_t* rpk = xb_tail(r);
                 DCK(cudaStreamWaitEvent(rs, E_xqh_ew && !xq_pull ? c.ev_xqd : c.ev, 0));
                 if (xq_pull) DCK(cudaMemcpyAsync(rpk, opk, pkb, cudaMemcpyDefault, rs));   // (the helper pulls)
                 k_fp8_unpk<<<cdiv((size_t)n * D / 8, 256), 256, 0, rs>>>(rpk, (const int8_t*)(rpk + (size_t)n * D), n, D, rxq);
                 if (E_xqh_ew && !xq_pull) DCK(cudaStreamWaitEvent(rs, c.ev, 0));
                 if (pf) pf_rec(E, k, 0, rs, l, PK_RWAIT);
+                DCK(cudaMemcpyAsync(r.rows, c.rows, (size_t)acc * 4, cudaMemcpyDefault, rs));
+                DCK(cudaMemcpyAsync(r.rwt, c.rwt, (size_t)acc * 4, cudaMemcpyDefault, rs));
             } else {
                 DCK(cudaStreamWaitEvent(rs, c.ev, 0));
                 if (pf) pf_rec(E, k, 0, rs, l, PK_RWAIT);
                 DCK(cudaMemcpyAsync(rxq, xq, (size_t)n * D * 2, cudaMemcpyDefault, rs));
+                DCK(cudaMemcpyAsync(r.rows, c.rows, (size_t)acc * 4, cudaMemcpyDefault, rs));
+                DCK(cudaMemcpyAsync(r.rwt, c.rwt, (size_t)acc * 4, cudaMemcpyDefault, rs));
             }
-            DCK(cudaMemcpyAsync(r.rows, c.rows, (size_t)acc * 4, cudaMemcpyDefault, rs));
-            DCK(cudaMemcpyAsync(r.rwt, c.rwt, (size_t)acc * 4, cudaMemcpyDefault, rs));
             if (hs) DCK(cudaMemsetAsync(rS, 0, (size_t)n * D * 4, rs));   // [dsv4-pf9-hsum]
             if (pf) pf_rec(E, k, 0, rs, l, PK_RXQ);
             if (!E_ilv_off) {   // [dsv4-pf-ilv]: residents while the staged copies are in flight (rows go to yoff: any order)
@@ -544,6 +590,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                     o2 += (size_t)cnt[order[mine[i]]];
                 }
                 if (nA == 0) {
+                    if (E->hostx) DCK(cudaMemcpyAsync(r.hrows, rS, (size_t)n * D * 4, cudaMemcpyDeviceToHost, rs));
                     DCK(cudaEventRecord(r.ev_hs, rs));
                     hsr[k].store(1, std::memory_order_release);
                 }
@@ -593,8 +640,9 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 MatView mv[3];
                 expert_views(f, wb, mv);
                 const bool is_frag = E->fp4_mma && remote(e);
+                const int fx_fp4_lim = is_frag ? E_fx_fp4_max : std::min(E_fx_fp4_max, 48);
                 constexpr size_t MX_MB = (size_t)INTER * (D / 2 + D / 32);
-                if (f == XF_FP4 && !E_fx_off && m <= E_fx_fp4_max) {   // Wave 2: fused on-the-fly MXFP4 prefill MMA (0 BF16 deq traffic!)
+                if (f == XF_FP4 && !E_fx_off && m <= fx_fp4_lim) {   // Wave 6: fused MXFP4 prefill MMA (exact hardware crossover!)
                     float* Yo = rY + (size_t)yoff[oi] * D;
                     if (xs) pf_rec(E, k, 0, rs, l, PK_XDQ, PK_REXP, 0, xsid, xaux);
                     const dim3 g13(INTER / 16, cdiv(m, 8));
@@ -613,13 +661,14 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                     }
                     if (pfj[oi] >= 0) DCK(cudaEventRecord(r.pf_fre[pfj[oi]], rs));
                     if (xs) pf_rec(E, k, 0, rs, l, PK_XG2, PK_REXP, 0, xsid, xaux);
-                    if (E->hostx)
+                    if (E->hostx && !inA)
                         DCK(cudaMemcpyAsync(r.hrows + (size_t)yoff[oi] * D, Yo, (size_t)m * D * 4, cudaMemcpyDeviceToHost, rs));
                     if (inA) k_scatter_add<<<cdiv((size_t)m * D, 256), 256, 0, rs>>>(Yo, r.rows + base[e], m, rS);
                     if (xs) pf_rec(E, k, 0, rs, l, PK_XSC, PK_REXP, 0, xsid, xaux);
                     pxi[oi] = j;
                     DCK(cudaEventRecord(r.ev_px[j++], rs));
                     if (lastA) {
+                        if (E->hostx) DCK(cudaMemcpyAsync(r.hrows, rS, (size_t)n * D * 4, cudaMemcpyDeviceToHost, rs));
                         DCK(cudaEventRecord(r.ev_hs, rs));
                         hsr[k].store(1, std::memory_order_release);
                     }
@@ -651,13 +700,14 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                     }
                     if (pfj[oi] >= 0 && !fr) DCK(cudaEventRecord(r.pf_fre[pfj[oi]], rs));   // [dsv4-pf3-pfx] slot read
                     if (xs) pf_rec(E, k, 0, rs, l, PK_XG2, PK_REXP, 0, xsid, xaux);
-                    if (E->hostx)   // [dsv4-rel-hostx]
+                    if (E->hostx && !inA)   // [dsv4-rel-hostx]
                         DCK(cudaMemcpyAsync(r.hrows + (size_t)yoff[oi] * D, Yo, (size_t)m * D * 4, cudaMemcpyDeviceToHost, rs));
                     if (inA) k_scatter_add<<<cdiv((size_t)m * D, 256), 256, 0, rs>>>(Yo, r.rows + base[e], m, rS);   // [dsv4-pf9-hsum]
                     if (xs) pf_rec(E, k, 0, rs, l, PK_XSC, PK_REXP, 0, xsid, xaux);
                     pxi[oi] = j;
                     DCK(cudaEventRecord(r.ev_px[j++], rs));
                     if (lastA) {
+                        if (E->hostx) DCK(cudaMemcpyAsync(r.hrows, rS, (size_t)n * D * 4, cudaMemcpyDeviceToHost, rs));
                         DCK(cudaEventRecord(r.ev_hs, rs));
                         hsr[k].store(1, std::memory_order_release);
                     }
@@ -709,13 +759,14 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 if (xs) pf_rec(E, k, 0, rs, l, PK_XGQ, PK_REXP, 0, xsid, xaux);
                 gemm_bf16(r.blas, rhq, INTER, r.w2, INTER, Yo, D, m, D, INTER);
                 if (xs) pf_rec(E, k, 0, rs, l, PK_XG2, PK_REXP, 0, xsid, xaux);
-                if (E->hostx)   // [dsv4-rel-hostx]
+                if (E->hostx && !inA)   // [dsv4-rel-hostx]
                     DCK(cudaMemcpyAsync(r.hrows + (size_t)yoff[oi] * D, Yo, (size_t)m * D * 4, cudaMemcpyDeviceToHost, rs));
                 if (inA) k_scatter_add<<<cdiv((size_t)m * D, 256), 256, 0, rs>>>(Yo, rws, m, rS);   // [dsv4-pf9-hsum]
                 if (xs) pf_rec(E, k, 0, rs, l, PK_XSC, PK_REXP, 0, xsid, xaux);
                 pxi[oi] = j;
                 DCK(cudaEventRecord(r.ev_px[j++], rs));
                 if (lastA) {
+                    if (E->hostx) DCK(cudaMemcpyAsync(r.hrows, rS, (size_t)n * D * 4, cudaMemcpyDeviceToHost, rs));
                     DCK(cudaEventRecord(r.ev_hs, rs));
                     hsr[k].store(1, std::memory_order_release);
                 }
@@ -995,7 +1046,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             if (pf) pf_rec(E, pfo, 0, st, l, PK_XWAIT, pf_res ? PK_MHOST : PK_MRES, 0, -9);   // [dsv4-pf15] PFTL: before the S wait
             DCK(cudaStreamWaitEvent(st, r.ev_hs, 0));
             if (pf) pf_rec(E, pfo, 0, st, l, PK_XG2, pf_res ? PK_MHOST : PK_MRES, 0, -9);   // S landed (helper done)
-            const float* rS = (const float*)((bf16*)r.phase + (size_t)n * D) + (size_t)mmax_k[k] * D;
+            const float* rS = E->hostx ? r.hrows : (const float*)((bf16*)r.phase + (size_t)n * D) + (size_t)mmax_k[k] * D;
             k_add4<<<cdiv((size_t)n * D / 4, 256), 256, 0, st>>>((float4*)c.ao, (const float4*)rS, (size_t)n * D / 4);
             if (pf) pf_rec(E, pfo, 0, st, l, PK_XSC, pf_res ? PK_MHOST : PK_MRES, 0, -9);   // S added (peer read)
         }
@@ -1071,8 +1122,9 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
         bf16* dsts[3] = {c.w13, c.w13 + (size_t)INTER * D, c.w2};
         const bool is_frag = E->fp4_mma && ((ci < 0 && pfj[oi] < 0 && W.h_slot[e] >= 0) || (ci >= 0 && remote(e)));
+        const int fx_fp4_lim = is_frag ? E_fx_fp4_max : std::min(E_fx_fp4_max, 48);
         constexpr size_t MX_MB = (size_t)INTER * (D / 2 + D / 32);
-        const bool fx_fp4 = (f == XF_FP4 && !E_fx_off && m <= E_fx_fp4_max);
+        const bool fx_fp4 = (f == XF_FP4 && !E_fx_off && m <= fx_fp4_lim);
         const bool fx = !fx_fp4 && !E_fx_off && m <= E_fx_max && fx_ok(f) && !r4;   // [dsv4-pf2-fx] (R4s: dequant + GEMM)
         mhist_add(m, f);
         for (int j = 0; j < 3 && !fx && !fx_fp4; j++) {

@@ -173,7 +173,8 @@ int main(int argc, char** argv) {
     static_assert(KVPK_RB == 288 && IKP_RB == 68 && KVPK_RB + IKP_RB == 356);
     static_assert(KVPK_RB % 32 == 0 && IKP_RB % 4 == 0, "rows start where the whole-word loads need them; the card exchange sends u32");
     static_assert(256 * KVPK_RB == 73728 && 256 * IKP_RB == 17408, "a page of 256 rows");
-    const char* cases[][2] = {{"DSV4_KV_PACKED=1", "on"}, {"DSV4_KV_PACKED=on", "on"}, {"DSV4_KV_PACKED=0", "off"}, {"DSV4_KV_PACKED=", "off"}, {"-u DSV4_KV_PACKED", "off"}};
+    // Wave 1: DSV4_KV_PACKED defaults ON (bit-exact 4-bit packed KV, 3.56x smaller KV); explicit =0 disables.
+    const char* cases[][2] = {{"DSV4_KV_PACKED=1", "on"}, {"DSV4_KV_PACKED=on", "on"}, {"DSV4_KV_PACKED=0", "off"}, {"DSV4_KV_PACKED=", "on"}, {"-u DSV4_KV_PACKED", "on"}};
     for (auto& c : cases) CHECK(std::system((std::string("env ") + c[0] + " \"" + argv[0] + "\" " + c[1]).c_str()) == 0, "%s", c[0]);
     if (fails) return printf("dsv4_kvpack_unit: %d checks FAILED\n", fails), 1;
     printf("dsv4_kvpack_unit: passed\n");

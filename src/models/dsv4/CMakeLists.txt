@@ -47,7 +47,7 @@ foreach(_a IN LISTS QE_DSV4_CUDA_ARCHS)
   endif()
 endforeach()
 
-set(QE_DSV4_COMMON ${QE_DSV4_GENCODE} -O3 $<$<COMPILE_LANGUAGE:CXX>:-mtune=${QE_CPU_TUNE}>)
+set(QE_DSV4_COMMON ${QE_DSV4_GENCODE} $<$<COMPILE_LANGUAGE:CUDA>:--threads=0> -O3 $<$<COMPILE_LANGUAGE:CXX>:-mtune=${QE_CPU_TUNE}>)
 
 # the engine: one device TU + sampling + the plain CPU lane, GGUF reader, safetensors reader
 add_library(dsv4_obj OBJECT engine.cu tier_lane.cpp load_gguf.cpp ../../common/load_safetensors.cpp sample.cu

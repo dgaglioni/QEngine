@@ -370,34 +370,72 @@ Engine* create(const Options& opt) {
     }
     bool p2p_fail = false;
     // release prep: DSV4_NOP2P=1 = a stock driver (no peer access enabled at all; the driver stages cross-card copies)
-    const bool nop2p = getenv("DSV4_NOP2P") != nullptr;
-    if (nop2p) logf_("DSV4_NOP2P: peer access not enabled (stock-driver behaviour)\n");
+    const bool nop2p = getenv("DSV4_NOP2P") && atoi(getenv("DSV4_NOP2P")) != 0;
+    if (nop2p) logf_("DSV4_NOP2P=1: peer access disabled (host-memory collectives)\n");
     auto can_peer = [&](int k, int j) {
         int ok = 0;
         const int dk = E->cards[k].dev, dj = E->cards[j].dev;
         return !nop2p && (dk == dj || (cudaDeviceCanAccessPeer(&ok, dk, dj) == cudaSuccess && ok));
     };
-    for (int k = 0; k < NC; k++) {   // review L15: direct peer copies (hand-offs, compressed-row broadcasts)
-        DCK(cudaSetDevice(E->cards[k].dev));
-        for (int j = 0; j < NC; j++) {
-            if (E->cards[j].dev != E->cards[k].dev && can_peer(k, j)) {
-                cudaError_t e = cudaDeviceEnablePeerAccess(E->cards[j].dev, 0);
-                if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
-                    logf_("peer %d -> %d: %s\n", k, j, cudaGetErrorString(e));
-                    p2p_fail = true;   // review r8 L6: the splits need it (a store would fault)
+    bool peer_en[MAXCARDS][MAXCARDS] = {};
+    auto rollback_peer = [&]() {
+        for (int k = 0; k < NC; k++) {
+            bool any = false;
+            for (int j = 0; j < NC; j++) any = any || peer_en[k][j];
+            if (!any) continue;
+            cudaSetDevice(E->cards[k].dev);
+            for (int j = 0; j < NC; j++) {
+                if (peer_en[k][j]) {
+                    cudaDeviceDisablePeerAccess(E->cards[j].dev);
+                    cudaGetLastError();
+                    peer_en[k][j] = false;
                 }
-                cudaGetLastError();
             }
         }
+        p2p_fail = true;
+    };
+    bool all_can_peer = !nop2p;
+    for (int k = 0; k < NC; k++)
+        for (int j = 0; j < NC; j++)
+            if (E->cards[j].dev != E->cards[k].dev && !can_peer(k, j)) all_can_peer = false;
+    if (all_can_peer) {
+        for (int k = 0; k < NC && !p2p_fail; k++) {   // review L15: direct peer copies (hand-offs, compressed-row broadcasts)
+            DCK(cudaSetDevice(E->cards[k].dev));
+            for (int j = 0; j < NC && !p2p_fail; j++) {
+                if (E->cards[j].dev != E->cards[k].dev) {
+                    cudaError_t e = cudaDeviceEnablePeerAccess(E->cards[j].dev, 0);
+                    if (e == cudaSuccess) {
+                        peer_en[k][j] = true;
+                    } else if (e != cudaErrorPeerAccessAlreadyEnabled) {
+                        logf_("peer %d -> %d failed (%s): rolling back partial P2P mappings to host-memory mode\n",
+                              k, j, cudaGetErrorString(e));
+                        cudaGetLastError();
+                        rollback_peer();
+                    }
+                    cudaGetLastError();
+                }
+            }
+        }
+    } else if (!nop2p && NC >= 2) {
+        logf_("auto P2P probe: partial or unavailable peer mesh across %d cards -> using host-memory collectives\n", NC);
     }
     const char* xr = getenv("DSV4_XRING");   // 4 cards with peer access: the decode rings in card (vram, default) or host memory
     if (xr && *xr && NC <= 3) logf_("warning: DSV4_XRING ignored (it acts with DSV4_NC=4)\n");
-    if (NC == 3 && getenv("DSV4_TEST_XCHECK")) {   // test: the start-up test of 4 cards on three real ones
-        bool peer = !p2p_fail;
-        for (int k = 0; k < NC; k++)
-            for (int j = 0; j < NC; j++) peer = peer && (j == k || can_peer(k, j));
-        const std::string why = xcheck_cards(devs, peer, true);
-        logf_("DSV4_TEST_XCHECK: 3 cards (%s): %s\n", peer ? "peer access and host memory" : "host memory", why.empty() ? "exchange test passed" : why.c_str());
+    if (NC == 3 && (getenv("DSV4_TEST_XCHECK") || (all_can_peer && !p2p_fail))) {   // Wave 6b: verify 3-card P2P integrity + auto-rollback to hostx on corruption
+        bool peer = all_can_peer && !p2p_fail;
+        const bool test_host = getenv("DSV4_TEST_XCHECK") != nullptr || !peer;
+        const auto tx = clk::now();
+        std::string why = xcheck_cards(devs, peer, test_host);
+        if (!why.empty() && peer && !getenv("DSV4_TEST_XCHECK")) {
+            logf_("warning: 3-card P2P integrity check failed (%s) -> rolling back P2P to host-memory collectives\n", why.c_str());
+            rollback_peer();
+            peer = false;
+            why = xcheck_cards(devs, false, true);
+        }
+        if (getenv("DSV4_TEST_XCHECK"))
+            logf_("DSV4_TEST_XCHECK: 3 cards (%s): %s\n", peer ? "peer access and host memory" : "host memory", why.empty() ? "exchange test passed" : why.c_str());
+        else if (why.empty())
+            logf_("3 cards: exchange test passed between all 3 pairs (%s, %.0f ms)\n", peer ? "peer access" : "host memory", ms_since(tx));
         if (!why.empty()) throw CardsRefused(why);
     }
     if (NC > 3) {
@@ -405,15 +443,21 @@ Engine* create(const Options& opt) {
         dsv4_on_fatal = cards_fatal;
         const auto tx = clk::now();
         logf_("%d cards (DSV4_NC): testing the exchange between all pairs\n", NC);
-        bool peer = !p2p_fail;
-        for (int k = 0; k < NC; k++)
-            for (int j = 0; j < NC; j++) peer = peer && (j == k || can_peer(k, j));
+        bool peer = all_can_peer && !p2p_fail;
         if (xr && *xr && peer) {
             if (strcmp(xr, "host") && strcmp(xr, "vram")) logf_("warning: DSV4_XRING=%s ignored (host or vram)\n", xr);
             else E->xring_host = !strcmp(xr, "host");
         } else if (xr && *xr) logf_("warning: DSV4_XRING ignored: without peer access the decode rings are in host memory\n");
-        const bool host = !peer || E->xring_host;
-        const std::string why = xcheck_cards(devs, peer, host);
+        bool host = !peer || E->xring_host;
+        std::string why = xcheck_cards(devs, peer, host);
+        if (!why.empty() && peer && !getenv("DSV4_NOHOSTX")) {
+            logf_("warning: %d-card P2P integrity check failed (%s) -> rolling back P2P to host-memory collectives\n", NC, why.c_str());
+            rollback_peer();
+            peer = false;
+            E->xring_host = false;
+            host = true;
+            why = xcheck_cards(devs, false, true);
+        }
         if (!why.empty()) throw CardsRefused("DSV4_NC=" + std::to_string(NC) + " refused: " + why);
         logf_("%d cards (DSV4_NC): exchange test passed between all %d pairs (%s, %.0f ms)\n", NC, NC * (NC - 1) / 2,
               peer ? (host ? "peer access and host memory" : "peer access") : "host memory", ms_since(tx));
@@ -427,12 +471,7 @@ Engine* create(const Options& opt) {
         if (E->xring_host) logf_("decode exchange rings in pinned host memory (DSV4_XRING=host)\n");
     }
     if (o.asplit) {   // R8: the attention split needs direct stores between every pair of cards
-        bool all = true;
-        for (int k = 0; k < NC; k++)
-            for (int j = 0; j < NC; j++) {
-                if (j != k && !can_peer(k, j)) all = false;
-            }
-        E->asplit = all && !p2p_fail;
+        E->asplit = all_can_peer && !p2p_fail;
         // (GGUF pool or native lossless --ckpt mode: splits exchange through LL12 receive words and staged copies)
         E->hostx = !E->asplit && NC >= 3 && (!o.gguf_dir.empty() || E->ckpt_native) && !getenv("DSV4_NOHOSTX");
         if (E->hostx) E->asplit = true;
@@ -449,7 +488,7 @@ Engine* create(const Options& opt) {
                            : "%d cards (DSV4_NC): attention split over the cards (P2P)\n", NC);
             if (!E->hostx) logf_("%d cards: 3-helper prefill partial sums use parallel disjoint-thirds hsred combine\n", NC);
         } else
-        logf_(all && !p2p_fail ? "attention split over the %d cards (P2P)\n"
+        logf_(all_can_peer && !p2p_fail ? "attention split over the %d cards (P2P)\n"
               : E->hostx ? "no P2P between every pair of cards: attention split over the %d cards through host memory\n"
                          : "warning: no P2P between every pair of cards: attention split off\n", NC);
     }
@@ -458,19 +497,19 @@ Engine* create(const Options& opt) {
     // on the owner card, so it is off with them
     E->xsplit = o.xsplit && E->asplit && !o.band_cb3 && (E->dyn_fp4 || !o.dyn);
     if (o.xsplit && !E->xsplit) logf_("expert split off (needs P2P, FP4 dynamic tier or --dyn 0, no --band-cb3)\n");
-    if (E->xsplit) logf_("hot experts of every layer split over the %d cards%s\n", NC, NC > 3 && E->hostx ? " (host memory)" : " (P2P)");
+    if (E->xsplit) logf_("hot experts of every layer split over the %d cards%s\n", NC, E->hostx ? " (host memory)" : " (P2P)");
     // R16: the non-FP4 pool (M23 / GGUF packs: every expert has a host copy) spread over the cards, each card running its
     // own pool experts of every layer on a copy of x / ids / w (the R9 X4 / X5 exchanges); results added in routing order
     E->psplit = !E->xsplit && E->asplit && o.dyn && !E->dyn_fp4 && E->pfmt != XF_CB3 && !o.band_cb3 && !getenv("DSV4_NOPSPLIT");
-    if (E->psplit) logf_("pool experts of every layer split over the %d cards%s\n", NC, NC > 3 && E->hostx ? " (host memory)" : " (P2P)");
+    if (E->psplit) logf_("pool experts of every layer split over the %d cards%s\n", NC, E->hostx ? " (host memory)" : " (P2P)");
     E->borrow = o.borrow && E->xsplit && E->dyn_fp4;
     // R19 [dsv4-r19-pool]: the split M23 / GGUF pool lends its tail to long prefills (every expert has a host copy)
     E->gborrow = o.borrow && !E->borrow && E->psplit && !getenv("DSV4_NOGBORROW");
     if (E->gborrow) logf_("workspace borrowing from the split pool's tail (prefill only)\n");
     g_pfxa_bytes = 0;
-    // review pf12 M1: only where the prefetch can run (pfx_on's static conditions); E_pfx_max = DSV4_PFX_MAX > 0
+    // review pf12 M1: only where the prefetch can run (pfx_on's static conditions); Wave 6b: also enabled on non-P2P (E->hostx) since pfx is 100% Host->Device DMA!
     const bool pfx_can = !getenv("DSV4_NOPFX") && !(getenv("DSV4_PFX_MAX") && atoi(getenv("DSV4_PFX_MAX")) <= 0) &&
-                         o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && !E->hostx && !getenv("DSV4_NOLB") &&
+                         o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && !getenv("DSV4_NOLB") &&
                          !getenv("DSV4_PDCHK");
     if (E->gborrow && E->gg && E_pfxb_n > 0 && pfx_can) {   // [dsv4-pf12-pfxb]
         size_t mx = 0;

@@ -367,73 +367,148 @@ inline void check_memlock_rlimit(double need_gib) {
     }
 }
 
-// Live Physical L3 Cache Probe (detects real aggregate L3 size even when ESXi/KVM sysfs reports 32 MiB)
+// Read exact aggregate L3 size (MiB) from Linux sysfs by summing unique index3 shared_cpu_list domains
+// covering the lane workers (0 ms; returns 0 when sysfs is unavailable or flattened by KVM/ESXi).
+inline int sysfs_aggregate_l3_mb(const CpuCoreMap& map) {
+    if (map.flattened_l3 || map.lane_cpus.empty()) return 0;
+    std::set<std::string> seen_domains;
+    uint64_t total_kb = 0;
+    for (int cpu : map.lane_cpus) {
+        std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/index3/";
+        std::string sh = read_sysfs_str(base + "shared_cpu_list");
+        std::string sz = read_sysfs_str(base + "size");
+        if (sh.empty() || sz.empty()) return 0;
+        if (!seen_domains.insert(sh).second) continue;
+        char* endp = nullptr;
+        unsigned long long val = strtoull(sz.c_str(), &endp, 10);
+        if (endp && (*endp == 'M' || *endp == 'm')) val *= 1024ULL;
+        else if (endp && (*endp == 'G' || *endp == 'g')) val *= 1024ULL * 1024ULL;
+        total_kb += (uint64_t)val;
+    }
+    return total_kb >= 1024ULL ? (int)(total_kb / 1024ULL) : 0;
+}
+
+// Persistent-Barrier Live Physical L3 Cache Probe (0 AVX/VEX/EVEX, ~35-45 ms):
+// Accurately detects true aggregate physical L3 across ALL lane CCDs even when KVM/ESXi flattens sysfs to 32 MiB!
 inline int probe_l3_mb(const std::vector<int>& cpus) {
     if (const char* ov = getenv("DSV4_L3_MB")) {
         int v = atoi(ov);
         if (v > 0) return v;
     }
-    const int nt = std::min<int>((int)cpus.size(), 16);
+    const int nt = std::min<int>((int)cpus.size(), 32);
     if (nt <= 0) return 32;
     const size_t max_bytes = (size_t)384 << 20;
     uint8_t* buf = nullptr;
     if (posix_memalign((void**)&buf, 4096, max_bytes) != 0 || !buf) return 32;
-    // Touch pages in parallel
-    {
-        std::vector<std::thread> th;
-        for (int t = 0; t < nt; t++) {
-            th.emplace_back([&, t] {
-                size_t lo = max_bytes * (size_t)t / (size_t)nt;
-                size_t hi = max_bytes * (size_t)(t + 1) / (size_t)nt;
-                for (size_t o = lo; o < hi; o += 4096) buf[o] = (uint8_t)(o >> 12);
-            });
-        }
-        for (auto& x : th) x.join();
-    }
 
-    auto measure_gb_s = [&](size_t sz_bytes) -> double {
-        const size_t chunk = (sz_bytes / (size_t)nt) & ~(size_t)63;
-        if (chunk < 64) return 0.0;
-        // Aim for ~48-96 MB total traffic per measurement so probe stays < 35 ms total
-        const int reps = std::max(1, std::min(16, (int)((96ULL << 20) / std::max<size_t>(sz_bytes, 1ULL << 20))));
-        std::atomic<uint64_t> sink{0};
-        auto t0 = std::chrono::steady_clock::now();
-        std::vector<std::thread> th;
-        th.reserve(nt);
-        for (int t = 0; t < nt; t++) {
-            th.emplace_back([&, t] {
-                if (t < (int)cpus.size()) {
-                    cpu_set_t cs;
-                    CPU_ZERO(&cs);
-                    CPU_SET(cpus[t], &cs);
-                    pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    std::atomic<int> phase{0}, arrived{0}, go{0}, done{0};
+    std::atomic<size_t> cur_sz{0};
+    std::atomic<int> cur_reps{0};
+    std::atomic<bool> quit{false};
+    std::atomic<uint64_t> sink{0};
+
+    std::vector<std::thread> th;
+    th.reserve(nt);
+    for (int t = 0; t < nt; t++) {
+        th.emplace_back([&, t] {
+            if (t < (int)cpus.size() && cpus[t] >= 0) {
+                cpu_set_t cs;
+                CPU_ZERO(&cs);
+                CPU_SET(cpus[t], &cs);
+                pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+            }
+            // Parallel NUMA-aware first-touch across all lane workers
+            const size_t lo = max_bytes * (size_t)t / (size_t)nt;
+            const size_t hi = max_bytes * (size_t)(t + 1) / (size_t)nt;
+            for (size_t o = lo; o < hi; o += 4096) buf[o] = (uint8_t)(o >> 12);
+            arrived.fetch_add(1, std::memory_order_release);
+
+            int seen = 0;
+            while (true) {
+                int p;
+                while ((p = phase.load(std::memory_order_acquire)) == seen) __builtin_ia32_pause();
+                seen = p;
+                if (quit.load(std::memory_order_relaxed)) return;
+                const size_t sz = cur_sz.load(std::memory_order_relaxed);
+                const int reps = cur_reps.load(std::memory_order_relaxed);
+                const size_t chunk = (sz / (size_t)nt) & ~(size_t)255;
+                if (chunk < 256) {
+                    arrived.fetch_add(1, std::memory_order_acq_rel);
+                    while (go.load(std::memory_order_acquire) < p) __builtin_ia32_pause();
+                    done.fetch_add(1, std::memory_order_release);
+                    continue;
                 }
-                const uint64_t* p = (const uint64_t*)(buf + (size_t)t * chunk);
+                const uint64_t* ptr = (const uint64_t*)(buf + (size_t)t * chunk);
                 const size_t nw = chunk / 8;
-                uint64_t acc = 0;
-                for (int r = 0; r < reps; r++) {
-                    for (size_t i = 0; i < nw; i += 8) acc ^= p[i];
+                uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                // Warmup pass loads working set into L3 before timed barrier
+                for (size_t i = 0; i + 32 <= nw; i += 32) {
+                    a0 += ptr[i]; a1 += ptr[i + 8]; a2 += ptr[i + 16]; a3 += ptr[i + 24];
                 }
-                sink.fetch_xor(acc, std::memory_order_relaxed);
-            });
-        }
-        for (auto& x : th) x.join();
-        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        (void)sink.load();
-        return ((double)chunk * (double)nt * (double)reps) / std::max(dt, 1e-6) / 1e9;
-    };
+                arrived.fetch_add(1, std::memory_order_acq_rel);
+                while (go.load(std::memory_order_acquire) < p) __builtin_ia32_pause();
+                for (int r = 0; r < reps; r++) {
+                    for (size_t i = 0; i + 32 <= nw; i += 32) {
+                        a0 += ptr[i]; a1 += ptr[i + 8]; a2 += ptr[i + 16]; a3 += ptr[i + 24];
+                    }
+                    asm volatile("" : "+r"(a0), "+r"(a1), "+r"(a2), "+r"(a3) :: "memory");
+                }
+                sink.fetch_xor(a0 ^ a1 ^ a2 ^ a3, std::memory_order_relaxed);
+                done.fetch_add(1, std::memory_order_release);
+            }
+        });
+    }
+    while (arrived.load(std::memory_order_acquire) < nt) __builtin_ia32_pause();
 
-    const int sizes_mb[] = {16, 32, 64, 96, 128, 192, 256, 384};
-    double bw[8] = {};
-    for (int i = 0; i < 8; i++) bw[i] = measure_gb_s((size_t)sizes_mb[i] << 20);
+    const int sizes_mb[] = {16, 32, 48, 64, 96, 128, 160, 192, 256, 384};
+    double bw[10] = {};
+    for (int idx = 0; idx < 10; idx++) {
+        const size_t sz = (size_t)sizes_mb[idx] << 20;
+        const int reps = std::max(2, std::min(16, (int)((256ULL << 20) / sz)));
+        cur_sz.store(sz, std::memory_order_relaxed);
+        cur_reps.store(reps, std::memory_order_relaxed);
+        arrived.store(0, std::memory_order_relaxed);
+        done.store(0, std::memory_order_relaxed);
+        const int nextp = phase.load(std::memory_order_relaxed) + 1;
+        phase.store(nextp, std::memory_order_release);
+        while (arrived.load(std::memory_order_acquire) < nt) __builtin_ia32_pause();
+        const auto t0 = std::chrono::steady_clock::now();
+        go.store(nextp, std::memory_order_release);
+        while (done.load(std::memory_order_acquire) < nt) __builtin_ia32_pause();
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const size_t chunk = (sz / (size_t)nt) & ~(size_t)255;
+        bw[idx] = ((double)chunk * (double)nt * (double)reps) / std::max(dt, 1e-6) / 1e9;
+    }
+    quit.store(true, std::memory_order_relaxed);
+    phase.fetch_add(1, std::memory_order_release);
+    for (auto& x : th) x.join();
+    (void)sink.load();
     free(buf);
 
-    const double dram_bw = std::max(1.0, bw[7]);
-    int detected = 32;
-    for (int i = 0; i < 7; i++) {
-        if (bw[i] >= 1.40 * dram_bw) detected = sizes_mb[i];
+    const double dram_bw = std::max(1.0, bw[9]);
+    int detected = 16;
+    for (int i = 0; i < 9; i++) {
+        if (bw[i] >= 1.35 * dram_bw) detected = sizes_mb[i];
     }
-    return detected;
+    return std::max(16, detected);
+}
+
+// Unified L3 auto-detection: DSV4_L3_MB override -> bare-metal sysfs domain sum -> live persistent-barrier probe.
+inline int detect_l3_mb(const CpuCoreMap& map, const char** out_src = nullptr) {
+    if (const char* ov = getenv("DSV4_L3_MB")) {
+        int v = atoi(ov);
+        if (v > 0) {
+            if (out_src) *out_src = "env";
+            return v;
+        }
+    }
+    const int sys_mb = sysfs_aggregate_l3_mb(map);
+    if (sys_mb > 0) {
+        if (out_src) *out_src = "sysfs";
+        return sys_mb;
+    }
+    if (out_src) *out_src = "probed";
+    return probe_l3_mb(map.lane_cpus);
 }
 
 }  // namespace dsv4

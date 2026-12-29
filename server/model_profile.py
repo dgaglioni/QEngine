@@ -528,7 +528,7 @@ FLAGS = {
     "vision": Knob(QWEN | M5_ALL | {DSV4, GL, HY4}, note="no image input; images in requests are replaced by a text note",
                    when=lambda v, a: bool(v)),
     "vision_device": Knob(QWEN | M5_ALL | {DSV4, HY4}, note="no image input", notes={GL: "the engine runs the vision tower on its own cards"}),
-    "max_image_pixels": Knob(QWEN | M5_ALL | {DSV4, GL, HY4}, note="no image input"),
+    "max_image_pixels": Knob(QWEN | M5_ALL | {GL, HY4}, note="no such limit on this model (DeepSeek: 1,024 tokens per image, fixed)"),
     "mtp_k": Knob(ALL - {DSV4, GPTOSS, INK, GL, HY4}, note="the engine ignores the draft count: DSV4's / Inkling's DSpark and Hy4's DFly2 plan their own, gpt-oss drafts by prompt lookup (GPTOSS_LOOKUP)",
                   notes={GL: "the DFlash2 drafter plans its own"}),
     "mtp_file": Knob({Q27}, note="the engine loads its own MTP head (Flash-Next: mtp*.safetensors in the model directory)"),

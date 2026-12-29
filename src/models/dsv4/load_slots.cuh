@@ -5,6 +5,10 @@
     // a host copy must be resident.
     {
         auto t1 = clk::now();
+        // Native lossless FP4 pins ~205 GiB of host RAM, whose CUDA page tables take ~420 MB VRAM per GPU after slot alloc.
+        if (E->ckpt_native) {
+            for (auto& cc : E->cards) cc.keep_extra += (350ULL << 20);
+        }
         std::vector<int> order;
         E->hbudget = host_budget(o);   // once, before anything is pinned
         double dem_left = E->hbudget - 1073741824.0;   // RAM left for demotions: budget - pack copies - 1 GiB
@@ -362,21 +366,64 @@
                 cand.resize(std::min(cand.size(), (size_t)ns));
             }
             c.used_slots = ns;
-            for (int i = 0; i < ns; i++) {
-                int l = cand[i].second / NE, e = cand[i].second % NE;
-                Layer& W = E->L[l];
-                W.h_slot[e] = k * GS + i;   // R9: global slot id
-                std::string px = "layers." + std::to_string(l) + ".ffn.experts." + std::to_string(e) + ".";
-                uint8_t* dst = c.slots + (size_t)i * XB;
-                size_t off = 0;
-                for (const char* w : {"w1", "w3", "w2"}) {
-                    const TensorInfo& q = st.get(px + w + ".weight");
-                    const TensorInfo& s = st.get(px + w + ".scale");
-                    DCK(cudaMemcpy(dst + off, q.data, q.nbytes, cudaMemcpyHostToDevice));
-                    DCK(cudaMemcpy(dst + off + q.nbytes, s.data, s.nbytes, cudaMemcpyHostToDevice));
-                    off += q.nbytes + s.nbytes;
+            if (E->ckpt_native && ns > 0) {
+                // Parallel double-buffered zero-page-cache pread + async H2D (+ optional FB=544 B fragment relayout)
+                constexpr int BATCH = 16;
+                uint8_t* stg[2] = {nullptr, nullptr};
+                for (int b = 0; b < 2; b++) stg[b] = host_alloc((size_t)BATCH * XB, &E->n_pageable);
+                auto read_batch = [&](int i0, int nb, uint8_t* buf) {
+                    std::vector<std::tuple<int, int, uint8_t*>> todo;
+                    todo.reserve(nb);
+                    for (int j = 0; j < nb; j++) {
+                        int l = cand[i0 + j].second / NE, e = cand[i0 + j].second % NE;
+                        E->L[l].h_slot[e] = k * GS + (i0 + j);
+                        todo.emplace_back(l, e, buf + (size_t)j * XB);
+                    }
+                    ckpt_read_fp4_mixed(E, todo);
+                };
+                int bi = 0;
+                for (int i0 = 0; i0 < ns; i0 += BATCH, bi ^= 1) {
+                    const int nb = std::min(BATCH, ns - i0);
+                    if (i0 == 0) read_batch(0, nb, stg[0]);
+                    // Overlap next batch's NVMe pread on CPU with current batch's H2D + fragment convert on GPU!
+                    std::thread rd_next;
+                    if (i0 + BATCH < ns) {
+                        const int nb_next = std::min(BATCH, ns - (i0 + BATCH));
+                        rd_next = std::thread(read_batch, i0 + BATCH, nb_next, stg[bi ^ 1]);
+                    }
+                    for (int j = 0; j < nb; j++) {
+                        uint8_t* dst = c.slots + (size_t)(i0 + j) * XB;
+                        const uint8_t* src = stg[bi] + (size_t)j * XB;
+                        if (E->fp4_mma) {
+                            DCK(cudaMemcpyAsync(c.fp4_tmp_h2d, src, XB, cudaMemcpyHostToDevice, c.cp));
+                            mxfp4_to_frag_launch(c.fp4_tmp_h2d, dst, c.cp);
+                        } else {
+                            DCK(cudaMemcpyAsync(dst, src, XB, cudaMemcpyHostToDevice, c.cp));
+                        }
+                    }
+                    DCK(cudaStreamSynchronize(c.cp));
+                    if (rd_next.joinable()) rd_next.join();
                 }
-                DCHECK(off == XB, "expert bytes %zu", off);
+                for (int b = 0; b < 2; b++) host_free(stg[b]);
+            } else {
+                for (int i = 0; i < ns; i++) {
+                    int l = cand[i].second / NE, e = cand[i].second % NE;
+                    Layer& W = E->L[l];
+                    W.h_slot[e] = k * GS + i;   // R9: global slot id
+                    std::string px = "layers." + std::to_string(l) + ".ffn.experts." + std::to_string(e) + ".";
+                    uint8_t* dst = E->fp4_mma ? c.fp4_tmp_h2d : (c.slots + (size_t)i * XB);
+                    size_t off = 0;
+                    for (const char* w : {"w1", "w3", "w2"}) {
+                        const TensorInfo& q = st.get(px + w + ".weight");
+                        const TensorInfo& s = st.get(px + w + ".scale");
+                        DCK(cudaMemcpy(dst + off, q.data, q.nbytes, cudaMemcpyHostToDevice));
+                        DCK(cudaMemcpy(dst + off + q.nbytes, s.data, s.nbytes, cudaMemcpyHostToDevice));
+                        off += q.nbytes + s.nbytes;
+                    }
+                    DCHECK(off == XB, "expert bytes %zu", off);
+                    if (E->fp4_mma) mxfp4_to_frag_launch(c.fp4_tmp_h2d, c.slots + (size_t)i * XB, 0);
+                }
+                if (E->fp4_mma) DCK(cudaDeviceSynchronize());
             }
             logf_("card %d: %d expert slots (%.2f GB), free before %.2f GB\n", k, ns, ns * XB / 1e9, fr / 1e9);
             if (E->dyn_fp4 && (o.pool_min > 0 || E->borrow)) {   // demote must-resident experts of the lowest ranks into the pool

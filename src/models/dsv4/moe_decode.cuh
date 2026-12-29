@@ -108,6 +108,9 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     // has no slot) and the FP4 down only zero-fills d_yx: skipped, the zero-fill as one memset (same zero bits)
     const bool nofp4 = E->gg && c.used_slots == 0 && !E->xsplit;
     if (nofp4) {
+    } else if (E->fp4_mma) {
+        mxfp4_decode_w13(c.d_mx_plan, rids, ls, xq, R, c.slots, XB, c.d_mx_xb, c.d_gu, st);
+        if (E->xray.on) E->xray.mxfp4_mma_calls.fetch_add(1, std::memory_order_relaxed);
     } else k_moe_gemv5<8><<<dim3(2 * INTER / 64, TOPK * R), 256, 0, st>>>(xq, 0, rids, ls, c.slots, XB, c.d_gu);   // round 5: coalesced
     if (E->xsplit) {   // R9: the other cards run their slots' experts of this layer on a copy of xq / ids / w
         for (int j = 0; j < (int)E->cards.size(); j++) {
@@ -119,16 +122,27 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
             float* kxq = kw + MAXR * TOPK;
             xpull(k, xseg({{kxq, D, D, 0, -1}, {kids, TOPK, TOPK, 0, -1}, {kw, TOPK, TOPK, 0, -1}}), R, k.rx4, xtag);
             const int* kls = W.d_ls[j];
-            k_moe_gemv5<8><<<dim3(2 * INTER / 64, TOPK * R), 256, 0, k.st>>>(kxq, 0, kids, kls, k.slots, XB, k.d_gu);
+            if (E->fp4_mma) {
+                mxfp4_decode_w13(k.d_mx_plan, kids, kls, kxq, R, k.slots, XB, k.d_mx_xb, k.d_gu, k.st);
+                if (E->xray.on) E->xray.mxfp4_mma_calls.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                k_moe_gemv5<8><<<dim3(2 * INTER / 64, TOPK * R), 256, 0, k.st>>>(kxq, 0, kids, kls, k.slots, XB, k.d_gu);
+            }
             if (!E_gluq_off)   // R10: GLU + q_fp8 in one launch
                 k_moe_glu_q<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, k.st>>>(k.d_gu, kw, kids, kls, R, k.d_hh, nullptr);
             else {
             k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, k.st>>>(k.d_gu, kw, kids, kls, R, k.d_hh, nullptr);
             q_fp8(k.st, k.d_hh, INTER, R * TOPK, INTER, k.d_hh, INTER, nullptr, 0);
             }
-            k_moe_gemv5<8><<<dim3(D / 64, TOPK * R), 256, 0, k.st>>>(k.d_hh, 1, kids, kls, k.slots, XB, k.d_yx);
+            if (E->fp4_mma) {
+                mxfp4_decode_w2(k.d_mx_plan, kids, kls, k.d_hh, R, k.slots, XB, k.d_mx_hb, k.d_yx, k.st);
+            } else {
+                k_moe_gemv5<8><<<dim3(D / 64, TOPK * R), 256, 0, k.st>>>(k.d_hh, 1, kids, kls, k.slots, XB, k.d_yx);
+            }
             k_ypush<<<R * TOPK, 256, 0, k.st>>>(kids, kls, k.d_yx, c.rx5 + (size_t)j * MAXR * TOPK * YW,
                                                  c.rx5h + (size_t)j * MAXR * TOPK, xtag + 1);
+            xgate_push(k, c.rx5h + (size_t)j * MAXR * TOPK, xtag + 1);
+            xlog(k, "expert rows push", xtag + 1);
         }
     }
     const size_t XB3 = expert_bytes(pool_fmt(E, l));   // review r16 L1: the layer's slot stride
@@ -191,6 +205,7 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     }
     xlog(c, "own: GLU", xtag);
     if (nofp4) DCK(cudaMemsetAsync(c.d_yx, 0, (size_t)R * TOPK * D * sizeof(float), st));
+    else if (E->fp4_mma) mxfp4_decode_w2(c.d_mx_plan, rids, ls, c.d_hh, R, c.slots, XB, c.d_mx_hb, c.d_yx, st);
     else k_moe_gemv5<8><<<dim3(D / 64, TOPK * R), 256, 0, st>>>(c.d_hh, 1, rids, ls, c.slots, XB, c.d_yx);
     xlog(c, "own: zero fill", xtag);
     if (c.ndyn && E->gg)
@@ -217,7 +232,7 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
         for (int j = 0; j < nc; j++)
             if (j != W.card) {
                 sd[ns++] = j;
-                if (E->psplit) xgate_pull(c, c.rx5h + (size_t)j * MAXR * TOPK, xtag + 1);
+                xgate_pull(c, c.rx5h + (size_t)j * MAXR * TOPK, xtag + 1);
             }
         if (ns <= 2) k_ypull<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, sd[0], sd[1], xtag + 1, c.d_yx);
         else k_ypull_n<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, nc, W.card, xtag + 1, c.d_yx);
@@ -256,6 +271,8 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
         E->tm->gpu_attn += ms;
     }
     E->jobs.clear();
+    int xr_ucold = 0;
+    double xr_lbytes = 0.0;
     for (int r = 0; r < R; r++)
         for (int k = 0; k < TOPK; k++) {
             int e = h_ids[r * TOPK + k];
@@ -272,7 +289,12 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
             const CpuJob J0 = lane_job(E, W, e, r, h_w[r * TOPK + k]);
             for (const CpuJob& J : E->jobs) again |= J.base == J0.base;
             E->jobs.push_back(J0);
-            if (E->tm && !again) { const double xb_ = expert_bytes((XFmt)W.hfmt[e]); E->tm->host_bytes += xb_; E->tm->lane_bytes += xb_; E->tm->nucold++; E->tm->nnat += J0.nat[0] != nullptr; }
+            if (!again) {
+                const double xb_ = expert_bytes((XFmt)W.hfmt[e]);
+                xr_ucold++;
+                xr_lbytes += xb_;
+                if (E->tm) { E->tm->host_bytes += xb_; E->tm->lane_bytes += xb_; E->tm->nucold++; E->tm->nnat += J0.nat[0] != nullptr; }
+            }
         }
     if (!E->jobs.empty()) {
         E->lane.run(R, h_xq, (int)E->jobs.size(), E->jobs.data(), c.h_y);
@@ -282,6 +304,17 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
         memset(c.h_y, 0, (size_t)R * D * 4);
     }
     auto t2 = clk::now();
+    if (E->xray.on) {
+        auto& xl = E->xray.layers[l];
+        xl.calls++;
+        xl.route_wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        xl.lane_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        if (!E->jobs.empty()) for (int p = 0; p < 5; p++) xl.lane_ph[p] += E->lane.last_ms[p];
+        xl.n_cold_jobs += (long)E->jobs.size();
+        xl.n_hot_jobs += (long)(R * TOPK - (int)E->jobs.size());
+        xl.n_uniq_cold += xr_ucold;
+        xl.lane_bytes += xr_lbytes;
+    }
     if (E->tm && R == 1) {
         for (int e : pref) {
             E->tm->npred++;
@@ -357,6 +390,8 @@ static void moe_process(Engine* E, int l) {
     const float* h_w = (const float*)(h_ids + MAXR * TOPK);
     const float* h_xq = h_w + MAXR * TOPK;
     E->jobs.clear();
+    int xr_ucold = 0;
+    double xr_lbytes = 0.0;
     for (int rk = 0; rk < R * TOPK; rk++) {
         int e = h_ids[rk];
         if (E->o.drop_w > 0 && h_w[rk] == 0.f) continue;   // R8 adaptive top-k: left out
@@ -381,8 +416,13 @@ static void moe_process(Engine* E, int l) {
         const CpuJob J0 = lane_job(E, W, e, rk / TOPK, h_w[rk]);
         for (const CpuJob& J : E->jobs) again |= J.base == J0.base;
         E->jobs.push_back(J0);
-        if (E->tm && !again) { const double xb_ = expert_bytes((XFmt)W.hfmt[e]); E->tm->host_bytes += xb_; E->tm->lane_bytes += xb_; E->tm->nucold++; E->tm->nnat += J0.nat[0] != nullptr; }
-        if (E->lk && !again) E->lk->s_laneb += expert_bytes((XFmt)W.hfmt[e]);
+        if (!again) {
+            const double xb_ = expert_bytes((XFmt)W.hfmt[e]);
+            xr_ucold++;
+            xr_lbytes += xb_;
+            if (E->tm) { E->tm->host_bytes += xb_; E->tm->lane_bytes += xb_; E->tm->nucold++; E->tm->nnat += J0.nat[0] != nullptr; }
+            if (E->lk) E->lk->s_laneb += xb_;
+        }
     }
     if (lk_n) E->lk->s_used += __builtin_popcount(lk_hit);
     if (!E->jobs.empty()) {
@@ -447,6 +487,17 @@ static void moe_process(Engine* E, int l) {
         }
     }
     if (E->o.dyn) dyn_route(E, c, W, l, h_ids, R, h_w);
+    if (E->xray.on) {
+        auto& xl = E->xray.layers[l];
+        xl.calls++;
+        xl.route_wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        xl.lane_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        if (!E->jobs.empty()) for (int p = 0; p < 5; p++) xl.lane_ph[p] += E->lane.last_ms[p];
+        xl.n_cold_jobs += (long)E->jobs.size();
+        xl.n_hot_jobs += (long)(R * TOPK - (int)E->jobs.size());
+        xl.n_uniq_cold += xr_ucold;
+        xl.lane_bytes += xr_lbytes;
+    }
     if (E->tm) {
         E->tm->wait_route += std::chrono::duration<double, std::milli>(t1 - t0).count();
         E->tm->cpu += std::chrono::duration<double, std::milli>(t2 - t1).count();

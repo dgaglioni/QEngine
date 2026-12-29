@@ -258,6 +258,7 @@ static uint8_t* host_alloc_thp(size_t b, bool huge = true) {
     // review r24 M1: like the driver's cudaHostAlloc mappings, never in a core dump, never copied into a fork child
     madvise(m, len, MADV_DONTDUMP);
     madvise(m, len, MADV_DONTFORK);
+    numa_interleave_range(a, b);   // Wave 1: multi-socket NUMA interleaving via SYS_mbind before page-faulting (no-op on 1-node)
     if (huge) for (size_t o = 0; o < b; o += 4096) a[o] = 0;   // fault in (huge pages where the kernel has them)
     else {   // R24: 16 threads, 64 MB pieces
         std::atomic<size_t> nx{0};
@@ -967,9 +968,10 @@ static void load_dspark(Engine* E) {
             continue;
         }
         W.xslots = (uint8_t*)dmalloc((size_t)DS_NE * XB);
+        uint8_t* ftmp = E->fp4_mma ? scratch(XB) : nullptr;
         for (int e = 0; e < DS_NE; e++) {
             std::string px = f + "experts." + std::to_string(e) + ".";
-            uint8_t* dst = W.xslots + (size_t)e * XB;
+            uint8_t* dst = ftmp ? ftmp : (W.xslots + (size_t)e * XB);
             size_t off = 0;
             for (const char* w : {"w1", "w3", "w2"}) {
                 const TensorInfo& q = st.get(px + w + ".weight");
@@ -979,7 +981,9 @@ static void load_dspark(Engine* E) {
                 off += q.nbytes + sc.nbytes;
             }
             DCHECK(off == XB, "dspark expert bytes %zu", off);
+            if (ftmp) mxfp4_to_frag_launch(ftmp, W.xslots + (size_t)e * XB, 0);
         }
+        if (ftmp) DCK(cudaDeviceSynchronize());
     }
     E->mp = up_f8(st, "mtp.0.main_proj");
     E->mnorm = up_f32(st.get("mtp.0.main_norm.weight"));
@@ -1081,6 +1085,7 @@ static void vram_steal_hook(int k, bool late) {
 }
 
 #include "load_gguf_model.h"   // release prep [dsv4-rel-gguf]
+#include "load_ckpt_model.h"   // native lossless --ckpt safetensors loader
 // [dsv4-rel-hostx]: an LL12 receive buffer: device memory with P2P, else mapped pinned host memory (portable: every
 // card stores / polls through the same address over PCIe); zeroed
 static bool x_in_host(const Engine* E) { return E->hostx || E->xring_host; }   // the one place that decides where they live

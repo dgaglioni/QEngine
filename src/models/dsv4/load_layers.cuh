@@ -135,7 +135,7 @@
         std::string f = p + "ffn.";
         W.gate_w = up_bf16(st.get(f + "gate.weight"));
         W.gate_b = up_f32(st.get(f + "gate.bias"));
-        if (E->img_st) W.gate_bv = img_bias(E, l);   // [dsv4-images]
+        if (E->has_images()) W.gate_bv = img_bias(E, l);   // [dsv4-images]
         W.sh_w1 = up_f8_cat(st, f + "shared_experts.w1", f + "shared_experts.w3");   // R8: [w1; w3] one GEMV
         W.sh_w2 = up_f8(st, f + "shared_experts.w2");
         if (is_engram(l)) {
@@ -274,9 +274,9 @@
                     DCK(cudaMemcpy(E->head_k[k], (const char*)h.data + (size_t)E->hr[k] * D * 2, nb, cudaMemcpyHostToDevice));
                 }
                 E->cards[k].d_hx = (float*)dmalloc((size_t)MAXR * D * 4);
-                // R10: own vocab slice (graph head); [dsv4-rel-q8] Q8_0: MAXR rows (the slices are computed locally,
+                // R10: own vocab slice (graph head); [dsv4-rel-q8] Q8_0 or hostx BF16: MAXR rows (slices computed locally,
                 // then copied as whole rows into the last card's logits)
-                if (k < NC - 1) E->cards[k].d_logits = (float*)dmalloc((size_t)(hq8 ? MAXR : 1) * V * 4);
+                if (k < NC - 1) E->cards[k].d_logits = (float*)dmalloc((size_t)(hq8 || E->hostx ? MAXR : 1) * V * 4);
                 DCK(cudaEventCreateWithFlags(&E->ev_hd[k], cudaEventDisableTiming));
             }
             DCK(cudaEventCreateWithFlags(&E->ev_hx, cudaEventDisableTiming));

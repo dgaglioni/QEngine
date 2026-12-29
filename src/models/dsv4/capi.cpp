@@ -71,6 +71,7 @@ struct H {
     bool stats = getenv("DSV4_STATS") && atoi(getenv("DSV4_STATS")) == 1;
     double st_ms = 0, st_lane = 0, st_route = 0, st_hostb = 0, st_laneb = 0;
     long st_pass = 0, st_tok = 0;
+    std::string xray_buf;      // Persistent buffer for dsv4_xray_dump() C string return
 };
 bool parse(const char* args, Options& o, std::string& err) {
     std::istringstream is(args ? args : "");
@@ -80,6 +81,8 @@ bool parse(const char* args, Options& o, std::string& err) {
         std::string v;
         if (!nx(v)) { err = "missing value for " + a; return false; }
         if (a == "--gguf") o.gguf_model = v;
+        else if (a == "--ckpt") o.ckpt = v;
+        else if (a == "--packed") o.packed = v;
         else if (a == "--dspark-dir") o.dspark_dir = v;
         else if (a == "--cache-dir") o.cache_dir = v;
         else if (a == "--profile") o.profile = v;
@@ -87,8 +90,15 @@ bool parse(const char* args, Options& o, std::string& err) {
         else if (a == "--ctx-static") o.ctx_static = std::max(0, atoi(v.c_str()));   // [dsv4-rel8-ctxdef]
         else if (a == "--kv-pool-mib") o.kv_pool_mib = std::max(0, atoi(v.c_str()));   // [dsv4-rel4-p2]
         else if (a == "--dspark") o.dspark = atoi(v.c_str());
+        else if (a == "--dspark-cb3") o.dspark_cb3 = atoi(v.c_str());
         else if (a == "--dspark-tau") o.dspark_tau = (float)atof(v.c_str());
         else if (a == "--car-margin") o.car_margin = (float)atof(v.c_str());
+        else if (a == "--swap") o.swap = atoi(v.c_str());
+        else if (a == "--asplit") o.asplit = atoi(v.c_str());
+        else if (a == "--xsplit") o.xsplit = atoi(v.c_str());
+        else if (a == "--hsplit") o.hsplit = atoi(v.c_str());
+        else if (a == "--pdist") o.pdist = atoi(v.c_str());
+        else if (a == "--borrow") o.borrow = atoi(v.c_str());
         else if (a == "--drop-w") {   // [dsv4-rel2-dropw] 0 = exact routing (all 6); review dsv4_rel2 rel2b L1: validated
             char* end = nullptr;
             const float dv = strtof(v.c_str(), &end);
@@ -106,7 +116,7 @@ bool parse(const char* args, Options& o, std::string& err) {
         else if (a == "--tier-reset" || a == "--archive-gib") continue;   // (read by dsv4_create)
         else { err = "unknown argument " + a; return false; }
     }
-    if (o.gguf_model.empty()) { err = "--gguf DIR is required"; return false; }
+    if (o.gguf_model.empty() && o.ckpt.empty()) { err = "--gguf DIR or --ckpt DIR is required"; return false; }
     return true;
 }
 // [dsv4-rel1-arch] tokens of `toks` (+ the pending `next`) that a prompt reuses as a whole-sequence prefix, or the
@@ -333,7 +343,8 @@ void* dsv4_create(const char* args) {
             else if (a == "--archive-gib" && (is >> v)) h->arch_cap_gib = std::max(0.0, atof(v.c_str()));
     }
     try {   // [dsv4-steer] vectors first (a refused QE_STEER / QE_STEER_DEFAULT fails before the long load)
-        h->sv = qsteer::steer_load_env(D, NL, h->o.gguf_model, &h->sdef);
+        const std::string& mdir = !h->o.gguf_model.empty() ? h->o.gguf_model : h->o.ckpt;
+        h->sv = qsteer::steer_load_env(D, NL, mdir, &h->sdef);
         h->sinfo = qsteer::steer_info_json(h->sv, h->sdef);
         for (auto& v : h->sv) fprintf(stderr, "[dsv4] %s\n", v.log_line().c_str());
         if (qsteer::steer_select(h->sv, h->sdef, -2, 1.f, -1, -1, -1, &h->sel) != 0) h->sel = SteerSel();
@@ -930,5 +941,31 @@ int dsv4_stats(void* p, double* out7) {
     const double v[7] = {(double)h->st_pass, (double)h->st_tok, h->st_ms, h->st_lane, h->st_route, h->st_hostb / 1e9, h->st_laneb / 1e9};
     for (int i = 0; i < 7; i++) out7[i] = v[i];
     return 1;
+}
+// DSV4.1 X-Ray Diagnostics & live knob reload (used by tools/dsv4/dsv4_xray_diag.py)
+void dsv4_xray_reset(void* p) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    h->wait();
+    xray_reset(h->e);
+}
+const char* dsv4_xray_dump(void* p) {
+    H* h = (H*)p;
+    if (!h || !h->e) return "{}";
+    h->wait();
+    h->xray_buf = xray_dump(h->e);
+    return h->xray_buf.c_str();
+}
+void dsv4_xray_set_trace(void* p, const char* path) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    h->wait();
+    xray_set_trace(h->e, path);
+}
+void dsv4_reload_knobs(void* p) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    h->wait();
+    reload_knobs(h->e);
 }
 }

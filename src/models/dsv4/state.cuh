@@ -364,6 +364,12 @@ struct Card {
     int* d_cnt = nullptr;     // R10: block counters of k_route_pub (0: routing, 1: predictor)
     bf16* d_xqs = nullptr;    // R10: q_fp8 of the FFN input (one row, bf16), from the fused mHC kernel
     bf16* d_obf = nullptr;    // R10: q_fp8 of the attention output [NH * HD] (one row), the wo_a input
+    // Wave 2: lossless MXFP4 Tensor-Core MMA scratch (separate H2D/D2H buffers so c.cp and c.cpd never race!)
+    uint8_t* fp4_tmp_h2d = nullptr;   // [XB] canonical staging for H2D -> mxfp4_to_frag on c.cp
+    uint8_t* fp4_tmp_d2h = nullptr;   // [XB] canonical staging for mxfp4_from_frag -> D2H on c.cpd / slot_check
+    Mxfp4Plan* d_mx_plan = nullptr;   // [1] unique-expert decode/verify plan
+    bf16* d_mx_xb = nullptr;          // [MAXR][D] BF16 activation scratch for MXFP4 MMA
+    bf16* d_mx_hb = nullptr;          // [MAXR][TOPK][INTER] BF16 hidden scratch for MXFP4 w2 MMA
 };
 
 struct EgTable {
@@ -488,7 +494,11 @@ struct EgReader {
         return true;
     }
     size_t offw[2] = {}, offs[2] = {};        // file offset of row 0 of weight / scale, per engram layer
-    struct Job { int fd; size_t off; int len; uint8_t* dst; int li; int fda = -1; };   // fda: the original, for a mirrored job
+    EgScaleRam scale_ram;                     // Wave 1: native FP8 scales in RAM (5.72 GiB -> 2x fewer NVMe IOPS)
+    EgRowCache row_cache;                     // Wave 1: lock-free 2-way hot-row FP8 weight cache (0 NVMe IOPS on hit)
+    bool use_scale_ram = false;
+    XrayState* xray = nullptr;
+    struct Job { int fd; size_t off; int len; uint8_t* dst; int li; int fda = -1; int64_t row_id = -1; };   // fda: the original, for a mirrored job; row_id >= 0: cacheable native FP8 weight row
     std::atomic<size_t> done_l[2] = {0, 0};   // [dsv4-pf-egwait]: finished jobs per Engram layer (layer 1 waits for its own)
     size_t n_l[2] = {0, 0};
     std::vector<Job> jobs;
@@ -534,6 +544,7 @@ struct EgReader {
         }
         if (ok) {
             memcpy(J.dst, buf + (J.off - a0), J.len);
+            if (J.row_id >= 0 && J.len == 256) row_cache.put(J.li, J.row_id, J.dst);
             consec.store(0, std::memory_order_relaxed);
         } else {
             memset(J.dst, 0, J.len);
@@ -693,6 +704,7 @@ struct EgReader {
                 }
                 if (ok) {
                     memcpy(J.dst, buf + (J.off - a0), J.len);
+                    if (J.row_id >= 0 && J.len == 256) row_cache.put(J.li, J.row_id, J.dst);
                     consec.store(0, std::memory_order_relaxed);
                 }
                 else {   // a zero row (the Engram branch adds nothing for this n-gram slot), loudly counted
@@ -774,10 +786,13 @@ struct EgReader {
         // stale workers of the last batch take nothing (review r2 M1, pf10 H1): the next batch's tag, index 0; no
         // worker holds that tag before gen is bumped below
         next.store((uint64_t)(uint32_t)(gen.load() + 1) << 32);
-        jobs.resize(rows.size() * (q6k ? 1 : 2));
+        jobs.clear();
+        jobs.reserve(rows.size() * (q6k ? 1 : 2));
         n_l[0] = n_l[1] = 0;
         const bool big = rows.size() >= 4096;
         const bool um[2] = {big && mirror_ok(0), big && mirror_ok(1)};   // review pf17b M2: checked once per prefill batch
+        const bool xr_on = xray && xray->on;
+        long long c_hit = 0, c_miss = 0, s_ram = 0, n_io = 0;
         for (size_t i = 0; i < rows.size(); i++) {
             int li = rows[i].first;
             int64_t r = rows[i].second;
@@ -785,13 +800,33 @@ struct EgReader {
                 // [dsv4-pf17-egmirror] prefill batches: every second row of a layer through its mirror inode (btrfs
                 // serializes O_DIRECT reads per inode: ~490-520 K reads/s per file with 8 rings)
                 const bool mi = um[li] && (i & 1);
-                jobs[i] = {mi ? fdm[li] : fdw[li], offw[li] + (size_t)r * 210, 210, dst + i * 264, li, mi ? fdw[li] : -1};
+                jobs.push_back({mi ? fdm[li] : fdw[li], offw[li] + (size_t)r * 210, 210, dst + i * 264, li, mi ? fdw[li] : -1, -1});
                 n_l[li]++;
+                n_io++;
                 continue;
             }
-            jobs[2 * i] = {fdw[li], offw[li] + (size_t)r * 256, 256, dst + i * 264, li};
-            jobs[2 * i + 1] = {fds[li], offs[li] + (size_t)r * 8, 8, dst + i * 264 + 256, li};
-            n_l[li] += 2;
+            // Native lossless FP8 Engram: check RAM scales (0 IOPS) and lock-free 2-way hot-row weight cache (0 IOPS)
+            if (use_scale_ram && scale_ram.read_scale(li, r, dst + i * 264 + 256)) {
+                s_ram++;
+            } else {
+                jobs.push_back({fds[li], offs[li] + (size_t)r * 8, 8, dst + i * 264 + 256, li, -1, -1});
+                n_l[li]++;
+                n_io++;
+            }
+            if (row_cache.get(li, r, dst + i * 264)) {
+                c_hit++;
+            } else {
+                c_miss++;
+                jobs.push_back({fdw[li], offw[li] + (size_t)r * 256, 256, dst + i * 264, li, -1, r});
+                n_l[li]++;
+                n_io++;
+            }
+        }
+        if (xr_on) {
+            if (c_hit) xray->eg_cache_hits.fetch_add(c_hit, std::memory_order_relaxed);
+            if (c_miss) xray->eg_cache_misses.fetch_add(c_miss, std::memory_order_relaxed);
+            if (s_ram) xray->eg_scale_ram_hits.fetch_add(s_ram, std::memory_order_relaxed);
+            if (n_io) xray->eg_nvme_reads.fetch_add(n_io, std::memory_order_relaxed);
         }
         done_l[0].store(0);
         done_l[1].store(0);
@@ -801,6 +836,13 @@ struct EgReader {
         tdone_ns.store(0);
         DCHECK(jobs.size() < 0xffffffffu, "engram batch %zu", jobs.size());
         njobs.store(jobs.size());
+        if (jobs.empty()) {
+            const long long t = std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now().time_since_epoch()).count();
+            tdone_ns.store(t, std::memory_order_release);
+            tl_ns[0].store(t, std::memory_order_release);
+            tl_ns[1].store(t, std::memory_order_release);
+            return;
+        }
         gen.fetch_add(1, std::memory_order_release);
         gen.notify_all();
     }
@@ -975,6 +1017,12 @@ public:
     unsigned xseq = 0;                  // forward passes (exchange tags)
     int pass_clock = 0;                 // forward passes of decode (= tokens at one row); NVMe admission ages (r7 M2)
     bool dyn_fp4 = false;
+    bool ckpt_native = false;  // Native lossless --ckpt safetensors directory (no --packed required)
+    bool fp4_mma = false;      // Wave 2: VRAM FP4 slots stored in FB=544 B fragment layout for Ampere Tensor-Core MMA
+    bool img_from_ckpt = false; // Vision bias_vl served directly from native checkpoint E->stf
+    bool has_images() const { return img_st != nullptr || img_from_ckpt; }
+    CpuCoreMap cpu_map;        // Portable CPU topology core partitioning (os / enq / lane)
+    XrayState xray;            // X-Ray diagnostic telemetry & adaptive DSpark optimizer
     bool m23conv = false;   // R16: host copies converted from the checkpoint at load (pack.json "convert": "m23")
     XFmt pfmt = XF_CB3;   // R16: format of the non-FP4 dynamic pool (cb3, or M23 for a Maya-budget pack)
     GgState* gg = nullptr;   // R16 [dsv4-gguf-iq]: --gguf-experts (expert bytes from Maya-S's GGUF), else null

@@ -40,6 +40,11 @@ static double g_egq[2][4] = {};
 // engram for the tokens at positions s .. s + n - 1 (toks holds them): h += gate * value
 static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
     const int li = l == 1 ? 0 : 1;
+    const auto t_eg_xr = E->xray.on ? clk::now() : clk::time_point{};
+    struct EgXrEnd {
+        Engine* E; int l; clk::time_point t0;
+        ~EgXrEnd() { if (E->xray.on) E->xray.layers[l].engram_ms += ms_since(t0); }
+    } eg_xr_end{E, l, t_eg_xr};
     if (tl_cap) {   // R10 step graph (one row, NVMe rows): the decode thread stages the rows after the launch and raises
                     // egflag[li]; the graph waits for it, copies the 24 rows from the pinned staging and decodes them
         DCHECK(E->eg_nvme && n == 1, "graph engram needs NVMe rows and one row");
@@ -83,7 +88,7 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         const int SUB = 1024;
         float* emb = (float*)c.phase;
         float* kv = emb + (size_t)SUB * EG_ROWS * EG_HD;
-        if (g_egz && E->eg_q6k && n <= MAXR && E->h_egdz) {   // [dsv4-dec5-egz] decode: own mapped staging per Engram layer
+        if (g_egz && n <= MAXR && E->h_egdz) {   // [dsv4-dec5-egz] decode: own mapped staging per Engram layer (both Q6_K and native FP8!)
             cudaEvent_t ev = li ? c.ev_eg1 : c.ev_eg;
             uint8_t* stg = E->h_egdz + (size_t)li * MAXR * 24 * 264;
             DCK(cudaEventSynchronize(ev));   // the previous pass's read of this layer's staging
@@ -91,7 +96,8 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
                 for (int j = 0; j < 24; j++)
                     memcpy(stg + ((size_t)i * 24 + j) * 264,
                            E->h_egraw + (size_t)E->eg_map[((size_t)i * 2 + li) * 24 + j] * 264, 264);
-            k_eg_decode_q6k_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
+            if (E->eg_q6k) k_eg_decode_q6k_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
+            else k_eg_decode_fp8_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
             DCK(cudaEventRecord(ev, c.st));
             linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D);
             k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h, img_mask(E, c, 0));

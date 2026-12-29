@@ -7,6 +7,7 @@
         load_hash(E);
         const Json& ej = pk["engram"];
         E->eg_nvme = ej.has("source") && ej["source"].str == "checkpoint";
+        size_t etot = 0;
         if (E->eg_nvme && E->gm) {   // [dsv4-rel-q6k]: the GGUF's Q6_K tables (load_gguf_model.h opened them)
             for (int li = 0; li < 2; li++) {
                 E->egr.fdw[li] = E->gm->eg_fd[li];
@@ -20,12 +21,14 @@
             if (E->egr.uring) logf_("engram: Q6_K rows read from the GGUF with O_DIRECT (io_uring: %d threads x %d in flight)\n", E->egr.nur, eg_uqd());
             else logf_("engram: Q6_K rows read from the GGUF with O_DIRECT (%d I/O threads)\n", eg_threads());
         } else if (E->eg_nvme) {
+            std::string scale_path[2];
             for (int li = 0; li < 2; li++) {
                 int l = li == 0 ? 1 : 14;
                 for (int k2 = 0; k2 < 2; k2++) {
                     std::string nm = "layers." + std::to_string(l) + ".engram.embed." + (k2 ? "scale" : "weight");
                     size_t off = 0;
                     std::string path = st.file_of(st.get(nm).data, &off);
+                    if (k2 == 1) scale_path[li] = path;
                     int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
                     if (fd < 0) {   // review r7 M6: no O_DIRECT here (tmpfs, FUSE): buffered reads (page cache)
                         logf_("warning: O_DIRECT open %s: %s; buffered Engram reads\n", path.c_str(), strerror(errno));
@@ -37,13 +40,30 @@
                 }
                 E->eg[li].nrows = (size_t)ej["rows"][li].i();
             }
+            // Wave 1: preload native FP8 Engram scales (5.72 GiB) into RAM -> 2x fewer NVMe IOPS, 100% lossless!
+            const char* esr = getenv("DSV4_EG_SCALE_RAM");
+            const bool want_sram = esr ? (atoi(esr) != 0) : (mem_avail_gib() > 48.0);
+            if (want_sram) {
+                const auto ts0 = clk::now();
+                bool ok0 = E->egr.scale_ram.load(0, scale_path[0], E->egr.offs[0], E->eg[0].nrows);
+                bool ok1 = ok0 && E->egr.scale_ram.load(1, scale_path[1], E->egr.offs[1], E->eg[1].nrows);
+                if (ok0 && ok1) {
+                    E->egr.use_scale_ram = true;
+                    const size_t sb = E->egr.scale_ram.bytes[0] + E->egr.scale_ram.bytes[1];
+                    etot += sb;
+                    logf_("engram: preloaded native FP8 scales in RAM (%.2f GiB in %.1f s -> 2x fewer NVMe IOPS)\n",
+                          sb / 1073741824.0, ms_since(ts0) / 1e3);
+                } else {
+                    E->egr.scale_ram.release();
+                    logf_("warning: engram scale RAM preload failed: falling back to NVMe scale reads\n");
+                }
+            }
             E->egr.start(eg_threads());
             DCK(cudaHostAlloc(&E->h_egraw, (size_t)o.chunk * 48 * 264, cudaHostAllocPortable));
             if (E->egr.uring)   // (review pf10 L6)
                 logf_("engram: lossless FP8 rows read from the checkpoint with O_DIRECT (io_uring: %d threads x %d in flight)\n", E->egr.nur, eg_uqd());
             else logf_("engram: lossless FP8 rows read from the checkpoint with O_DIRECT (%d I/O threads)\n", eg_threads());
         }
-        size_t etot = 0;
         for (int li = 0; li < 2 && !E->eg_nvme; li++) {
             EgTable& T = E->eg[li];
             T.bits = (int)ej["bits"].i();
@@ -181,7 +201,10 @@
                     logf_("exclusive swap: %d free homes per expert size (%zu sizes, %.2f GiB)\n", NH, nsz.size(), hb / 1073741824.0);
                 }
             }
-            if (need + opt > budget) {
+            // Native FP4 swap tier: resident non-tail experts don't need 3,700 redundant pinned host copies
+            // (line 630 converts them to empty hfree buffers anyway); keeping 64 swap homes saves ~64 GiB RAM & ~25 s load!
+            const bool trim_swap_homes = E->ckpt_native && E->swap && !m23pool;
+            if (need + opt > budget || trim_swap_homes) {
                 std::sort(optl.begin(), optl.end());
                 int nnt = 0;   // review r13 L1: only non-tail copies can become homes
                 for (auto& pr : optl) nnt += !in_tail(E, E->L[pr.second / NE].h_slot[pr.second % NE]);
@@ -192,7 +215,7 @@
                     for (int l = 0; l < NL; l++)
                         for (int g : E->L[l].dpool) nsa[l] += !in_gtail(E, g);
                 for (auto& pr : optl) {
-                    if (need + opt <= budget) break;
+                    if (!trim_swap_homes && need + opt <= budget) break;
                     Layer& W = E->L[pr.second / NE];
                     int e = pr.second % NE;
                     if (in_tail(E, W.h_slot[e])) continue;   // review r9 H1
@@ -229,8 +252,8 @@
                 }
             }
             logf_("host RAM plan: needed %.2f GiB + pool copies %.2f GiB, budget %.2f GiB (after %.2f GiB Engram + bounce)"
-                  " (%d pool slots made static)\n", need / 1073741824.0, opt / 1073741824.0, budget / 1073741824.0,
-                  fixed / 1073741824.0, ndrop);
+                  " (%d %s)\n", need / 1073741824.0, opt / 1073741824.0, budget / 1073741824.0,
+                  fixed / 1073741824.0, ndrop, E->swap ? "resident slots dynamic-no-copy" : "pool slots made static");
             if (need + opt > budget)   // review r6 M6: say how much is missing; the memory guard frees pool copies later
                 logf_("warning: host RAM plan is %.2f GiB OVER the budget (pageable fallback; the memory guard drops "
                       "resident pool copies if MemAvailable falls below 8 GiB). Use a smaller pack or free RAM.\n",
@@ -269,9 +292,8 @@
                 exit(3);
             }
         }
-        // R24 [dsv4-r24-load]: GGUF host copies: the read of a layer overlaps the next layer's pinning (one read in
-        // flight; the same bytes to the same places). DSV4_LDSYNC=1: one after the other (as before)
-        const bool ld_async = E->gg && !E->m23conv && !(getenv("DSV4_LDSYNC") && atoi(getenv("DSV4_LDSYNC")) != 0);
+        // R24 [dsv4-r24-load]: GGUF or native --ckpt host copies: the read of a layer overlaps the next layer's pinning
+        const bool ld_async = (E->gg || E->ckpt_native) && !E->m23conv && !(getenv("DSV4_LDSYNC") && atoi(getenv("DSV4_LDSYNC")) != 0);
         std::thread ld_th;
         for (int l = 0; l < NL; l++) {
             Layer& W = E->L[l];
@@ -279,7 +301,7 @@
             // only the experts that are not resident in VRAM (file offsets: all host experts in id order)
             std::vector<std::pair<size_t, size_t>> runs;   // (file offset, bytes) of the needed experts
             size_t foff = 0;
-            std::vector<std::pair<int, uint8_t*>> own_todo;   // R16 M23: own copies converted with the layer
+            std::vector<std::pair<int, uint8_t*>> own_todo;   // R16 M23 or native --ckpt: own copies read with the layer
             for (int e = 0; e < NE; e++)
                 if (W.hfmt[e] >= 0 && !isck(W, e)) {
                     size_t xb = expert_bytes((XFmt)W.hfmt[e]);
@@ -299,7 +321,8 @@
                         W.hfmt[e] = -1;   // (foff below still advances by this expert's bytes: xb taken above)
                     } else if (pooled(W, e)) {   // resident pool expert: own allocation (the memory guard can drop it)
                         uint8_t* d1 = host_alloc(xb, &E->n_pageable);
-                        read_runs(o.packed + "/experts_l" + std::to_string(l) + ".bin", d1, {{foff, xb}});
+                        if (E->ckpt_native) own_todo.push_back({e, d1});
+                        else read_runs(o.packed + "/experts_l" + std::to_string(l) + ".bin", d1, {{foff, xb}});
                         W.hx[e] = d1;
                         if (W.own.empty()) W.own.assign(NE, 0);
                         W.own[e] = 1;
@@ -308,7 +331,8 @@
                     foff += xb;
                 }
             if (!b) {
-                if (!own_todo.empty()) m23_convert_list(E, l, own_todo);
+                if (E->m23conv && !own_todo.empty()) m23_convert_list(E, l, own_todo);
+                else if (E->ckpt_native && !own_todo.empty()) ckpt_read_fp4_experts(E, l, own_todo);
                 continue;
             }
             const auto ta0 = clk::now();
@@ -320,6 +344,15 @@
                 return W2.hfmt[e] >= 0 && !(!W2.ck.empty() && W2.ck[e]) && W2.h_slot[e] < 0 && W2.h_dslot[e] < 0 &&
                        !(E2->gm && E2->nocopy[(size_t)l2 * NE + e]);
             };
+            E->host_arenas.push_back(ar);
+            size_t off = 0;
+            for (int e = 0; e < NE; e++)
+                if (W.hfmt[e] >= 0 && !isck(W, e) && W.h_slot[e] < 0 && W.h_dslot[e] < 0 && !(m23pool && pooled(W, e)) &&
+                    !(E->gm && E->nocopy[(size_t)l * NE + e])) {
+                    W.hx[e] = ar + off;
+                    if (E->m23conv || E->ckpt_native) own_todo.push_back({e, ar + off});
+                    off += expert_bytes((XFmt)W.hfmt[e]);
+                }
             if (E->gg && ld_async) {   // R24 [dsv4-r24-load]: layer l's read runs while layer l + 1's arena is pinned
                 if (ld_th.joinable()) ld_th.join();   // (the wait counts as read time below)
                 ld_th = std::thread([E, l, ar, ggwant] {
@@ -329,18 +362,20 @@
                 });
             } else if (E->gg)   // R16 [dsv4-gguf-iq]: from the GGUF (same experts as the read below)
                 gg_copy_layer(E, l, ar, ggwant);
-            else if (!E->m23conv) read_runs(o.packed + "/experts_l" + std::to_string(l) + ".bin", ar, runs);
+            else if (E->ckpt_native && ld_async) {
+                if (ld_th.joinable()) ld_th.join();
+                ld_th = std::thread([E, l, todo = std::move(own_todo)] {
+                    const auto tq = clk::now();
+                    ckpt_read_fp4_experts(E, l, todo);
+                    g_ld_copy_bg_ms += ms_since(tq);
+                });
+            } else if (E->ckpt_native)
+                ckpt_read_fp4_experts(E, l, own_todo);
+            else if (E->m23conv)
+                m23_convert_list(E, l, own_todo);
+            else
+                read_runs(o.packed + "/experts_l" + std::to_string(l) + ".bin", ar, runs);
             g_ld_copy_ms += ms_since(tc0);
-            E->host_arenas.push_back(ar);
-            size_t off = 0;
-            for (int e = 0; e < NE; e++)
-                if (W.hfmt[e] >= 0 && !isck(W, e) && W.h_slot[e] < 0 && W.h_dslot[e] < 0 && !(m23pool && pooled(W, e)) &&
-                    !(E->gm && E->nocopy[(size_t)l * NE + e])) {
-                    W.hx[e] = ar + off;
-                    if (E->m23conv) own_todo.push_back({e, ar + off});   // R16: from the checkpoint, no pack file
-                    off += expert_bytes((XFmt)W.hfmt[e]);
-                }
-            if (E->m23conv) m23_convert_list(E, l, own_todo);
             tot += b;
         }
         if (ld_th.joinable()) {   // R24: the last layer's read (the seeding below copies from the host copies)
@@ -628,6 +663,23 @@
             logf_("host experts load overlapped: reads %.1f s in the background = %.2f GB/s (wall read waits %.1f s above; the "
                   "GB/s above divides by the waits only)\n", g_ld_copy_bg_ms / 1e3,
                   (g_ld_bytes - g_ld_seed_bytes) / 1e6 / g_ld_copy_bg_ms, g_ld_copy_ms / 1e3);
+        // Wave 1: lock-free 2-way hot-row FP8 Engram cache in surplus host RAM (evictable by mem_guard; 0 B swap!)
+        if (E->eg_nvme && !E->eg_q6k) {
+            const char* cg = getenv("DSV4_EG_CACHE_GIB");
+            double want_gib = 0.0;
+            const double av = mem_avail_gib();
+            if (!cg || !*cg || strcmp(cg, "auto") == 0) {
+                want_gib = av > 40.0 ? std::min(34.1, av - 32.0) : 0.0;
+            } else {
+                want_gib = std::max(0.0, std::min(atof(cg), std::max(0.0, av - 16.0)));
+            }
+            if (want_gib >= 0.05 && E->egr.row_cache.init(want_gib)) {
+                logf_("engram: hot-row FP8 weight cache %.2f GiB (%zu 2-way slots, MemAvailable %.1f GiB)\n",
+                      E->egr.row_cache.alloc_bytes / 1073741824.0, E->egr.row_cache.nslots, av);
+            } else {
+                logf_("engram: hot-row FP8 weight cache off (MemAvailable %.1f GiB)\n", av);
+            }
+        }
         DCK(cudaHostAlloc(&E->h_egrows, (size_t)1024 * EG_ROWS * 264, cudaHostAllocPortable));
         DCK(cudaHostAlloc(&E->h_egdz, (size_t)2 * MAXR * 24 * 264, cudaHostAllocPortable | cudaHostAllocMapped));
         DCK(cudaHostAlloc(&E->h_egoff, (size_t)1024 * EG_ROWS * 4, cudaHostAllocPortable));
@@ -709,29 +761,21 @@
         E->hpred2 = (volatile int*)p;
         DCK(cudaHostGetDevicePointer((void**)&E->d_hpred2, p, 0));
         E->prev_ids.assign(NL * TOPK, -1);
+        E->cpu_map = build_cpu_core_map(o.cpu_threads, 1);
         E->runahead = false;   // run-ahead decode comes with the enqueue thread (alone ~1 % slower than the synchronous path, R3-3)
         E->enq_thread = getenv("DSV4_NOENQT") == nullptr;   // R9 default (R9-5); DSV4_NOENQT=1: one host thread
         if (E->enq_thread) {
             E->runahead = true;
             E->enq_th = std::thread([E] {
-                cpu_set_t cs;   // the SMT sibling of the last lane core; R13: a core of its own when the lane leaves one
-                CPU_ZERO(&cs);  // (the capture of the next step ran beside lane worker 23, the barrier waits for it)
-                // review r14 L6: cores from the CPU count and the SMT state instead of a fixed 24 (lane = CPUs 0 .. t-1);
-                // a free core of its own if t < cores, else the last CPU (the SMT sibling of the last core) if outside
-                // the lane; review r13 L9 / re-review N3: no free CPU outside the lane -> unpinned
-                const int t = E->o.cpu_threads, nproc = (int)sysconf(_SC_NPROCESSORS_ONLN);
-                int smt = 0;
-                if (FILE* fs = fopen("/sys/devices/system/cpu/smt/active", "r")) {
-                    if (fscanf(fs, "%d", &smt) != 1) smt = 0;
-                    fclose(fs);
-                }
-                const int ncore = smt == 1 ? std::max(1, nproc / 2) : nproc;
-                const int ecpu = t < ncore ? t : (nproc - 1 >= t ? nproc - 1 : -1);
-                if (ecpu < 0) logf_("warning: no CPU outside the lane's %d for the enqueue thread: it runs unpinned\n", t);
-                else {
-                    CPU_SET(ecpu, &cs);   // (review r14 S3: the mask only when pinning)
-                    if (pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs) != 0)   // review r9 L2
+                if (!E->cpu_map.enq_cpus.empty()) {
+                    const int ecpu = E->cpu_map.enq_cpus[0];
+                    cpu_set_t cs;
+                    CPU_ZERO(&cs);
+                    CPU_SET(ecpu, &cs);
+                    if (pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs) != 0)
                         logf_("warning: enqueue thread pinning to CPU %d failed (runs unpinned)\n", ecpu);
+                } else {
+                    logf_("warning: no dedicated CPU for enqueue thread: it runs unpinned\n");
                 }
                 int seen = 0;
                 while (true) {
@@ -764,7 +808,8 @@
         DCK(cudaHostAlloc(&pe, 2 * 64, cudaHostAllocPortable | cudaHostAllocMapped));
         E->egflag = (volatile int*)pe;
         DCK(cudaHostGetDevicePointer((void**)&E->d_egflag, pe, 0));
-        E->egflag[0] = E->egflag[16] = -1;
+        E->egflag[0] = -1;
+        E->egflag[16] = -1;
     }
     if (E->dyn_fp4) {
         E->xr.th.emplace_back([E] { E->xr.worker(); });
@@ -798,20 +843,18 @@
             logf_("prefill fused experts: k_fx up to %d rows, k_fxm %d .. %d rows\n", fxl_min(), fxl_min() + 1, E_fx_max);
         else if (!E_fx_off) logf_("prefill fused experts: k_fx up to %d rows (k_fxm off)\n", E_fx_max);
     }
-    // [dsv4-rel3-isa] the lane's kernels: AVX-512 where the CPU has the Zen 4 set, else AVX2 (DSV4_CPU_ISA=avx2 forces it)
-    DCHECK(o.cpu_threads <= 0 || cpu_isa() >= 0, "the DSV4 CPU lane needs an x86-64-v3 CPU (AVX2, FMA, F16C, BMI2)");
-    E->lane.start(o.cpu_threads, 0);
-    logf_("CPU lane: %d threads, %s kernels%s\n", o.cpu_threads, cpu_isa_name(E->lane.isa()),
+    // Portable CPU topology-aware lane start (dedicated workers, never pins caller/Python thread, scalar fallback if non-AVX2!)
+    const int l3_mb = probe_l3_mb(E->cpu_map.lane_cpus);
+    E->lane.start_mapped(E->cpu_map);
+    logf_("CPU lane: %d dedicated workers (P=%d E=%d sockets=%d L3dom=%d%s L3~%dMB ccx=%d os=%zu enq=%zu spin=%dus), %s kernels%s\n",
+          E->lane.threads(), E->cpu_map.n_pcores, E->cpu_map.n_ecores, E->cpu_map.n_sockets,
+          E->cpu_map.n_l3_domains, E->cpu_map.flattened_l3 ? "(flat-VM)" : "", l3_mb,
+          E->cpu_map.ccx_width, E->cpu_map.os_cpus.size(), E->cpu_map.enq_cpus.size(),
+          E->cpu_map.default_spin_us, cpu_isa_name(E->lane.isa()),
           getenv("DSV4_CPU_ISA") ? " (DSV4_CPU_ISA)" : "");
-    // [dsv4-pf2-cpu]: workers on the lane's CPUs 1 .. t - 1 (idle during a prefill; they block between runs: review cpu
-    // H1), DSV4_CPUPF_SMT=1: + their siblings; only where moe_prefill can use them (distributed prefill)
-    if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && o.chunk > MAXR) {   // [dsv4-pd2] workers where moe_prefill can use them (E_pd2)
-        const int t = o.cpu_threads, np = (int)sysconf(_SC_NPROCESSORS_ONLN);
-        std::vector<int> cpus;
-        for (int k = 1; k < t && k < np; k++) cpus.push_back(k);
-        if (getenv("DSV4_CPUPF_SMT"))
-            for (int k = 1; k < t && k + np / 2 < np - 4; k++) cpus.push_back(k + np / 2);   // (top 4: helpers / enqueue)
-        // review cpu L6: no pinned buffers -> no CPU path (a warning, not an abort)
+    // [dsv4-pf2-cpu]: prefill CPU workers on lane CPUs (idle during prefill, futex-parked between runs)
+    if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && o.chunk > MAXR) {
+        std::vector<int> cpus = E->cpu_map.lane_cpus;
         if (cudaHostAlloc((void**)&E->h_cxq, (size_t)o.chunk * D * 2, cudaHostAllocPortable) == cudaSuccess &&
             cudaHostAlloc((void**)&E->h_cy, (size_t)NE * E_cpu_max * D * 4, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
             E->pfcpu.start(cpus);

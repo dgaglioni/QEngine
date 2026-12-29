@@ -1,9 +1,11 @@
 // DSV4 M1 engine: load, placement, prefill (layer-major over the chunk) and decode (c = 1). See engine.h.
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <linux/fiemap.h>
 #include <linux/fs.h>
 #include <linux/io_uring.h>
@@ -50,6 +52,11 @@
 #include <thread>
 #include "kernels/tier_link.cuh"       // [d14-200-i1-link] link lane kernels + tier_link.h (opt-in DSV4_LINKLANE; tier_link_engine.h below)
 #include "kernels/drafter_i8.cuh"  // R22 [dsv4-r22-dmoe8]
+#include "kernels/moe_mxfp4_mma.cuh"  // Wave 2: lossless Ampere Tensor-Core MXFP4 MoE (FB=544 B)
+#include "kernels/f8_mma.cuh"         // Wave 2: lossless Ampere Tensor-Core FP8 dense + vectorized deq
+#include "cpu_topo.h"                 // Wave 0/1: portable CPU topology, NUMA interleave, L3 probe
+#include "engram_cache.h"             // Wave 1: EgScaleRam (5.72 GiB) + lock-free 2-way EgRowCache
+#include "xray_dsv4.h"                // X-Ray telemetry + adaptive Huber RLS DSpark optimizer
 #include "sample.h"  // release prep [dsv4-rel-sample]
 #include "format_gguf_iq.h"
 #include "load_gguf.h"

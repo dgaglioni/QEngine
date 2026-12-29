@@ -71,13 +71,13 @@ constexpr int D = 5120, NL = 40, V = 129280, NE = 384, TOPK = 6, INTER = 2304;
 constexpr int NH = 64, HD = 512, RD = 64, QLR = 1280, OLR = 1024, OG = 8, WIN = 128;
 constexpr int HC = 4, NMIX = 24, HC_ITERS = 20;
 constexpr int IH = 32, IDIM = 128, ITOPK = 512, CAND_K = 2048, CAND_BS = 8, CAND_SRC = 20;
-// [dsv4-kvpack] DSV4_KV_PACKED=1 (opt-in; 0 / unset = the bf16 rows): the compressed K/V rows and index keys as packed
-// 4-bit rows (format_kvpack.h), 356 B a pair instead of 1,280, the same values. Every address of a row goes through
-// kv_rowp / ik_rowp (state.cuh), every size through kv_row_b / ik_row_b
+// [dsv4-kvpack] DSV4_KV_PACKED (default ON since lossless 1214 port; 0 / off / false = bf16 rows): the compressed
+// K/V rows and index keys as packed 4-bit rows (format_kvpack.h), 356 B a pair instead of 1,280, bit-identical values.
+// Cuts 262K KV from 840 MB/card -> 234 MB/card (+32 extra resident MXFP4 experts/card!).
 constexpr int KVPK_RB = 288, IKP_RB = 68;
 static const bool E_kvpk = [] {
-    const char* v = getenv("DSV4_KV_PACKED");   // 1 = packed 4-bit K/V rows (format_kvpack.h), 0 / unset = bf16
-    if (!v || !*v) return false;
+    const char* v = getenv("DSV4_KV_PACKED");   // 1 / unset = packed 4-bit K/V rows, 0 / off / false = bf16
+    if (!v || !*v) return true;
     return atoi(v) != 0 || !strcmp(v, "on") || !strcmp(v, "true");
 }();
 static inline size_t kv_row_b() { return E_kvpk ? (size_t)KVPK_RB : (size_t)HD * 2; }
@@ -411,5 +411,10 @@ std::string set_steer_vectors(Engine* E, const float* w, int nvec);
 void set_steer(Engine* E, int vec, int mode, int lo, int hi, float scale);
 void destroy(Engine* E);
 void print_memory(Engine* E);
+// DSV4.1 X-Ray diagnostics & live knob reload (zero overhead when DSV4_XRAY=0)
+void xray_reset(Engine* E);
+std::string xray_dump(Engine* E);
+void xray_set_trace(Engine* E, const char* path);
+void reload_knobs(Engine* E);
 
 }  // namespace dsv4

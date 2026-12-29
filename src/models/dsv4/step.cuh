@@ -89,6 +89,18 @@ static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
     DCHECK(t >= 0 && t < V, "token id %d", t);
     if (!from_spec) mem_guard(E, false);
     auto t0 = clk::now();
+    double xr_rw0 = 0, xr_ln0 = 0, xr_eg0 = 0, xr_lb0 = 0;
+    long xr_nc0 = 0, xr_nh0 = 0;
+    if (E->xray.on) {
+        for (int l = 0; l < NL; l++) {
+            xr_rw0 += E->xray.layers[l].route_wait_ms;
+            xr_ln0 += E->xray.layers[l].lane_ms;
+            xr_eg0 += E->xray.layers[l].engram_ms;
+            xr_lb0 += E->xray.layers[l].lane_bytes;
+            xr_nc0 += E->xray.layers[l].n_cold_jobs;
+            xr_nh0 += E->xray.layers[l].n_hot_jobs;
+        }
+    }
     E->tm = tm;
     E->toks.push_back(t);
     if (!from_spec) ns_tick();
@@ -134,9 +146,40 @@ static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
     E->pos += 1;
     E->dyn_clock += 1;
     E->pass_clock += 1;
+    const double head_ms = ms_since(t1);
+    const double step_ms = ms_since(t0);
+    if (E->xray.on) {
+        double xr_rw1 = 0, xr_ln1 = 0, xr_eg1 = 0, xr_lb1 = 0;
+        long xr_nc1 = 0, xr_nh1 = 0;
+        for (int l = 0; l < NL; l++) {
+            xr_rw1 += E->xray.layers[l].route_wait_ms;
+            xr_ln1 += E->xray.layers[l].lane_ms;
+            xr_eg1 += E->xray.layers[l].engram_ms;
+            xr_lb1 += E->xray.layers[l].lane_bytes;
+            xr_nc1 += E->xray.layers[l].n_cold_jobs;
+            xr_nh1 += E->xray.layers[l].n_hot_jobs;
+        }
+        const double d_rw = xr_rw1 - xr_rw0, d_ln = xr_ln1 - xr_ln0, d_eg = xr_eg1 - xr_eg0, d_lb = xr_lb1 - xr_lb0;
+        const int d_nc = (int)(xr_nc1 - xr_nc0), d_nh = (int)(xr_nh1 - xr_nh0);
+        E->xray.passes++;
+        E->xray.tokens++;
+        E->xray.total_ms += step_ms;
+        auto& bm = E->xray.by_r[1];
+        bm.calls++;
+        bm.wall_ms += step_ms;
+        bm.route_wait_ms += d_rw;
+        bm.lane_ms += d_ln;
+        bm.head_ms += head_ms;
+        bm.engram_ms += d_eg;
+        bm.tok_emitted++;
+        bm.n_cold += d_nc;
+        bm.n_hot += d_nh;
+        bm.lane_bytes += d_lb;
+        E->xray.log_step_jsonl(E->pos - 1, 1, 0, step_ms, 0.0, d_rw, d_ln, head_ms, d_eg, d_nc, d_nh, d_lb);
+    }
     if (tm) {
-        tm->head += ms_since(t1);
-        tm->total += ms_since(t0);
+        tm->head += head_ms;
+        tm->total += step_ms;
         tm->rows = 1;
         tm->plain = 1;
     }
@@ -246,6 +289,35 @@ void set_f32k(Engine* E, int on) { opt_changed(E); E_f32k_off = !on; }
 void set_q1(Engine* E, int on) { opt_changed(E); E_q1_off = !on; }
 void set_runahead(Engine* E, int on) { opt_changed(E); E->runahead = on != 0; }
 
+void xray_reset(Engine* E) {
+    cap_wait(E);
+    E->xray.reset();
+    g_f8_mma_calls.store(0, std::memory_order_relaxed);
+    E->egr.row_cache.hits.store(0, std::memory_order_relaxed);
+    E->egr.row_cache.misses.store(0, std::memory_order_relaxed);
+}
+std::string xray_dump(Engine* E) {
+    E->xray.f8_mma_calls.store(g_f8_mma_calls.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    return E->xray.dump_json();
+}
+void xray_set_trace(Engine* E, const char* path) {
+    E->xray.set_trace(path);
+}
+void reload_knobs(Engine* E) {
+    E->xray.reload_env();
+    const bool new_f8 = !getenv("DSV4_F8_MMA") || atoi(getenv("DSV4_F8_MMA")) != 0;
+    if (new_f8 != E_f8_mma) { opt_changed(E); E_f8_mma = new_f8; }
+    if (E->egr.scale_ram.active) {
+        const char* esr = getenv("DSV4_EG_SCALE_RAM");
+        E->egr.use_scale_ram = !esr || atoi(esr) != 0;
+    }
+    if (E->egr.row_cache.slots) {
+        const char* cg = getenv("DSV4_EG_CACHE_GIB");
+        const bool on = !cg || !*cg || strcmp(cg, "0") != 0;
+        E->egr.row_cache.active.store(on, std::memory_order_release);
+    }
+}
+
 void destroy(Engine* E) {
     cap_wait(E);
     lk_stop(E);   // [d14-200-i1-link] totals, the pull thread joined
@@ -331,6 +403,14 @@ void destroy(Engine* E) {
         logf_("DSpark confidence calibration (sigmoid bucket: tested, accepted rate):");
         for (int b = 0; b < 10; b++) logf_(" %.1f: %ld %.2f", b / 10.0, g_conf[b][0], g_conf[b][0] ? (double)g_conf[b][1] / g_conf[b][0] : 0.0);
         logf_("\n");
+    }
+    if (E->xray.on && E->xray.passes > 0) {
+        const long long egh = E->xray.eg_cache_hits.load(), egm = E->xray.eg_cache_misses.load();
+        logf_("XRAY summary: %ld passes, %ld toks, %.2f tok/s; MXFP4_MMA=%lld, F8_MMA=%lld; Engram cache %.1f%% (%lld/%lld), scale_ram=%lld, nvme=%lld\n",
+              E->xray.passes, E->xray.tokens, E->xray.total_ms > 0 ? 1000.0 * E->xray.tokens / E->xray.total_ms : 0.0,
+              E->xray.mxfp4_mma_calls.load(), g_f8_mma_calls.load(),
+              (egh + egm) > 0 ? 100.0 * egh / (egh + egm) : 0.0, egh, egh + egm,
+              E->xray.eg_scale_ram_hits.load(), E->xray.eg_nvme_reads.load());
     }
     log_mem("at exit");
     sp_free(E);   // [d14-200-s1t7-wire] (the lane is idle here)

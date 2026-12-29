@@ -545,7 +545,12 @@ def build_app(s):
 
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
-        body = await req.json()
+        try:
+            body = await req.json()
+        except Exception:
+            return JSONResponse({"error": {"message": "invalid JSON body", "type": "invalid_request_error"}}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": {"message": "JSON object expected", "type": "invalid_request_error"}}, status_code=400)
         try:
             ids, thinking, sampling, mx, stop, pfx = s.prepare(body)
         except (ValueError, KeyError, TypeError) as ex:

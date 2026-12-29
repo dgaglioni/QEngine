@@ -26,6 +26,18 @@ __global__ void k_eg_decode_fp8(const uint8_t* rows, int nrows, float* emb) {
     __half_raw h = __nv_cvt_fp8_to_halfraw(p[t], __NV_E4M3);
     emb[(size_t)r * EG_HD + t] = __half2float(__half(h)) * e8m0f(p[256 + (t >> 5)]);
 }
+// Zero-copy mapped pinned-host FP8 engram decode (decode batches: skips H2D copy behind admission traffic;
+// stages 264 B = 66 u32 into shared memory, bit-identical to k_eg_decode_fp8)
+__global__ void k_eg_decode_fp8_h(const uint8_t* rows, int nrows, float* emb) {
+    __shared__ uint32_t sm[66];
+    const int r = blockIdx.x, t = threadIdx.x;
+    if (r >= nrows) return;
+    if (t < 66) sm[t] = ((const volatile uint32_t*)(rows + (size_t)r * 264))[t];
+    __syncthreads();
+    const uint8_t* p = (const uint8_t*)sm;
+    __half_raw h = __nv_cvt_fp8_to_halfraw(p[t], __NV_E4M3);
+    emb[(size_t)r * EG_HD + t] = __half2float(__half(h)) * e8m0f(p[256 + (t >> 5)]);
+}
 // gate: kv [n][25600] (keys 4 x 5120, value 5120); h [n][4][5120] += sigmoid(ssqrt(dot)) * value
 // block per (row, stream)
 // img: 1 for a position of an image, which takes nothing from the table

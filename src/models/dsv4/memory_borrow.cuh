@@ -127,8 +127,10 @@ static bool borrow_ws(Engine* E, bool on, int C = 0) {
         Layer& W = E->L[l];
         Card& k = E->cards[gs_card(W.dpool[i])];
         DevGuard dg(k.dev);
-        if (W.hx[e] && W.hfmt[e] == XF_FP4) DCK(cudaMemcpyAsync(slot_ptr(E, W.dpool[i]), W.hx[e], XB, cudaMemcpyHostToDevice, k.cp));
-        else ck_copy(E, l, e, slot_ptr(E, W.dpool[i]), k.cp);
+        uint8_t* dst = E->fp4_mma ? k.fp4_tmp_h2d : slot_ptr(E, W.dpool[i]);
+        if (W.hx[e] && W.hfmt[e] == XF_FP4) DCK(cudaMemcpyAsync(dst, W.hx[e], XB, cudaMemcpyHostToDevice, k.cp));
+        else ck_copy(E, l, e, dst, k.cp);
+        if (E->fp4_mma) mxfp4_to_frag_launch(k.fp4_tmp_h2d, slot_ptr(E, W.dpool[i]), k.cp);
     }
     for (auto& c : E->cards) {
         DevGuard dg(c.dev);

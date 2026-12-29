@@ -18,8 +18,11 @@ GV=$($CXX -dumpversion | cut -d. -f1)
 NVCC=$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)
 GEN=""
 command -v ninja > /dev/null && GEN="-G Ninja"
+ARCHS="${CUDA_ARCH:-80;86;89;90}"
+TUNE="${QE_CPU_TUNE:-generic}"
 cmake -S "$ROOT" -B "$OUT" $GEN -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$CXX" \
-      -DCMAKE_CUDA_HOST_COMPILER="$CXX" -DCMAKE_CUDA_COMPILER="$NVCC" -DCMAKE_CUDA_ARCHITECTURES=86
+      -DCMAKE_CUDA_HOST_COMPILER="$CXX" -DCMAKE_CUDA_COMPILER="$NVCC" \
+      -DCMAKE_CUDA_ARCHITECTURES="$ARCHS" -DQE_DSV4_CUDA_ARCHS="$ARCHS" -DQE_CPU_TUNE="$TUNE"
 cmake --build "$OUT" --target dsv4_run qdsv4
 [ -x "$OUT/dsv4_run" ] && [ -f "$OUT/libqdsv4.so" ] || { echo "build.sh: $OUT/dsv4_run or libqdsv4.so missing"; exit 1; }
 echo built $OUT/dsv4_run $OUT/libqdsv4.so

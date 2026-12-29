@@ -658,4 +658,17 @@ inline void head_mma_launch(const bf16* W, int N, const float* x, float* y, int 
     lchk("k_head_mma");
 }
 
+inline void head_mma_dispatch(int m, const bf16* W, int N, const float* x, float* y, int ldy, cudaStream_t st) {
+    switch (m) {
+        case 2: head_mma_launch<2>(W, N, x, y, ldy, st); break;
+        case 3: head_mma_launch<3>(W, N, x, y, ldy, st); break;
+        case 4: head_mma_launch<4>(W, N, x, y, ldy, st); break;
+        case 5: head_mma_launch<5>(W, N, x, y, ldy, st); break;
+        case 6: head_mma_launch<6>(W, N, x, y, ldy, st); break;
+        case 7: head_mma_launch<7>(W, N, x, y, ldy, st); break;
+        case 8: head_mma_launch<8>(W, N, x, y, ldy, st); break;
+        default: DCHECK(false, "head_mma_dispatch rows %d", m);
+    }
+}
+
 }  // namespace dsv4

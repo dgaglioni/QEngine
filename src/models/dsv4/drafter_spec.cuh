@@ -137,7 +137,9 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
             draft_block(E, E->pos, t);
         }
         for (int j = 0; j < nd; j++) pc[j] = 1.f / (1.f + expf(-E->dconf[j]));
-        if (E->o.dspark_tau > 0) {   // confidence-gated block length
+        if (E->xray.df_opt.enabled && !g_dacc) {
+            nd = E->xray.df_opt.choose_nd(nd, pc);
+        } else if (E->o.dspark_tau > 0) {   // confidence-gated block length
             float cp = 1.f;
             int k = 0;
             while (k < nd && (cp *= pc[k]) >= E->o.dspark_tau) k++;
@@ -172,6 +174,19 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
     }
     E->tm = tm;
     const int R = nd + 1, s = E->pos;
+    // Snapshot X-Ray layer accumulators before forward() for exact per-pass deltas (0 cost when xray.on == false)
+    double xr_rw0 = 0, xr_ln0 = 0, xr_eg0 = 0, xr_lb0 = 0;
+    long xr_nc0 = 0, xr_nh0 = 0;
+    if (E->xray.on) {
+        for (int l = 0; l < NL; l++) {
+            xr_rw0 += E->xray.layers[l].route_wait_ms;
+            xr_ln0 += E->xray.layers[l].lane_ms;
+            xr_eg0 += E->xray.layers[l].engram_ms;
+            xr_lb0 += E->xray.layers[l].lane_bytes;
+            xr_nc0 += E->xray.layers[l].n_cold_jobs;
+            xr_nh0 += E->xray.layers[l].n_hot_jobs;
+        }
+    }
     E->toks.push_back(t);
     for (int j = 0; j < nd; j++) E->toks.push_back(dd[j]);
     E->seq++;
@@ -234,10 +249,12 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
     for (int j = 0; j < a; j++)   // review r6 H1: stop at the first EOS (nothing after it is output or kept)
         if (g[j] == EOS) { a = j; break; }
     for (int j = 0; j <= a; j++) out.push_back(g[j]);
+    double commit_ms = 0.0;
     if (E->o.dyn) {   // rows 0..a are real positions; the rejected rows never feed the tier
         const auto tcm = clk::now();
         spec_commit(E, a + 1);
-        if (tm) tm->commit += ms_since(tcm);   // advisor H1: the tier's host work after the head, timed directly
+        commit_ms = ms_since(tcm);
+        if (tm) tm->commit += commit_ms;   // advisor H1: the tier's host work after the head, timed directly
     }
     if (g_fut) {
         int rt[MAXR];
@@ -257,10 +274,50 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
     draft_window(E);
     if (plain_mode) E->have_draft = false;   // R17: a lookup pass in the plain mode: the window only
     else draft_block(E, s + a + 1, g[a]);
+    const double head_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double draft_ms = ms_since(t3);
+    const double pass_ms = ms_since(t0);
+    if (E->xray.df_opt.enabled && !use_lk && !plain_mode) {
+        E->xray.df_opt.observe_pass(R, pass_ms);
+        E->xray.df_opt.observe_accept(nd, a, pc);
+    }
+    if (E->xray.on) {
+        double xr_rw1 = 0, xr_ln1 = 0, xr_eg1 = 0, xr_lb1 = 0;
+        long xr_nc1 = 0, xr_nh1 = 0;
+        for (int l = 0; l < NL; l++) {
+            xr_rw1 += E->xray.layers[l].route_wait_ms;
+            xr_ln1 += E->xray.layers[l].lane_ms;
+            xr_eg1 += E->xray.layers[l].engram_ms;
+            xr_lb1 += E->xray.layers[l].lane_bytes;
+            xr_nc1 += E->xray.layers[l].n_cold_jobs;
+            xr_nh1 += E->xray.layers[l].n_hot_jobs;
+        }
+        const double d_rw = xr_rw1 - xr_rw0, d_ln = xr_ln1 - xr_ln0, d_eg = xr_eg1 - xr_eg0, d_lb = xr_lb1 - xr_lb0;
+        const int d_nc = (int)(xr_nc1 - xr_nc0), d_nh = (int)(xr_nh1 - xr_nh0);
+        E->xray.passes++;
+        E->xray.tokens += (a + 1);
+        E->xray.total_ms += pass_ms;
+        if (R >= 1 && R <= MAXR) {
+            auto& bm = E->xray.by_r[R];
+            bm.calls++;
+            bm.wall_ms += pass_ms;
+            bm.draft_ms += draft_ms;
+            bm.route_wait_ms += d_rw;
+            bm.lane_ms += d_ln;
+            bm.head_ms += head_ms;
+            bm.commit_ms += commit_ms;
+            bm.engram_ms += d_eg;
+            bm.tok_emitted += (a + 1);
+            bm.n_cold += d_nc;
+            bm.n_hot += d_nh;
+            bm.lane_bytes += d_lb;
+        }
+        E->xray.log_step_jsonl(s, R, a, pass_ms, draft_ms, d_rw, d_ln, head_ms, d_eg, d_nc, d_nh, d_lb);
+    }
     if (tm) {
-        tm->head += ms_since(t1) - ms_since(t2);
-        tm->draft += ms_since(t3);
-        tm->total += ms_since(t0);
+        tm->head += head_ms;
+        tm->draft += draft_ms;
+        tm->total += pass_ms;
         tm->npass += 1;
         tm->nacc += a;
         tm->rows = R;

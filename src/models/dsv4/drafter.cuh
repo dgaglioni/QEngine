@@ -98,6 +98,16 @@ static void moe_draft(Engine* E, Card& c, Layer& W, int R) {
         else
         k_moe_cb3<2><<<dim3(D / 128, TOPK * R), 256, 0, st>>>(c.d_hh, 1, rids, W.d_slot, W.xslots, XB3, c.d_cb, c.d_yx);
         DPT("moe cb3 down", st);
+    } else if (E->fp4_mma) {
+        q_fp8(st, c.x, D, R, D, xq, D, nullptr, 0);
+        DPT("moe route + q", st);
+        mxfp4_decode_w13(c.d_mx_plan, rids, W.d_slot, xq, R, W.xslots, XB, c.d_mx_xb, c.d_gu, st);
+        if (E->xray.on) E->xray.mxfp4_mma_calls.fetch_add(1, std::memory_order_relaxed);
+        DPT("moe fp4 mma gate/up", st);
+        k_moe_glu_q<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, st>>>(c.d_gu, rw, rids, W.d_slot, R, c.d_hh, nullptr);
+        DPT("moe glu + q", st);
+        mxfp4_decode_w2(c.d_mx_plan, rids, W.d_slot, c.d_hh, R, W.xslots, XB, c.d_mx_hb, c.d_yx, st);
+        DPT("moe fp4 mma down", st);
     } else {
     q_fp8(st, c.x, D, R, D, xq, D, nullptr, 0);
     k_moe_gemv5<8><<<dim3(2 * INTER / 64, TOPK * R), 256, 0, st>>>(xq, 0, rids, W.d_slot, W.xslots, XB, c.d_gu);

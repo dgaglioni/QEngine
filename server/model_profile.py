@@ -241,6 +241,7 @@ class Profile:
         self.model_type = cfg.get("model_type") or text.get("model_type") or ""
         self.family = ("qwen38-flash-next" if self.model_type.startswith("qwen4_exp") else
                        "glm53-flash" if self.model_type.startswith("glm5_next") else
+                       "dsv4" if self.model_type.startswith("deepseek_v4") else
                        "hy4" if self.model_type == "hy_v4_flash" else
                        "gptoss" if self.model_type == "gpt_oss" else
                        "inkling" if self.model_type.startswith("inkling2") else

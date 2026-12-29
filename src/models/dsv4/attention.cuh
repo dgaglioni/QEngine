@@ -158,7 +158,7 @@ static bool indexer_hoist(Engine* E, Card& c, const Layer& W, int l, int s, int 
             k_deq_q8<<<cdiv((size_t)NQ * QLR / 2, 256), 256, 0, st>>>((const int8_t*)Wq.w, Wq.sq, QLR, 0, NQ, c.deq);
         } else {
             q_fp8(st, c.qr, QLR, nfull, QLR, nullptr, 0, c.xb, QLR);
-            k_deq_f8<<<cdiv((size_t)NQ * QLR / 2, 256), 256, 0, st>>>(Wq.w, Wq.s, QLR, 0, NQ, c.deq);
+            k_deq_f8_v8<<<cdiv((size_t)NQ * QLR / 8, 256), 256, 0, st>>>(Wq.w, Wq.s, QLR, 0, NQ, c.deq);
         }
         for (int b0 = 0; b0 < nfull; b0 += QP) {
             const int m = std::min(QP, nfull - b0);
@@ -405,12 +405,21 @@ static auto attn_kern(int nk = 1 << 30, int nsplit = 1) {
 }
 // [dsv4-dec2-x2q] X2 as wo_b's int8 input (Q8_0 wo_b, decode rows; DSV4_NOX2Q=1 off: fp32 o2 columns)
 static const bool E_x2q_off = getenv("DSV4_NOX2Q") != nullptr;
+// Wave 2: native FP8 X2 as FP8-rounded BF16 (2x less P2P traffic, bit-exact to wo_b's q_fp8; DSV4_X2_BF16=0 off)
+static const bool E_x2bf_on = !getenv("DSV4_X2_BF16") || atoi(getenv("DSV4_X2_BF16")) != 0;
 // (review dec2 L2 / L3: one decision per layer for sender and receivers: every share's wo_b Q8_0 and >= 1 head group,
 // every card's int8 scratch allocated)
 static bool x2q_on(const Engine* E, const Layer& W, int n) {
     if (E_x2q_off || n > MAXR) return false;
     for (int j = 0; j < (int)E->cards.size(); j++)
         if (!W.ash[j].wo_b.sq || W.ash[j].ng <= 0 || !E->cards[j].d_di8) return false;
+    return true;
+}
+static bool x2bf_on(const Engine* E, const Layer& W, int n) {
+    if (!E_x2bf_on || E_fuse_off || n > MAXR) return false;
+    if (!E_f8_mma && E_f8t_off && (size_t)n * OG * OLR * 2 > F8_SMEM_MAX) return false;
+    for (int j = 0; j < (int)E->cards.size(); j++)
+        if (!W.ash[j].wo_b.s || W.ash[j].wo_b.sq || W.ash[j].wo_b.si || W.ash[j].ng <= 0) return false;
     return true;
 }
 // [dsv4-200-chainA] X1a (default on since [d14-defaults], DSV4_X1A=0 = off): in a decode / verify pass the owner
@@ -486,16 +495,24 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
             xpush_all(k, xseg({{q, OG * OLR / 4, kc / 4, 0, -1}, {qs, OG * OLR / 32, kc / 32, 0, -1}}), n, dst, tag + 1);
             return;
         }
+        if (x2bf_on(E, W, n)) {   // Wave 2: FP8-rounded BF16 X2 (2x fewer bytes, exact for wo_b's q_fp8!)
+            q_fp8(st, o2 + (size_t)A.g0 * OLR, OG * OLR, n, A.ng * OLR, nullptr, 0, k.xb + (size_t)A.g0 * OLR, OG * OLR);
+            xpush_all(k, xseg({{k.xb + (size_t)A.g0 * OLR, OG * OLR / 2, A.ng * OLR / 2, 0, -1}}), n, dst, tag + 1);
+            return;
+        }
         xpush_all(k, xseg({{o2 + (size_t)A.g0 * OLR, OG * OLR, A.ng * OLR, 0, -1}}), n, dst, tag + 1);
         return;
     }
     const bool x2q = x2q_on(E, W, n);
-    // theirs into mine (R10: all peers in one launch); [dsv4-dec2-x2q]: their int8 columns + scales straight into wo_b's input
+    const bool x2b = !x2q && x2bf_on(E, W, n);
+    // theirs into mine (R10: all peers in one launch); [dsv4-dec2-x2q]: int8; Wave 2: FP8-rounded BF16
     xpull_all(k, NC, ki, n, tag + 1, [&](int j) {
         const Layer::AShare& B = W.ash[j];
         if (x2q)
             return xseg({{k.d_di8 + (size_t)B.g0 * OLR, OG * OLR / 4, B.ng * OLR / 4, 0, -1},
                          {k.d_di8s + (size_t)B.g0 * OLR / 32, OG * OLR / 32, B.ng * OLR / 32, 0, -1}});
+        if (x2b)
+            return xseg({{k.xb + (size_t)B.g0 * OLR, OG * OLR / 2, B.ng * OLR / 2, 0, -1}});
         return xseg({{o2 + (size_t)B.g0 * OLR, OG * OLR, B.ng * OLR, 0, -1}});
     }, [&](int j) { return k.rx2 + (size_t)j * MAXR * x2w_of(NC); });
     const bool own = ki == W.card;
@@ -503,7 +520,10 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
     if (x2q)   // the whole int8 input is in place: the GEMV without its k_q8r (same values)
         i8_linear(st, (const int8_t*)A.wo_b.w, A.wo_b.sq, A.wo_b.N, A.wo_b.K, 0, nullptr, 0, n, y, own ? D : wob_max(NC), k.d_di8,
                   k.d_di8s, (size_t)MAXR * NH * HD, true);
-    else
+    else if (x2b) {
+        const bool used = linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : wob_max(NC), 0, k.xb);
+        DCHECK(used, "wo_b: linq did not take BF16 X2 (n %d)", n);
+    } else
     linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : wob_max(NC));
     if (!own)   // X3: my wo_b rows to the owner
         xpush(k, xseg({{k.d_ysl, wob_max(NC), A.nn, 0, -1}}), n, E->cards[W.card].rx3 + (size_t)ki * MAXR * x3w_of(NC), nullptr, tag + 2);
@@ -778,7 +798,10 @@ static bool lt_gemm(Card& k, const bf16* X, int ldx, const bf16* W, int ldw, flo
 // the share, each with its slice's algorithm; y = the full output (row r at y + r). review pf4 L7: the share is
 // dequantized once per layer (pfas_deq, the pieces back to back at wd) and its GEMMs run per sub-block (pfas_gemm)
 static void pfas_deq(Card& k, const F8& Wsh, bf16* wd) {
-    k_deq_q8<<<cdiv((size_t)Wsh.N * Wsh.K / 2, 256), 256, 0, k.st>>>((const int8_t*)Wsh.w, Wsh.sq, Wsh.K, 0, Wsh.N, wd);
+    if (Wsh.sq)
+        k_deq_q8<<<cdiv((size_t)Wsh.N * Wsh.K / 2, 256), 256, 0, k.st>>>((const int8_t*)Wsh.w, Wsh.sq, Wsh.K, 0, Wsh.N, wd);
+    else
+        k_deq_f8_v8<<<cdiv((size_t)Wsh.N * Wsh.K / 8, 256), 256, 0, k.st>>>(Wsh.w, Wsh.s, Wsh.K, 0, Wsh.N, wd);
 }
 static bool pfas_gemm(Card& k, const F8& Wsh, const bf16* wd, int grow0, int Nfull, int slice, const bf16* X, int ldx, int m,
                       float* y, int ldy, bool check_only = false) {
@@ -799,7 +822,7 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
     const int NC = (int)E->cards.size();
     for (int j = 0; j < NC; j++) {
         const Layer::AShare& A = W.ash[j];
-        if (!A.wq_b.sq || !A.wo_a.sq || !A.wo_b.sq || !E->cards[j].big) return false;
+        if ((!A.wq_b.sq && !A.wq_b.s) || (!A.wo_a.sq && !A.wo_a.s) || (!A.wo_b.sq && !A.wo_b.s) || !E->cards[j].big) return false;
         if (A.ng * AT_HG != 16 && A.ng * AT_HG != 24 && A.ng * AT_HG != 32) return false;   // the k_attn_tc3 / tc5 instances ([dsv4-pd2] 32: NC=2)
     }
     for (auto& k : E->cards) {
@@ -854,10 +877,9 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
 static bool pfwob_ok(Engine* E, const Layer& W, int n) {
     if (E_pfwob_off || E_x1b_off || n < E_pfwob_min) return false;   // (n <= 64 x 512: pfas_ok)
     Card& c = E->cards[W.card];
-    // review pf14 L1: Q8_0 shares, and the staging scales sized for them (GGUF mode)
-    if (!c.stg_w[2] || !c.stg_s[2] || E->o.gguf_model.empty()) return false;
+    if (!c.stg_w[2] || !c.stg_s[2]) return false;
     for (size_t j = 0; j < E->cards.size(); j++)
-        if (!W.ash[j].wo_b.sq) return false;
+        if (!W.ash[j].wo_b.sq && !W.ash[j].wo_b.s) return false;
     static std::map<std::pair<int, int>, bool> okn;
     auto f = okn.find({n, W.card});
     if (f != okn.end()) return f->second;
@@ -881,8 +903,10 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
     // the unsplit linq's row slices (owner's dequant scratch)
     const int slq = std::max<int>(32, (int)std::min<size_t>(NH * HD, c.deq_elems / QLR) / 32 * 32);
     const int slb = std::max<int>(32, (int)std::min<size_t>(D, c.deq_elems / (OG * OLR)) / 32 * 32);
+    const bool fp8_sh = W.ash[oi].wq_b.s != nullptr;   // Native FP8 shares require exact q_fp8 activation rounding!
     bf16* xqo = (bf16*)c.ao;   // owner: bf16 qr in c.ao (free until wo_b)
-    k_to_bf16s<<<cdiv((size_t)n * QLR, 256), 256, 0, c.st>>>(c.qr, QLR, n, QLR, xqo, QLR);
+    if (fp8_sh) q_fp8(c.st, c.qr, QLR, n, QLR, nullptr, 0, xqo, QLR);
+    else k_to_bf16s<<<cdiv((size_t)n * QLR, 256), 256, 0, c.st>>>(c.qr, QLR, n, QLR, xqo, QLR);
     DCK(cudaEventRecord(c.ev_as[0], c.st));
     if (g_pfx_defer) pfx_predict(E, c, W, n);   // [dsv4-pf4-pfxd]
     g_pfx_defer = false;
@@ -895,7 +919,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
     const size_t kwo = ((size_t)n * QLR + 127) / 128 * 128;   // remote: window rows after the bf16 qr in k.qr
     const bool x1b = !E_x1b_off && (n + SQ - 1) / SQ <= 64;
     const bool owb = x1b && pfwob_ok(E, W, n);   // [dsv4-pf14-owb]
-    if (owb) {   // the helpers' Q8_0 wo_b rows into the owner's wo_b staging (its inbound link is idle during X1)
+    if (owb) {   // the helpers' wo_b rows into the owner's wo_b staging (its inbound link is idle during X1)
         DCK(cudaSetDevice(c.dev));
         DCK(cudaStreamWaitEvent(c.ass, c.ev_as[0], 0));   // after this card's earlier reads of the staging (its stream)
         const int K = OG * OLR;
@@ -903,8 +927,12 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             if (j == oi) continue;
             const F8& B = W.ash[j].wo_b;
             DCK(cudaMemcpyPeerAsync(c.stg_w[2] + (size_t)W.ash[j].n0 * K, c.dev, B.w, E->cards[j].dev, (size_t)B.N * K, c.ass));
-            DCK(cudaMemcpyPeerAsync(c.stg_s[2] + (size_t)W.ash[j].n0 * (K / 32) * 2, c.dev, B.sq, E->cards[j].dev,
-                                    (size_t)B.N * (K / 32) * 2, c.ass));
+            if (B.sq)
+                DCK(cudaMemcpyPeerAsync(c.stg_s[2] + (size_t)W.ash[j].n0 * (K / 32) * 2, c.dev, B.sq, E->cards[j].dev,
+                                        (size_t)B.N * (K / 32) * 2, c.ass));
+            else
+                DCK(cudaMemcpyPeerAsync(c.stg_s[2] + (size_t)(W.ash[j].n0 / 32) * (K / 32), c.dev, B.s, E->cards[j].dev,
+                                        (size_t)(B.N / 32) * (K / 32), c.ass));
         }
         DCK(cudaEventRecord(c.ev_as[2], c.ass));
         if (c.stg_l != l) c.stg_l = -1;   // the staging no longer holds another layer's full matrices
@@ -988,14 +1016,19 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             else   // [dsv4-pd2] nh == 32 (two cards' shares: no tc3 instance for 32 heads; still tc5)
                 KR_attn_tc5_32<<<m, 256, tc5_smem<32>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             rope(k.st, o + (size_t)h0 * HD, NH * HD, m, nh, HD, k.cosv[kind], k.sinv[kind], s + b0, 1, 1);
-            k_to_bf16s<<<cdiv((size_t)m * nh * HD, 256), 256, 0, k.st>>>(o + (size_t)h0 * HD, NH * HD, m, nh * HD,
+            if (fp8_sh) q_fp8(k.st, o + (size_t)h0 * HD, NH * HD, m, nh * HD, nullptr, 0, ob + (size_t)h0 * HD, NH * HD);
+            else k_to_bf16s<<<cdiv((size_t)m * nh * HD, 256), 256, 0, k.st>>>(o + (size_t)h0 * HD, NH * HD, m, nh * HD,
                                                                        ob + (size_t)h0 * HD, NH * HD);
             for (int g = A.g0; g < A.g0 + A.ng; g++) {   // = linq's grouped call, group by group (slice = the group)
                 const int K = A.wo_a.K;
                 gemm_bf16(k.blas, ob + (size_t)g * K, NH * HD, wad + (size_t)(g - A.g0) * OLR * K, K, o2 + (size_t)g * OLR,
                           OG * OLR, m, OLR, K);
             }
-            k_to_bf16s<<<cdiv((size_t)m * A.ng * OLR, 256), 256, 0, k.st>>>(o2 + (size_t)A.g0 * OLR, OG * OLR, m, A.ng * OLR,
+            if (fp8_sh)
+                q_fp8(k.st, o2 + (size_t)A.g0 * OLR, OG * OLR, m, A.ng * OLR, nullptr, 0,
+                      k.xb + (size_t)b0 * OG * OLR + (size_t)A.g0 * OLR, OG * OLR);
+            else
+                k_to_bf16s<<<cdiv((size_t)m * A.ng * OLR, 256), 256, 0, k.st>>>(o2 + (size_t)A.g0 * OLR, OG * OLR, m, A.ng * OLR,
                                                                           k.xb + (size_t)b0 * OG * OLR + (size_t)A.g0 * OLR, OG * OLR);
             DCK(cudaEventRecord(k.ev_ab[3 * (b0 / SQ)], k.st));
         }
@@ -1033,9 +1066,15 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             const int j = jj == 0 ? oi : ord[jj - 1];
             const Layer::AShare& A = W.ash[j];
             if (jj == 1) DCK(cudaStreamWaitEvent(c.st, c.ev_as[2], 0));   // the helpers' rows landed
-            const int8_t* w = j == oi ? (const int8_t*)A.wo_b.w : (const int8_t*)c.stg_w[2] + (size_t)A.n0 * K;
-            const __half* sq = j == oi ? A.wo_b.sq : (const __half*)c.stg_s[2] + (size_t)A.n0 * (K / 32);
-            k_deq_q8<<<cdiv((size_t)A.nn * K / 2, 256), 256, 0, c.st>>>(w, sq, K, 0, A.nn, wd + (size_t)A.n0 * K);
+            if (A.wo_b.sq) {
+                const int8_t* w = j == oi ? (const int8_t*)A.wo_b.w : (const int8_t*)c.stg_w[2] + (size_t)A.n0 * K;
+                const __half* sq = j == oi ? A.wo_b.sq : (const __half*)c.stg_s[2] + (size_t)A.n0 * (K / 32);
+                k_deq_q8<<<cdiv((size_t)A.nn * K / 2, 256), 256, 0, c.st>>>(w, sq, K, 0, A.nn, wd + (size_t)A.n0 * K);
+            } else {
+                const uint8_t* w = j == oi ? A.wo_b.w : c.stg_w[2] + (size_t)A.n0 * K;
+                const uint8_t* sc = j == oi ? A.wo_b.s : c.stg_s[2] + (size_t)(A.n0 / 32) * (K / 32);
+                k_deq_f8_v8<<<cdiv((size_t)A.nn * K / 8, 256), 256, 0, c.st>>>(w, sc, K, 0, A.nn, wd + (size_t)A.n0 * K);
+            }
         }
         for (int i = 0; i < NC; i++)   // the others' X1 pulls read xqo (c.ao), which wo_b overwrites
             if (i != oi) DCK(cudaStreamWaitEvent(c.st, E->cards[i].ev_x1[(n - 1) / SQ], 0));

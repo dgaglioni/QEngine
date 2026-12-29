@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
     std::vector<qsteer::SteerSpec> sv;
     int sdef = -1;
     try {
-        sv = qsteer::steer_load_env(dsv4::D, dsv4::NL, o.gguf_model, &sdef);
+        sv = qsteer::steer_load_env(dsv4::D, dsv4::NL, !o.gguf_model.empty() ? o.gguf_model : o.ckpt, &sdef);
     } catch (const std::exception& ex) {
         fprintf(stderr, "%s\n", ex.what());
         return 2;
@@ -244,6 +244,9 @@ int main(int argc, char** argv) {
                 if (fn == "dspark_tau100") dsv4::set_dspark(E, -1, v / 100.f);
                 if (fn == "lookup") dsv4::set_lookup(E, v);
                 if (fn == "gg_fp32") dsv4::set_gg_fp32(E, v);   // R21: GGUF pool kernel per job (1 = R16 fp32, 0 = dp4a)
+                if (fn == "xray_reset") dsv4::xray_reset(E);
+                if (fn == "reload_knobs") dsv4::reload_knobs(E);
+                if (fn == "xray_dump") fprintf(stderr, "XRAY_JSON %s\n", dsv4::xray_dump(E).c_str());
                 if (fn.rfind("steer_", 0) == 0) {   // [dsv4-steer]
                     if (fn == "steer_vec") st_v = v;
                     else if (fn == "steer_mode") st_m = v;

@@ -8,6 +8,7 @@ Weights: one file, vision.safetensors (0.97 GB): in $DSV4_VISION_DIR, else besid
 it). The blocks stay in pinned host memory, a card holds two of them at a time: about 0.7 GB of one card with everything."""
 import contextlib
 import hashlib
+import json
 import math
 import os
 
@@ -31,11 +32,20 @@ CHUNK = 4096             # patches at once in a product (memory only)
 
 
 def files(model_dir):
-    """vision.safetensors of this checkpoint, None: there is none"""
+    """vision.safetensors or native safetensors index holding vision.* weights, None: there is none"""
     d = os.path.realpath(model_dir)
     for p in (env_str("DSV4_VISION_DIR"), os.path.join(d, "vision"), os.path.join(os.path.dirname(d), "vision"), d):
         if p and os.path.exists(os.path.join(p, "vision.safetensors")):
             return os.path.join(p, "vision.safetensors")
+    idx = os.path.join(d, "model.safetensors.index.json")
+    if os.path.exists(idx):
+        try:
+            with open(idx, encoding="utf-8") as f:
+                wm = json.load(f).get("weight_map") or {}
+            if "vision.patch_embed.proj.weight" in wm:
+                return idx
+        except (OSError, ValueError):
+            pass
     return None
 
 
@@ -72,15 +82,31 @@ class DeepseekVision(VisionEncoder):
             raise FileNotFoundError("no vision.safetensors for this checkpoint: python3 tools/dsv4/get_vision.py <dir> fetches it (0.97 GB); put it into "
                                     f"{os.path.join(os.path.dirname(os.path.realpath(model_dir)), 'vision')} or name its directory with DSV4_VISION_DIR")
         self.dev, self.q35, self.dim, self.image_token = torch.device(device), False, DIM, IMAGE_TOKEN
-        # fp16: the rows are 2 to 10 times nearer to those of an fp32 run than with bf16, in which the model was published (tests/dsv4_vision_ref.py)
-        self.dt = {"fp32": torch.float32, "bf16": torch.bfloat16}.get(env_str("QE_VISION_DTYPE", "fp16").strip().lower(), torch.float16)
+        # fp16 on CUDA (2-10x nearer fp32 than bf16); fp32 by default on CPU (avoids slow/unsupported CPU fp16 ops & 0 VRAM tax!)
+        def_dt = "fp32" if self.dev.type == "cpu" else "fp16"
+        self.dt = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}.get(
+            env_str("QE_VISION_DTYPE", def_dt).strip().lower(), torch.float32 if self.dev.type == "cpu" else torch.float16)
         self.cuda = self.stream = self.dev.type == "cuda"
         self.ondemand, self.reserve, self.wfree = False, None, [None, None]
         self.retry_s = float(env_int("QE_VISION_RETRY_S", 60))
         self.gate = contextlib.nullcontext
         self.cache, self.cache_bytes, self.cache_limit = {}, 0, env_int("QE_VISION_CACHE_MB", 512) << 20
-        with safe_open(self.path, "pt") as st:
-            w = {k: st.get_tensor(k) for k in st.keys() if k.startswith(("vision.", "aligner.", "image_"))}
+        w = {}
+        if self.path.endswith(".json"):
+            base_dir = os.path.dirname(self.path)
+            with open(self.path, encoding="utf-8") as f:
+                wm = json.load(f).get("weight_map") or {}
+            by_shard = {}
+            for k, fn in wm.items():
+                if k.startswith(("vision.", "aligner.", "image_")):
+                    by_shard.setdefault(fn, []).append(k)
+            for fn, keys in sorted(by_shard.items()):
+                with safe_open(os.path.join(base_dir, fn), "pt") as st:
+                    for k in keys:
+                        w[k] = st.get_tensor(k)
+        else:
+            with safe_open(self.path, "pt") as st:
+                w = {k: st.get_tensor(k) for k in st.keys() if k.startswith(("vision.", "aligner.", "image_"))}
         w = {k: (t if "norm" in k or k.startswith("image_") else t.to(self.dt)) for k, t in w.items()}
         pin = (lambda t: t.pin_memory()) if self.cuda else (lambda t: t)
         self.hw = [{k: pin(w.pop(k)) for k in [k for k in w if k.startswith(f"vision.blocks.{i}.")]} for i in range(DEPTH)]

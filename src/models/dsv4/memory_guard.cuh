@@ -37,6 +37,15 @@ static void mem_guard(Engine* E, bool force) {
               "of %zu still covered), MemAvailable %.2f GiB\n", n0 - E->sp->ncov, n0, got / 1073741824.0, E->sp->ncov,
               E->sp->ent.size(), av);
     }
+    // Wave 1: evict native FP8 Engram hot-row cache cleanly before dropping any expert host copies!
+    if (av >= 0 && av < lo && E->egr.row_cache.active.load(std::memory_order_acquire)) {
+        if (E->eg_nvme) E->egr.wait();
+        const size_t rcb = E->egr.row_cache.alloc_bytes;
+        E->egr.row_cache.release();
+        av = mem_avail_gib();
+        logf_("memory guard: Engram hot-row FP8 cache released (%.2f GiB), MemAvailable %.2f GiB\n",
+              rcb / 1073741824.0, av);
+    }
     if (av < 0 || av >= lo || E->guard_empty) return;
     logf_("WARNING memory guard: MemAvailable %.2f GiB < %.1f GiB: dropping host copies of resident pool experts\n", av, lo);
     int nd = 0, nh = 0;

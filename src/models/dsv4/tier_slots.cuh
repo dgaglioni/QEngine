@@ -66,7 +66,14 @@ static void slot_check(Engine* E, int l, int e, int g, const char* what) {   // 
     Card& k = E->cards[gs_card(g)];
     DevGuard dg(k.dev);
     DCK(cudaStreamSynchronize(k.cp));
-    DCK(cudaMemcpy(buf.data(), slot_ptr(E, g), buf.size(), cudaMemcpyDeviceToHost));
+    if (E->fp4_mma) {
+        DCK(cudaStreamSynchronize(k.cpd));
+        mxfp4_from_frag_launch(slot_ptr(E, g), k.fp4_tmp_d2h, k.cpd);
+        DCK(cudaStreamSynchronize(k.cpd));
+        DCK(cudaMemcpy(buf.data(), k.fp4_tmp_d2h, buf.size(), cudaMemcpyDeviceToHost));
+    } else {
+        DCK(cudaMemcpy(buf.data(), slot_ptr(E, g), buf.size(), cudaMemcpyDeviceToHost));
+    }
     swap_check(E, l, e, buf.data(), what, g);
 }
 // finished copies become visible (before this layer's kernels of the step)
@@ -113,12 +120,13 @@ static void dyn_apply(Engine* E, Card& c, Layer& W, int ahead = 0, int minage = 
                 DevGuard dg(sc.dev);
                 DCK(cudaEventRecord(sc.ev_dyn, sc.est));   // after the victim's last reads (it was invalidated earlier)
                 DCK(cudaStreamWaitEvent(sc.cp, sc.ev_dyn, 0));
-                uint8_t* dst = slot_ptr(E, W.dpool[i]);
+                uint8_t* dst = E->fp4_mma ? sc.fp4_tmp_h2d : slot_ptr(E, W.dpool[i]);
                 size_t o2 = 0;
                 for (int j = 0; j < 6; j++) {
                     DCK(cudaMemcpyAsync(dst + o2, J.buf + J.boff[j] + J.delta[j], J.len[j], cudaMemcpyHostToDevice, sc.cp));
                     o2 += J.len[j];
                 }
+                if (E->fp4_mma) mxfp4_to_frag_launch(sc.fp4_tmp_h2d, slot_ptr(E, W.dpool[i]), sc.cp);
                 DCK(cudaEventRecord(W.pend_ev[i], sc.cp));
                 J.state.store(3, std::memory_order_release);
                 continue;
@@ -174,7 +182,12 @@ static void dyn_apply(Engine* E, Card& c, Layer& W, int ahead = 0, int minage = 
             DevGuard dg(sc.dev);
             DCK(cudaEventRecord(sc.ev_dyn, sc.est));   // after the victim's last reads
             DCK(cudaStreamWaitEvent(sc.cp, sc.ev_dyn, 0));
-            DCK(cudaMemcpyAsync(slot_ptr(E, W.dpool[i]), W.hx[e], XB, cudaMemcpyHostToDevice, sc.cp));
+            if (E->fp4_mma) {
+                DCK(cudaMemcpyAsync(sc.fp4_tmp_h2d, W.hx[e], XB, cudaMemcpyHostToDevice, sc.cp));
+                mxfp4_to_frag_launch(sc.fp4_tmp_h2d, slot_ptr(E, W.dpool[i]), sc.cp);
+            } else {
+                DCK(cudaMemcpyAsync(slot_ptr(E, W.dpool[i]), W.hx[e], XB, cudaMemcpyHostToDevice, sc.cp));
+            }
             DCK(cudaEventRecord(W.pend_ev[i], sc.cp));
             W.pend_t[i] = E->pass_clock + ahead;
             if (g_admlog) logf_("adm swap move pc %d ahead %d l %d e %d victim %d slot %zu\n", E->pass_clock, ahead, W.lid, e, ve, i);
@@ -386,7 +399,12 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
                         DCHECK(E->L[l2].hx[x] != hh.first, "swap verifier: free home is the host copy of layer %d expert %d", l2, x);
             Card& vc = E->cards[gs_card(W.dpool[v])];
             DevGuard dg(vc.dev);
-            DCK(cudaMemcpyAsync(hh.first, slot_ptr(E, W.dpool[v]), expert_bytes(XF_FP4), cudaMemcpyDeviceToHost, vc.cpd));
+            if (E->fp4_mma) {
+                mxfp4_from_frag_launch(slot_ptr(E, W.dpool[v]), vc.fp4_tmp_d2h, vc.cpd);
+                DCK(cudaMemcpyAsync(hh.first, vc.fp4_tmp_d2h, expert_bytes(XF_FP4), cudaMemcpyDeviceToHost, vc.cpd));
+            } else {
+                DCK(cudaMemcpyAsync(hh.first, slot_ptr(E, W.dpool[v]), expert_bytes(XF_FP4), cudaMemcpyDeviceToHost, vc.cpd));
+            }
             DCK(cudaEventRecord(W.pend_ev[v], vc.cpd));
             W.pend_m[v] = ve;
             W.pend_h[v] = hh.first;
@@ -490,8 +508,13 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
         if (!lkv) {
         DCK(cudaEventRecord(sc.ev_dyn, sc.est));
         DCK(cudaStreamWaitEvent(sc.cp, sc.ev_dyn, 0));
-        DCK(cudaMemcpyAsync(dst, W.hx[e], PB, cudaMemcpyHostToDevice, sc.cp));
-        if (!E->dyn_fp4) gq8_in(E, W.lid, sc, dst, sc.cp, "W10 admission", W.hx[e]);   // [d14-200-i2a-wire]
+        if (E->dyn_fp4 && E->fp4_mma) {
+            DCK(cudaMemcpyAsync(sc.fp4_tmp_h2d, W.hx[e], PB, cudaMemcpyHostToDevice, sc.cp));
+            mxfp4_to_frag_launch(sc.fp4_tmp_h2d, dst, sc.cp);
+        } else {
+            DCK(cudaMemcpyAsync(dst, W.hx[e], PB, cudaMemcpyHostToDevice, sc.cp));
+            if (!E->dyn_fp4) gq8_in(E, W.lid, sc, dst, sc.cp, "W10 admission", W.hx[e]);   // [d14-200-i2a-wire]
+        }
         DCK(cudaEventRecord(W.pend_ev[v], sc.cp));
         }
         W.pend_e[v] = e;

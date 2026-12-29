@@ -68,22 +68,30 @@ if [ -n "${_model:-}" ] && [ -d "$_model" ]; then
   for f in "$_model"/*-00001-of-*.gguf "$_model"/*.gguf; do [ -f "$f" ] && { _gg=$f; break; }; done
 fi
 _ds4=0
-if [ -n "$_gg" ] && LC_ALL=C grep -qa deepseek41 < <(head -c 65536 "$_gg"); then
-  [ "${DSV4_NC:-3}" = 4 ] && _ds4=1
-  case "${DSV4_NC:-3}" in
+_ds4_ckpt=0
+if [ -n "${_model:-}" ] && [ -f "$_model/config.json" ] && grep -qsE '"model_type": *"deepseek_v4' "$_model/config.json"; then
+  _ds4_ckpt=1
+  _ds4=1
+fi
+if [ "$_ds4_ckpt" = 1 ] || { [ -n "$_gg" ] && LC_ALL=C grep -qa deepseek41 < <(head -c 65536 "$_gg"); }; then
+  _def_nc=3
+  [ "$_ds4_ckpt" = 1 ] && [ "${#_req[@]}" -ge 2 ] && [ "${#_req[@]}" -le 4 ] && _def_nc="${#_req[@]}"
+  _nc="${DSV4_NC:-$_def_nc}"
+  [ "$_nc" = 4 ] && _ds4=1
+  case "$_nc" in
     2|3|4) ;;
-    *) echo "QEngine: DSV4_NC=$DSV4_NC: DeepSeek-V4.1-Flash runs on 3 cards (the default), 2 (DSV4_NC=2, opt-in) or 4 (DSV4_NC=4)" >&2; exit 1 ;;
+    *) echo "QEngine: DSV4_NC=$_nc: DeepSeek-V4.1-Flash runs on 2, 3, or 4 cards" >&2; exit 1 ;;
   esac
-  if [ "${DSV4_NC:-3}" = 2 ] && [ "$_avail" -lt 2 ]; then
-    echo "QEngine: DSV4_NC=2 needs 2 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Unset DSV4_NC for 3 cards" >&2
+  if [ "$_nc" = 2 ] && [ "$_avail" -lt 2 ]; then
+    echo "QEngine: DSV4_NC=2 needs 2 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)." >&2
     exit 1
   fi
-  if [ "${DSV4_NC:-3}" = 4 ] && [ "$_avail" -lt 4 ]; then
-    echo "QEngine: DSV4_NC=4 needs 4 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Unset DSV4_NC for 3 cards" >&2
+  if [ "$_nc" = 4 ] && [ "$_avail" -lt 4 ]; then
+    echo "QEngine: DSV4_NC=4 needs 4 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Unset DSV4_NC for fewer cards" >&2
     exit 1
   fi
-  if [ "${DSV4_NC:-3}" != 2 ] && [ "$_avail" -lt 3 ]; then
-    echo "QEngine: DeepSeek-V4.1-Flash needs 3 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Select three cards with QE_DEVICES, e.g. QE_DEVICES=0,1,2 server/run.sh $PORT --model $_model" >&2
+  if [ "$_nc" = 3 ] && [ "$_avail" -lt 3 ]; then
+    echo "QEngine: DeepSeek-V4.1-Flash needs 3 GPUs (24 GB each) for DSV4_NC=3, but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Set DSV4_NC=2 or select three cards with QE_DEVICES" >&2
     exit 1
   fi
 fi

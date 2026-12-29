@@ -1,6 +1,7 @@
 // DSV4 engine: MoE prefill. Lines 8547-9743 of src/dsv4/dsv4.cu before the R5 split.
 // Holds: moe_prefill.
 // A piece of engine.cu, included there inside namespace dsv4 after tier_plan.cuh; not a standalone header.
+static const int E_fx_fp4_max = std::clamp(getenv("DSV4_FX_FP4_MAX") ? atoi(getenv("DSV4_FX_FP4_MAX")) : 64, 0, 512);
 static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     cudaStream_t st = c.st;
     const bool pf = pf_on();   // [dsv4-pf-pprof]
@@ -580,6 +581,40 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 if (xs) pf_rec(E, k, 0, rs, l, PK_XWAIT, PK_REXP, 0, xsid, xaux);
                 MatView mv[3];
                 expert_views(f, wb, mv);
+                const bool is_frag = E->fp4_mma && remote(e);
+                constexpr size_t MX_MB = (size_t)INTER * (D / 2 + D / 32);
+                if (f == XF_FP4 && !E_fx_off && m <= E_fx_fp4_max) {   // Wave 2: fused on-the-fly MXFP4 prefill MMA (0 BF16 deq traffic!)
+                    float* Yo = rY + (size_t)yoff[oi] * D;
+                    if (xs) pf_rec(E, k, 0, rs, l, PK_XDQ, PK_REXP, 0, xsid, xaux);
+                    const dim3 g13(INTER / 16, cdiv(m, 8));
+                    if (is_frag) k_fx_fp4_w13<true><<<g13, 128, 0, rs>>>(wb, nullptr, wb + MX_MB, nullptr, rxq, r.rows + base[e], r.rwt + base[e], m, rhf);
+                    else k_fx_fp4_w13<false><<<g13, 128, 0, rs>>>(mv[0].q, (const uint8_t*)mv[0].s, mv[1].q, (const uint8_t*)mv[1].s, rxq, r.rows + base[e], r.rwt + base[e], m, rhf);
+                    if (xs) pf_rec(E, k, 0, rs, l, PK_XG1, PK_REXP, 0, xsid, xaux);
+                    q_fp8(rs, rhf, INTER, m, INTER, nullptr, 0, rhq, INTER);
+                    if (xs) pf_rec(E, k, 0, rs, l, PK_XGQ, PK_REXP, 0, xsid, xaux);
+                    const dim3 g2(D / 16, cdiv(m, 8));
+                    if (is_frag) k_fx_fp4_w2<true><<<g2, 128, 0, rs>>>(wb + 2 * MX_MB, nullptr, rhq, m, Yo);
+                    else k_fx_fp4_w2<false><<<g2, 128, 0, rs>>>(mv[2].q, (const uint8_t*)mv[2].s, rhq, m, Yo);
+                    if (sg) {
+                        DCK(cudaEventRecord(r.st_free[si % NST], rs));
+                        if (si + NST < (int)stg.size()) rcopy(si + NST);
+                        si++;
+                    }
+                    if (pfj[oi] >= 0) DCK(cudaEventRecord(r.pf_fre[pfj[oi]], rs));
+                    if (xs) pf_rec(E, k, 0, rs, l, PK_XG2, PK_REXP, 0, xsid, xaux);
+                    if (E->hostx)
+                        DCK(cudaMemcpyAsync(r.hrows + (size_t)yoff[oi] * D, Yo, (size_t)m * D * 4, cudaMemcpyDeviceToHost, rs));
+                    if (inA) k_scatter_add<<<cdiv((size_t)m * D, 256), 256, 0, rs>>>(Yo, r.rows + base[e], m, rS);
+                    if (xs) pf_rec(E, k, 0, rs, l, PK_XSC, PK_REXP, 0, xsid, xaux);
+                    pxi[oi] = j;
+                    DCK(cudaEventRecord(r.ev_px[j++], rs));
+                    if (lastA) {
+                        DCK(cudaEventRecord(r.ev_hs, rs));
+                        hsr[k].store(1, std::memory_order_release);
+                    }
+                    pxr[oi].store(inA ? 2 : 1, std::memory_order_release);
+                    continue;
+                }
                 if (!E_fx_off && m <= E_fx_max && fx_ok(f) && !r4) {   // [dsv4-pf2-fx] (R4s: dequant + GEMM)
                     float* Yo = rY + (size_t)yoff[oi] * D;
                     if (xs) pf_rec(E, k, 0, rs, l, PK_XDQ, PK_REXP, 0, xsid, xaux);
@@ -621,10 +656,14 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
                 bf16* dsts[3] = {r.w13, r.w13 + (size_t)INTER * D, r.w2};
                 for (int q = 0; q < 3; q++) {
-                    if (f == XF_FP4)
-                        k_deq_fp4v<<<cdiv((size_t)Nm[q] * Km[q] / 16, 256), 256, 0, rs>>>(mv[q].q, (const uint8_t*)mv[q].s,
-                                                                                         Nm[q], Km[q], dsts[q]);
-                    else if (is_iq(mat_fmt(f, q)))   // R16 [dsv4-gguf-iq] ([d14-200-i2a-wire]: R4s-aware on a pool slot)
+                    if (f == XF_FP4) {
+                        if (is_frag)
+                            k_deq_fp4_frag<<<cdiv((size_t)(Nm[q] / 16) * (Km[q] / 64) * 32, 256), 256, 0, rs>>>(
+                                wb + (size_t)q * MX_MB, Nm[q], Km[q], dsts[q]);
+                        else
+                            k_deq_fp4v<<<cdiv((size_t)Nm[q] * Km[q] / 16, 256), 256, 0, rs>>>(mv[q].q, (const uint8_t*)mv[q].s,
+                                                                                             Nm[q], Km[q], dsts[q]);
+                    } else if (is_iq(mat_fmt(f, q)))   // R16 [dsv4-gguf-iq] ([d14-200-i2a-wire]: R4s-aware on a pool slot)
                         (r4 ? gq8_deq_launch : gg_deq_launch)(mat_fmt(f, q), mv[q].q, mv[q].s, Nm[q], Km[q], r.d_gg, dsts[q], rs);
                     else
                         k_deq_cb8<<<cdiv((size_t)Nm[q] * Km[q] / 8, 256), 256, 0, rs>>>(
@@ -886,6 +925,58 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             if (pf) pf_rec(E, pfo, 0, st, l, PK_XSC, pf_res ? PK_MHOST : PK_MRES, 0, -9);
             return;
         }
+        if (!E_hsred_off && !E->hostx && NC == 4 && nh == 3 && n >= 3) {   // Wave 2: 4-card 3-helper parallel disjoint-thirds tree combine (3x less owner inbound P2P!)
+            for (int i = 0; i < 3; i++)
+                for (int sp = 0; !hsr[hk[i]].load(std::memory_order_acquire); sp++) if (sp < 4096) _mm_pause(); else std::this_thread::yield();
+            Card* H3[3] = {&E->cards[hk[0]], &E->cards[hk[1]], &E->cards[hk[2]]};
+            float* S3[3];
+            for (int i = 0; i < 3; i++) S3[i] = (float*)((bf16*)H3[i]->phase + (size_t)n * D) + (size_t)mmax_k[hk[i]] * D;
+            const int th_len = n / 3, nch = std::min(E_hsred_nch, std::max(1, th_len));
+            auto rr3 = [&](int part, int ci, int& r0, int& r1) {
+                const int a = (int)((long)n * part / 3), b = (int)((long)n * (part + 1) / 3);
+                r0 = a + (int)((long)(b - a) * ci / nch);
+                r1 = a + (int)((long)(b - a) * (ci + 1) / nch);
+            };
+            for (int part = 0; part < 3; part++) {
+                Card& X = *H3[part];
+                const int y1 = (part + 1) % 3, y2 = (part + 2) % 3;
+                DevGuard dg(X.dev);
+                while ((int)X.ev_hr.size() < 64) {
+                    cudaEvent_t ev;
+                    DCK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                    X.ev_hr.push_back(ev);
+                }
+                DCK(cudaStreamWaitEvent(X.ass, X.ev_hs, 0));
+                DCK(cudaStreamWaitEvent(X.ass, H3[y1]->ev_hs, 0));
+                DCK(cudaStreamWaitEvent(X.ass, H3[y2]->ev_hs, 0));
+                for (int ci = 0; ci < nch; ci++) {
+                    int r0, r1;
+                    rr3(part, ci, r0, r1);
+                    if (r1 > r0) {
+                        const size_t n4 = (size_t)(r1 - r0) * D / 4;
+                        k_add4<<<cdiv(n4, 256), 256, 0, X.ass>>>((float4*)(S3[part] + (size_t)r0 * D),
+                                                                 (const float4*)(S3[y1] + (size_t)r0 * D), n4);
+                        k_add4<<<cdiv(n4, 256), 256, 0, X.ass>>>((float4*)(S3[part] + (size_t)r0 * D),
+                                                                 (const float4*)(S3[y2] + (size_t)r0 * D), n4);
+                    }
+                    DCK(cudaEventRecord(X.ev_hr[ci], X.ass));
+                }
+            }
+            DCK(cudaSetDevice(c.dev));
+            if (pf) pf_rec(E, pfo, 0, st, l, PK_XWAIT, pf_res ? PK_MHOST : PK_MRES, 0, -9);
+            for (int ci = 0; ci < nch; ci++)
+                for (int part = 0; part < 3; part++) {
+                    int r0, r1;
+                    rr3(part, ci, r0, r1);
+                    DCK(cudaStreamWaitEvent(st, H3[part]->ev_hr[ci], 0));
+                    if (r1 > r0)
+                        k_add4<<<cdiv((size_t)(r1 - r0) * D / 4, 256), 256, 0, st>>>((float4*)(c.ao + (size_t)r0 * D),
+                                                                                    (const float4*)(S3[part] + (size_t)r0 * D),
+                                                                                    (size_t)(r1 - r0) * D / 4);
+                }
+            if (pf) pf_rec(E, pfo, 0, st, l, PK_XSC, pf_res ? PK_MHOST : PK_MRES, 0, -9);
+            return;
+        }
         for (int k = 0; k < NC; k++) {
             if (!hsk[k] || !rwork[k]) continue;
             Card& r = E->cards[k];
@@ -968,13 +1059,20 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         expert_views(f, wb, mv);
         const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
         bf16* dsts[3] = {c.w13, c.w13 + (size_t)INTER * D, c.w2};
-        const bool fx = !E_fx_off && m <= E_fx_max && fx_ok(f) && !r4;   // [dsv4-pf2-fx] (R4s: dequant + GEMM)
+        const bool is_frag = E->fp4_mma && ((ci < 0 && pfj[oi] < 0 && W.h_slot[e] >= 0) || (ci >= 0 && remote(e)));
+        constexpr size_t MX_MB = (size_t)INTER * (D / 2 + D / 32);
+        const bool fx_fp4 = (f == XF_FP4 && !E_fx_off && m <= E_fx_fp4_max);
+        const bool fx = !fx_fp4 && !E_fx_off && m <= E_fx_max && fx_ok(f) && !r4;   // [dsv4-pf2-fx] (R4s: dequant + GEMM)
         mhist_add(m, f);
-        for (int j = 0; j < 3 && !fx; j++) {
-            if (f == XF_FP4)
-                k_deq_fp4v<<<cdiv((size_t)Nm[j] * Km[j] / 16, 256), 256, 0, es>>>(mv[j].q, (const uint8_t*)mv[j].s,
-                                                                                  Nm[j], Km[j], dsts[j]);
-            else if (is_iq(mat_fmt(f, j)))   // R16 [dsv4-gguf-iq] ([d14-200-i2a-wire]: R4s-aware on a pool slot)
+        for (int j = 0; j < 3 && !fx && !fx_fp4; j++) {
+            if (f == XF_FP4) {
+                if (is_frag)
+                    k_deq_fp4_frag<<<cdiv((size_t)(Nm[j] / 16) * (Km[j] / 64) * 32, 256), 256, 0, es>>>(
+                        wb + (size_t)j * MX_MB, Nm[j], Km[j], dsts[j]);
+                else
+                    k_deq_fp4v<<<cdiv((size_t)Nm[j] * Km[j] / 16, 256), 256, 0, es>>>(mv[j].q, (const uint8_t*)mv[j].s,
+                                                                                      Nm[j], Km[j], dsts[j]);
+            } else if (is_iq(mat_fmt(f, j)))   // R16 [dsv4-gguf-iq] ([d14-200-i2a-wire]: R4s-aware on a pool slot)
                 (r4 ? gq8_deq_launch : gg_deq_launch)(mat_fmt(f, j), mv[j].q, mv[j].s, Nm[j], Km[j], c.d_gg, dsts[j], es);
             else
                 k_deq_cb8<<<cdiv((size_t)Nm[j] * Km[j] / 8, 256), 256, 0, es>>>(
@@ -996,7 +1094,17 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             W.score_t[e] = E->dyn_clock;
         }
         const int* rws = c.rows + base[e];
-        if (fx) {   // [dsv4-pf2-fx] (the stage buffer is free after the fused kernels read it)
+        if (fx_fp4) {   // Wave 2: fused on-the-fly MXFP4 prefill MMA (0 BF16 deq traffic!)
+            const dim3 g13(INTER / 16, cdiv(m, 8));
+            if (is_frag) k_fx_fp4_w13<true><<<g13, 128, 0, es>>>(wb, nullptr, wb + MX_MB, nullptr, xq, rws, c.rwt + base[e], m, hf);
+            else k_fx_fp4_w13<false><<<g13, 128, 0, es>>>(mv[0].q, (const uint8_t*)mv[0].s, mv[1].q, (const uint8_t*)mv[1].s, xq, rws, c.rwt + base[e], m, hf);
+            if (xs) pf_rec(E, pfo, 0, es, l, PK_XG1, xfam, 0, xsid, xaux);
+            q_fp8(es, hf, INTER, m, INTER, nullptr, 0, hq, INTER);
+            if (xs) pf_rec(E, pfo, 0, es, l, PK_XGQ, xfam, 0, xsid, xaux);
+            const dim3 g2(D / 16, cdiv(m, 8));
+            if (is_frag) k_fx_fp4_w2<true><<<g2, 128, 0, es>>>(wb + 2 * MX_MB, nullptr, hq, m, Yd);
+            else k_fx_fp4_w2<false><<<g2, 128, 0, es>>>(mv[2].q, (const uint8_t*)mv[2].s, hq, m, Yd);
+        } else if (fx) {   // [dsv4-pf2-fx] (the stage buffer is free after the fused kernels read it)
             fxd_part(f, 0, mv, xq, rws, c.rwt + base[e], m, c.d_gg, hq, Yd, es);
             if (xs) pf_rec(E, pfo, 0, es, l, PK_XG1, xfam, 0, xsid, xaux);
             if (xs) pf_rec(E, pfo, 0, es, l, PK_XGQ, xfam, 0, xsid, xaux);
@@ -1040,7 +1148,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             if (ci + NST < nc) enqueue_copy(ci + NST);
         }
         if (pfj[oi] >= 0 && !fr) DCK(cudaEventRecord(c.pf_fre[pfj[oi]], es));   // [dsv4-pf3-pfx] slot read
-        if (fx) {
+        if (fx || fx_fp4) {
             if (xs) pf_rec(E, pfo, 0, es, l, PK_XG2, xfam, 0, xsid, xaux);
         } else {
         k_gather_bf16<<<cdiv((size_t)m * D / 8, 256), 256, 0, es>>>(xq, D, rws, m, Xe);

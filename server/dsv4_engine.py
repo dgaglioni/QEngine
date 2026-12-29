@@ -137,6 +137,16 @@ class CLib:
         if self.has_idle:
             L.dsv4_ctx_idle.restype = ctypes.c_int
             L.dsv4_ctx_idle.argtypes = [ctypes.c_void_p]
+        self.has_xray = hasattr(L, "dsv4_xray_dump")
+        if self.has_xray:
+            L.dsv4_xray_reset.restype = None
+            L.dsv4_xray_reset.argtypes = [ctypes.c_void_p]
+            L.dsv4_xray_dump.restype = ctypes.c_char_p
+            L.dsv4_xray_dump.argtypes = [ctypes.c_void_p]
+            L.dsv4_xray_set_trace.restype = None
+            L.dsv4_xray_set_trace.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            L.dsv4_reload_knobs.restype = None
+            L.dsv4_reload_knobs.argtypes = [ctypes.c_void_p]
         L.dsv4_reset.restype = None
         self.h = L.dsv4_create(args.encode())
         if not self.h:
@@ -281,10 +291,63 @@ class CLib:
     def set_next(self, t):   # [shared-srv] the pending token (after a prefill_part, or the token sampled from step_logits)
         return self.L.dsv4_set_next(self.h, int(t))
 
+    def xray_reset(self):
+        if self.has_xray:
+            self.L.dsv4_xray_reset(self.h)
+
+    def xray_dump(self):
+        if not self.has_xray:
+            return "{}"
+        b = self.L.dsv4_xray_dump(self.h)
+        return b.decode("utf-8", "replace") if b else "{}"
+
+    def xray_set_trace(self, path=""):
+        if self.has_xray:
+            self.L.dsv4_xray_set_trace(self.h, (path or "").encode())
+
+    def reload_knobs(self):
+        if self.has_xray:
+            self.L.dsv4_reload_knobs(self.h)
+
+
+def _is_dsv4_gguf(model_dir):
+    try:
+        import dsv4_gguf
+        return bool(dsv4_gguf.is_dsv4_dir(model_dir))
+    except ImportError:
+        return False
+
+
+def _detect_visible_cards(a):
+    dev_arg = getattr(a, "devices", "") or ""
+    if dev_arg.strip():
+        n = len([x for x in dev_arg.split(",") if x.strip()])
+        if n in (2, 3, 4):
+            return n
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if cvd:
+        n = len([x for x in cvd.split(",") if x.strip()])
+        if n in (2, 3, 4):
+            return n
+    try:
+        import torch
+        n = torch.cuda.device_count()
+        if n in (2, 3, 4):
+            return n
+    except Exception:
+        pass
+    return 3
+
 
 def engine_args(a):
-    """The dsv4_create argument string of the server flags (as dsv4_app.Server built it)."""
-    args = f"--gguf {a.model} --ctx {a.max_ctx} --dspark {0 if a.no_dspark else 1}"
+    """The dsv4_create argument string of the server flags (supports both GGUF sets and native lossless --ckpt)."""
+    is_gguf = _is_dsv4_gguf(a.model)
+    if not is_gguf and not os.environ.get("DSV4_NC", "").strip():
+        nc = _detect_visible_cards(a)
+        if nc in (2, 3, 4):
+            os.environ["DSV4_NC"] = str(nc)
+    flag = "--gguf" if is_gguf else "--ckpt"
+    args = f"{flag} {a.model} --ctx {a.max_ctx} --dspark {0 if a.no_dspark else 1}"
     if getattr(a, "ctx_static", 0):   # [dsv4-rel8-ctxdef] the default context with the static reservation (equal to the lazy one since 11-19)
         args += f" --ctx-static {int(a.ctx_static)}"
     if a.tier_reset:

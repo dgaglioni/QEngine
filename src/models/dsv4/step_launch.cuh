@@ -194,7 +194,10 @@ static int E_fx_max = std::clamp(getenv("DSV4_FXMAX") ? atoi(getenv("DSV4_FXMAX"
 // DSV4_CPUPF_BW GB/s (default 70) for all its threads; DSV4_NOCPUPF=1 off
 static const int E_cpu_max = getenv("DSV4_NOCPUPF") ? 0 : std::clamp(getenv("DSV4_CPUPF_MAX") ? atoi(getenv("DSV4_CPUPF_MAX")) : 8, 0, 8);
 static const double E_cpu_bw = std::clamp(getenv("DSV4_CPUPF_BW") ? atof(getenv("DSV4_CPUPF_BW")) : 70.0, 1.0, 1000.0);   // (review cpu L5)
-static bool pfcpu_on(const Engine* E) { return E_cpu_max > 0 && E->gg && E->o.cpu_threads >= 4; }
+static bool pfcpu_on(const Engine* E) { return E_cpu_max > 0 && (E->gg || E->ckpt_native) && E->o.cpu_threads >= 4; }
+// Wave 2: lossless Ampere Tensor-Core FP8 dense GEMM for R=2..8 verify passes (DSV4_F8_MMA=0 disables)
+static bool E_f8_mma = !getenv("DSV4_F8_MMA") || atoi(getenv("DSV4_F8_MMA")) != 0;
+static std::atomic<long long> g_f8_mma_calls{0};
 static double g_eg_wait = 0, g_route_sync = 0;
 // decode GPU profile (DSV4_DPROF=1): events at fixed points of each layer on every 8th decode step
 // [r3-ledger] QE_LEDGER=<path> turns the same points on and adds every phase to the shared ledger (src/common/qe_ledger.h,
@@ -663,6 +666,31 @@ static bool linq(Card& c, const F8& W, const float* x, int ldx, int n, float* y,
     float* const ft = sx ? c.f32s : c.f32tmp;
     bf16* const xbt = sx ? c.xbs : c.xb;
     if (n <= MAXR) {
+        // Wave 2: lossless Ampere BF16 Tensor-Core MMA for R=2..8 verify/draft passes (reads unmodified F8_E4M3 + UE8M0)
+        if (E_f8_mma && n >= 2 && W.N % 16 == 0 && W.K % 32 == 0) {
+            const float* xin = x;
+            int lx = ldx, qx = 1;
+            bool used = false;
+            if (xq && !E_fuse_off && Kx % 8 == 0) {
+                used = true;
+                xin = (const float*)xq;
+                lx = Kx;
+                qx = 2;
+            } else if (E_fuse_off) {
+                q_fp8(s, x, ldx, n, Kx, ft, Kx, nullptr, 0);
+                xin = ft;
+                lx = Kx;
+                qx = 0;
+            } else if ((size_t)(W.N / 16) * W.K * n > ((size_t)1 << 19) && !E_q1_off && Kx % 8 == 0) {
+                q_fp8(s, x, ldx, n, Kx, nullptr, 0, xbt, Kx);
+                xin = (const float*)xbt;
+                lx = Kx;
+                qx = 2;
+            }
+            f8_mma_launch(n, W.w, W.s, W.N, W.K, xin, lx, y, ldy, grp, qx, s);
+            g_f8_mma_calls.fetch_add(1, std::memory_order_relaxed);
+            return used;
+        }
         const int lpr = gemv_lpr(W.K), rpb = 8 * (32 / lpr);
         // R18: 2-8 rows at K >= 2048 stage x per K tile (k_gemv_f8t: same per-row arithmetic, 1.2-1.6x faster at 4-8 rows)
         const bool tiled = n >= 2 && W.K >= 2048 && !E_f8t_off;
@@ -706,7 +734,8 @@ static bool linq(Card& c, const F8& W, const float* x, int ldx, int n, float* y,
         for (int r0 = 0; r0 < rows_g; r0 += slice) {
             int nr = std::min(slice, rows_g - r0);
             int rr = g * rows_g + r0;
-            k_deq_f8<<<cdiv((size_t)nr * W.K / 2, 256), 256, 0, s>>>(W.w, W.s, W.K, rr, nr, c.deq);
+            if (W.K % 8 == 0) k_deq_f8_v8<<<cdiv((size_t)nr * W.K / 8, 256), 256, 0, s>>>(W.w, W.s, W.K, rr, nr, c.deq);
+            else k_deq_f8<<<cdiv((size_t)nr * W.K / 2, 256), 256, 0, s>>>(W.w, W.s, W.K, rr, nr, c.deq);
             gemm_bf16(c.blas, c.xb + (size_t)g * W.K, Kx, c.deq, W.K, y + rr, ldy, n, nr, W.K);
         }
     return false;

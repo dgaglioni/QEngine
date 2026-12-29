@@ -151,6 +151,11 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
         logf_("prefill cancelled after %zu of %zu rows (the client left)\n", ab_at, ids.size());
         throw PrefillAborted("prefill cancelled");
     }
+    if (E->xray.on) {
+        E->xray.prefill_calls++;
+        E->xray.prefill_toks += (long)ids.size();
+        E->xray.prefill_ms += ms_since(pf_t0);
+    }
     if (E->snap_req >= 0) snap_finish(E);   // [dsv4-srv-pesnap]
     return out;
 }

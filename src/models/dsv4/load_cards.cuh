@@ -268,7 +268,7 @@
         DCK(cudaEventCreateWithFlags(&c.ev_dyn, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_brw, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_route, cudaEventDisableTiming));
-        if (E->img_st) c.d_img = (uint8_t*)dmalloc((size_t)std::max(o.chunk, MAXR));   // [dsv4-images]
+        if (E->has_images()) c.d_img = (uint8_t*)dmalloc((size_t)std::max(o.chunk, MAXR));   // [dsv4-images]
         DCK(cudaEventCreateWithFlags(&c.ev_eg, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_eg1, cudaEventDisableTiming));
         DCK(cudaEventCreate(&c.tp0));
@@ -340,6 +340,13 @@
         c.d_gu = (float*)dmalloc((size_t)MAXR * TOPK * 2 * INTER * 4);
         c.d_hh = (float*)dmalloc((size_t)MAXR * TOPK * INTER * 4);
         c.d_yx = (float*)dmalloc((size_t)MAXR * TOPK * D * 4);
+        if (E->fp4_mma) {   // Wave 2: lossless MXFP4 MMA scratch (~38 MB/card; separate H2D/D2H buffers = zero c.cp/c.cpd race!)
+            c.fp4_tmp_h2d = (uint8_t*)dmalloc(XB);
+            c.fp4_tmp_d2h = (uint8_t*)dmalloc(XB);
+            c.d_mx_plan = (Mxfp4Plan*)dmalloc(sizeof(Mxfp4Plan));
+            c.d_mx_xb = (bf16*)dmalloc((size_t)MAXR * D * 2);
+            c.d_mx_hb = (bf16*)dmalloc((size_t)MAXR * TOPK * INTER * 2);
+        }
         c.d_shg = (float*)dmalloc((size_t)MAXR * 3 * INTER * 4);
         c.d_shy = (float*)dmalloc((size_t)MAXR * D * 4);
         c.part = (float*)dmalloc((size_t)MAXR * NH * 32 * (HD + 2) * 4);

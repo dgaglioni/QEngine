@@ -2,7 +2,8 @@
 // DSV4_IMAGES: the checkpoint's vision.safetensors, set by the server when it takes images. It holds the vendor's bias_vl of every layer beside the encoder's weights
 
 static float* img_bias(Engine* E, int l) {
-    const TensorInfo& t = E->img_st->get("layers." + std::to_string(l) + ".ffn.gate.bias_vl");
+    const SafeTensors& src = E->img_st ? *E->img_st : E->stf;
+    const TensorInfo& t = src.get("layers." + std::to_string(l) + ".ffn.gate.bias_vl");
     DCHECK(t.dtype == "F32" && t.nbytes == NE * 4, "bias_vl of layer %d: %s, %zu bytes", l, t.dtype.c_str(), t.nbytes);
     return up_f32(t);
 }

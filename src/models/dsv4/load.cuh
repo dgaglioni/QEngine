@@ -39,7 +39,6 @@ static std::vector<int> pick_cards(const Options& o) {
     }
     if (nc == 3) return dev;
     const std::string w = "DSV4_NC=" + std::to_string(nc);
-    if (o.gguf_model.empty()) throw CardsRefused(w + " runs a GGUF model set only (--gguf DIR)");
     if (!o.asplit) throw CardsRefused(w + " needs the attention split (no --asplit 0)");
     return dev;
 }
@@ -259,17 +258,11 @@ Engine* create(const Options& opt) {
         gm_prepare(E);
         // [dsv4-rel-q8]: qr travels as fp32 (bf16 qr is exact only for FP8-rounded values, which Q8_0 weights do not see)
         E_qrb_off = true;
-    }
-    else {
+    } else {
         if (E->o.ckpt.empty() && getenv("DSV4_CKPT")) E->o.ckpt = getenv("DSV4_CKPT");   // (no private default path)
-        DCHECK(!o.ckpt.empty(), "no model: --gguf <Maya-S dir> (or a checkpoint: --ckpt <dir> / DSV4_CKPT)");
+        DCHECK(!o.ckpt.empty(), "no model: --gguf <Maya-S dir> or --ckpt <DeepSeek-V4.1 dir> (or DSV4_CKPT)");
+        ckpt_prepare(E);
     }
-    if (o.gguf_model.empty())
-        for (int i = 1; i <= 48; i++) {
-            char nm[64];
-            snprintf(nm, sizeof nm, "/model-%05d-of-00048.safetensors", i);
-            E->stf.open(o.ckpt + nm);
-        }
     SafeTensors& st = E->stf;
     ldtl("gguf/ckpt open");   // R24 [dsv4-r24-load] load timeline
     // pack meta
@@ -321,6 +314,12 @@ Engine* create(const Options& opt) {
             DCHECK(nm23 && E->o.dyn, "--gguf-experts needs an M23 pack (every expert a host format) and the dynamic tier");
             gg_setup(E, E->o.gguf_dir);
         }
+        // Wave 2: lossless Ampere Tensor-Core MXFP4 MoE (FB=544 B fragment layout, default ON for native FP4; DSV4_FP4_MMA=0 off)
+        E->fp4_mma = (!E->gg && E->pfmt != XF_M23) && (!getenv("DSV4_FP4_MMA") || atoi(getenv("DSV4_FP4_MMA")) != 0);
+        if (E->fp4_mma) logf_("MXFP4 VRAM experts: lossless Ampere Tensor-Core MMA (FB=544 B fragment layout, DSV4_FP4_MMA=1)\n");
+        else if (!E->gg && E->pfmt != XF_M23) logf_("MXFP4 VRAM experts: legacy scalar GEMV (DSV4_FP4_MMA=0)\n");
+        E->xray.reload_env();
+        E->egr.xray = &E->xray;
     }
     ldtl("pack meta");   // R24 [dsv4-r24-load] load timeline
     // ---- layer split by memory (estimate): per-layer non-expert bytes + hot experts of the converter's set
@@ -435,8 +434,8 @@ Engine* create(const Options& opt) {
                 if (j != k && !can_peer(k, j)) all = false;
             }
         E->asplit = all && !p2p_fail;
-        // (GGUF pool mode only: its splits exchange through LL12 receive words and staged copies alone)
-        E->hostx = !E->asplit && NC >= 3 && !o.gguf_dir.empty() && !getenv("DSV4_NOHOSTX");
+        // (GGUF pool or native lossless --ckpt mode: splits exchange through LL12 receive words and staged copies)
+        E->hostx = !E->asplit && NC >= 3 && (!o.gguf_dir.empty() || E->ckpt_native) && !getenv("DSV4_NOHOSTX");
         if (E->hostx) E->asplit = true;
         if (E->hostx && !getenv("DSV4_NOLLGATE")) {   // [dsv4-rel-pollbo]: one poller per block on host words
             const int one = 1;
@@ -449,7 +448,7 @@ Engine* create(const Options& opt) {
             if (!E->asplit) throw CardsRefused("DSV4_NC=" + std::to_string(NC) + " without peer access needs the exchange through host memory (DSV4_NOHOSTX turns it off)");
             logf_(E->hostx ? "%d cards (DSV4_NC), no P2P between every pair of cards: attention split over the cards through host memory\n"
                            : "%d cards (DSV4_NC): attention split over the cards (P2P)\n", NC);
-            if (!E->hostx) logf_("%d cards: the helpers' partial sums are added one after another (their pairwise combine is for 3 cards)\n", NC);
+            if (!E->hostx) logf_("%d cards: 3-helper prefill partial sums use parallel disjoint-thirds hsred combine\n", NC);
         } else
         logf_(all && !p2p_fail ? "attention split over the %d cards (P2P)\n"
               : E->hostx ? "no P2P between every pair of cards: attention split over the %d cards through host memory\n"
@@ -481,16 +480,33 @@ Engine* create(const Options& opt) {
         logf_("prefill prefetch arena planned: %d slots (%.2f GB per card) in the borrowed tail for chunks of >= %d rows\n",
               E_pfxb_n, g_pfxa_bytes / 1e9, E_pfxb_min);
     }
-    // [dsv4-rel-hostx]: through host memory the head split needs the Q8_0 head (whole-row copies, no remote stores)
-    E->hsplit = o.hsplit && E->asplit && (!E->hostx || !o.gguf_model.empty());
+    // Head split works both with P2P and through host memory (Q8_0 or BF16 staged copies)
+    E->hsplit = o.hsplit && E->asplit;
     if (o.borrow && !E->borrow && !E->gborrow) logf_("workspace borrowing off (needs the expert split and the FP4 dynamic tier)\n");   // r9 L5
     if (o.hsplit && !E->hsplit) logf_("output head split off (needs P2P between every pair)\n");
     ldtl("peer setup");   // R24 [dsv4-r24-load] load timeline
     g_mtag = 1;
     if (const char* f = getenv("DSV4_IMAGES"); f && *f) {   // [dsv4-images] step_vision.cuh
-        E->img_st = std::make_unique<SafeTensors>();
-        E->img_st->open(f);
-        logf_("images: on (%s)\n", f);
+        const std::string fs(f);
+        struct stat st_im{};
+        const bool is_dir = (stat(f, &st_im) == 0 && S_ISDIR(st_im.st_mode));
+        const bool is_json = fs.size() > 5 && fs.substr(fs.size() - 5) == ".json";
+        if (fs == "1" || fs == "ckpt" || is_dir || is_json) {
+            if (E->stf.has("layers.0.ffn.gate.bias_vl")) {
+                E->img_from_ckpt = true;
+                logf_("images: on (bias_vl from native checkpoint)\n");
+            } else {
+                logf_("warning: DSV4_IMAGES=%s set, but layers.0.ffn.gate.bias_vl not found in checkpoint\n", f);
+            }
+        } else {
+            E->img_st = std::make_unique<SafeTensors>();
+            E->img_st->open(f);
+            logf_("images: on (%s)\n", f);
+        }
+    } else if (E->ckpt_native && E->stf.has("layers.0.ffn.gate.bias_vl") &&
+               (!getenv("DSV4_NOIMAGES") || atoi(getenv("DSV4_NOIMAGES")) == 0)) {
+        E->img_from_ckpt = true;
+        logf_("images: on (native checkpoint bias_vl detected)\n");
     }
 #include "load_cards.cuh"   // per card: streams, cuBLAS, rope tables, caches, workspaces; context reservation
     preload_kernels(E);   // [dsv4-lazyload] (capi.cpp); in front of the plan of the expert pool, which sees the memory they take

@@ -4,11 +4,13 @@
 // logits of rows [0, n) of the last card's final streams (rows idx) -> argmax / nll
 // logits [m][V] of the normed rows x [m][5120] on the last card into its d_logits; R9 head split: the other cards get x
 // (peer copy), run their rows and write them straight into the last card's buffer
-// R22 [dsv4-r22-hmma]: the drafter's head rows (draft = true, m = 5) on the tensor cores; DSV4_NOHMMA=1 off
+// R22 [dsv4-r22-hmma]: the drafter's head rows (draft = true, m >= 2) on tensor cores; DSV4_NOHMMA=1 off
+// Wave 2: DSV4_HEAD_MMA_TGT=1 (opt-in) also uses tensor-core head MMA for target verify passes (m >= 2)
 static const bool g_hmma = getenv("DSV4_NOHMMA") == nullptr;
+static const bool g_hmma_tgt = getenv("DSV4_HEAD_MMA_TGT") && atoi(getenv("DSV4_HEAD_MMA_TGT")) != 0;
 static void head_gemv(Engine* E, const float* x, int m, bool draft) {
     Card& c = E->cards.back();
-    const bool tc = draft && g_hmma && m == 5;
+    const bool tc = g_hmma && m >= 2 && m <= MAXR && (draft || g_hmma_tgt);
     HProf* hq = nullptr;   // R23 DSV4_HPROF
     if (E_hprof && !tl_cap && E->hsplit) {
         hq = &g_hp[g_hpi];
@@ -80,12 +82,42 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
         return;
     }
     if (!E->hsplit) {
-        if (tc) head_mma_launch<5>(E->head, V, x, c.d_logits, V, c.st);
+        if (tc) head_mma_dispatch(m, E->head, V, x, c.d_logits, V, c.st);
         else
         GEMV_DISPATCH(k_gemv_bf16, m, cdiv(V, 8), c.st, E->head, V, D, x, D, c.d_logits, V);
         return;
     }
     const int NC = (int)E->cards.size(), last = NC - 1;
+    static const bool nohosthead_bf = getenv("DSV4_NOHOSTHEAD") != nullptr;
+    if (E->hostx && !nohosthead_bf) {   // Wave 2: no-P2P BF16 head split through mapped/pinned host memory (all async!)
+        if (!E->h_hx) {
+            DCK(cudaHostAlloc((void**)&E->h_hx, (size_t)MAXR * D * 4, cudaHostAllocPortable | cudaHostAllocMapped));
+            for (int k = 0; k < last; k++)
+                DCK(cudaHostAlloc((void**)&E->h_hl[k], (size_t)MAXR * (E->hr[k + 1] - E->hr[k]) * 4, cudaHostAllocPortable));
+        }
+        DCK(cudaMemcpyAsync(E->h_hx, x, (size_t)m * D * 4, cudaMemcpyDeviceToHost, c.st));
+        DCK(cudaEventRecord(E->ev_hx, c.st));
+        for (int k = 0; k < last; k++) {
+            Card& p = E->cards[k];
+            DevGuard dg(p.dev);
+            DCK(cudaStreamWaitEvent(p.st, E->ev_hx, 0));
+            const int N = E->hr[k + 1] - E->hr[k];
+            if (tc) head_mma_dispatch(m, E->head_k[k], N, E->h_hx, p.d_logits, N, p.st);
+            else GEMV_DISPATCH(k_gemv_bf16, m, cdiv(N, 8), p.st, E->head_k[k], N, D, E->h_hx, D, p.d_logits, N);
+            DCK(cudaMemcpyAsync(E->h_hl[k], p.d_logits, (size_t)m * N * 4, cudaMemcpyDeviceToHost, p.st));
+            DCK(cudaEventRecord(E->ev_hd[k], p.st));
+        }
+        const int N = V - E->hr[last];
+        if (tc) head_mma_dispatch(m, E->head_k[last], N, x, c.d_logits + E->hr[last], V, c.st);
+        else head_rows_gemv(m, E->head_k[last], N, x, c.d_logits + E->hr[last], c.st);
+        for (int k = 0; k < last; k++) {
+            const int Nk = E->hr[k + 1] - E->hr[k];
+            DCK(cudaStreamWaitEvent(c.st, E->ev_hd[k], 0));
+            DCK(cudaMemcpy2DAsync(c.d_logits + E->hr[k], (size_t)V * 4, E->h_hl[k], (size_t)Nk * 4, (size_t)Nk * 4, m,
+                                  cudaMemcpyHostToDevice, c.st));
+        }
+        return;
+    }
     for (int k = 0; k < last; k++)
         DCK(cudaMemcpyAsync(E->cards[k].d_hx, x, (size_t)m * D * 4, cudaMemcpyDefault, c.st));
     DCK(cudaEventRecord(E->ev_hx, c.st));
@@ -102,7 +134,7 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
             g_dhon = true;
         }
         if (hq) DCK(cudaEventRecord(hq->e[k][0], p.st));
-        if (tc) head_mma_launch<5>(E->head_k[k], N, p.d_hx, c.d_logits + E->hr[k], V, p.st);
+        if (tc) head_mma_dispatch(m, E->head_k[k], N, p.d_hx, c.d_logits + E->hr[k], V, p.st);
         else head_rows_gemv(m, E->head_k[k], N, p.d_hx, c.d_logits + E->hr[k], p.st);
         if (hq) DCK(cudaEventRecord(hq->e[k][1], p.st));
         if (hp) DCK(cudaEventRecord(g_dhe[k][1], p.st));
@@ -110,7 +142,7 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
     }
     const int N = V - E->hr[last];
     if (hq) DCK(cudaEventRecord(hq->e[last][0], c.st));
-    if (tc) head_mma_launch<5>(E->head_k[last], N, x, c.d_logits + E->hr[last], V, c.st);
+    if (tc) head_mma_dispatch(m, E->head_k[last], N, x, c.d_logits + E->hr[last], V, c.st);
     else head_rows_gemv(m, E->head_k[last], N, x, c.d_logits + E->hr[last], c.st);
     if (hq) DCK(cudaEventRecord(hq->e[last][1], c.st));
     for (int k = 0; k < last; k++) DCK(cudaStreamWaitEvent(c.st, E->ev_hd[k], 0));

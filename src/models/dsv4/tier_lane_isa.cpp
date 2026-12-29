@@ -22,6 +22,7 @@
 
 #include "engine.h"
 #include "tier_lane.h"
+#include "tier_lane_mxfp4.h"
 #include "format_gguf_iq.h"
 
 #ifndef DSV4_ISA_AVX512
@@ -498,11 +499,12 @@ void CpuLane::ISA_FN(prefetch_work)(int id, uint64_t g) {
     std::atomic_thread_fence(std::memory_order_acquire);
     if (gen_.load(std::memory_order_acquire) != g) return;
     const int nt = nt_;
+    const long max_lines = l3_cap_bytes_ > 0 ? std::max<long>(64, (long)(l3_cap_bytes_ / 64 / std::max(1, nt))) : (1L << 30);
     PfAcc acc = pf_zero();
     long lines = 0;
     const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
     for (int x = 0; x < P.n; x++) {
-        if (*P.stop == P.stopval) break;
+        if (*P.stop == P.stopval || lines >= max_lines) break;
         MatView mv[3];
         const int fm = P.xs[x].fmt;   // read once
         expert_views((XFmt)fm, P.xs[x].base, mv);
@@ -535,10 +537,10 @@ void CpuLane::ISA_FN(prefetch_work)(int id, uint64_t g) {
             const uint8_t* q1 = mv[m].q + (size_t)b1 * 16 * rb;
             int chk = 0;
             for (const uint8_t* p = (const uint8_t*)((uintptr_t)q0 & ~(uintptr_t)63); p < q1; p += 256) {
-                if (++chk == 32) {   // every 8 KB (review r4 M2): stop as soon as the routing has landed
-                    chk = 0;
-                    if (*P.stop == P.stopval || gen_.load(std::memory_order_relaxed) != g) goto done;
-                }
+                    if (++chk == 32) {   // every 8 KB (review r4 M2): stop as soon as the routing has landed
+                        chk = 0;
+                        if (*P.stop == P.stopval || lines >= max_lines || gen_.load(std::memory_order_relaxed) != g) goto done;
+                    }
                 acc = pf_or(acc, p);
                 if (p + 64 < q1) acc = pf_or(acc, p + 64);
                 if (p + 128 < q1) acc = pf_or(acc, p + 128);
@@ -609,7 +611,7 @@ static const int8_t* gg_ap(const void* lane, uint64_t g, int slot, int kind, con
 // ranges from their back (its own CCD first, 6 cores per CCD on this box), until every range is empty. A unit writes
 // only its own 16 output rows of one job, with the same kernel call as the static split: results are bit-identical
 template <class F>
-static void steal_loop(CpuLane::Steal* st, int id, int nt, const F& f, std::atomic<long>* stolen) {
+static void steal_loop(CpuLane::Steal* st, int id, int nt, int ccx_sz, const F& f, std::atomic<long>* stolen) {
     long ns = 0;   // review r24 L3: counted locally, added once (only with DSV4_LANEPROF)
     for (;;) {   // own range, front
         uint64_t v = st[id].fb.load(std::memory_order_relaxed);
@@ -617,7 +619,7 @@ static void steal_loop(CpuLane::Steal* st, int id, int nt, const F& f, std::atom
         if (fr >= bk) break;
         if (st[id].fb.compare_exchange_weak(v, v + (1ull << 32), std::memory_order_relaxed)) f(id, (int)fr);
     }
-    const int cc = 6, c0 = id / cc * cc;
+    const int cc = std::max(1, ccx_sz), c0 = id / cc * cc;
     for (int k = 1; k < nt; k++) {
         int vic = k < cc ? c0 + (id - c0 + k) % cc : (c0 + cc + (k - cc)) % nt;
         if (k < cc && vic >= nt) continue;
@@ -640,7 +642,9 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
     auto t0 = clk::now();
     const int nt = nt_;
     uint64_t nb = barbase_[g & 15];   // barriers passed (5 per run; the counter only grows)
-    static const bool prof = getenv("DSV4_LANEPROF") && atoi(getenv("DSV4_LANEPROF")) != 0;   // R24 [dsv4-r24-laneprof]
+    static const bool prof_env = (getenv("DSV4_LANEPROF") && atoi(getenv("DSV4_LANEPROF")) != 0) ||
+                                 (getenv("DSV4_XRAY") && atoi(getenv("DSV4_XRAY")) != 0);
+    const bool prof = prof_env;
     auto tp = t0;
     int ph = 0;
     auto bar = [&] {
@@ -672,17 +676,38 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         return tmp;
     };
     alignas(64) float xtmp[D];
+    const bool fp4_i16 = use_fp4_i16_;
+    const bool fp4_f32 = use_fp4_f32_;
+    bool any_fp4 = false;
+    for (int j = 0; j < nj_; j++) any_fp4 |= (jobs_[j].fmt == XF_FP4);
     if (par_off) {
-    for (int r = id; r < R_; r += nt)
-        quant_row(xrow((size_t)r * D, D, xtmp), D, &aq4_[(size_t)r * D], &as32_[(size_t)r * D / 32], &aq_[(size_t)r * D],
-                  &as128_[(size_t)r * D / 128], &ascl_[(size_t)r * D / 128]);
+    for (int r = id; r < R_; r += nt) {
+        const float* xr = xrow((size_t)r * D, D, xtmp);
+        if (any_fp4 && fp4_i16) {
+            mxfp4_cpu::quant_row_f32_i16_avx2(xr, D, &aq16_[(size_t)r * D], &as16_[(size_t)r * (D / 32)]);
+        } else if (any_fp4 && fp4_f32) {
+            mxfp4_cpu::prep_row_scalar(xr, D, &af32e_[(size_t)r * (D / 2)], &af32o_[(size_t)r * (D / 2)]);
+        } else {
+            quant_row(xr, D, &aq4_[(size_t)r * D], &as32_[(size_t)r * D / 32], &aq_[(size_t)r * D],
+                      &as128_[(size_t)r * D / 128], &ascl_[(size_t)r * D / 128]);
+        }
+    }
     } else {
         constexpr int NG0 = D / 128;
         for (int u = id; u < R_ * NG0; u += nt) {
             const int r = u / NG0;
             const size_t c0 = (size_t)(u % NG0) * 128;
-            quant_row(xrow((size_t)r * D + c0, 128, xtmp), 128, &aq4_[(size_t)r * D + c0], &as32_[((size_t)r * D + c0) / 32],
-                      &aq_[(size_t)r * D + c0], &as128_[((size_t)r * D + c0) / 128], &ascl_[((size_t)r * D + c0) / 128]);
+            const float* xr = xrow((size_t)r * D + c0, 128, xtmp);
+            if (any_fp4 && fp4_i16) {
+                mxfp4_cpu::quant_row_f32_i16_avx2(xr, 128, &aq16_[(size_t)r * D + c0], &as16_[((size_t)r * D + c0) / 32]);
+            } else if (any_fp4 && fp4_f32) {
+                mxfp4_cpu::prep_row_scalar(xr, 128, &af32e_[(size_t)r * (D / 2) + c0 / 2],
+                                           &af32o_[(size_t)r * (D / 2) + c0 / 2]);
+            }
+            if (!any_fp4 || (!fp4_i16 && !fp4_f32)) {
+                quant_row(xr, 128, &aq4_[(size_t)r * D + c0], &as32_[((size_t)r * D + c0) / 32],
+                          &aq_[(size_t)r * D + c0], &as128_[((size_t)r * D + c0) / 128], &ascl_[((size_t)r * D + c0) / 128]);
+            }
         }
     }
     // R24 [dsv4-r24-steal]: this thread's unit ranges of phases 1 and 3 (front | back), set before the barrier, so a
@@ -698,11 +723,65 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
     bar();
     auto t1 = clk::now();
     const LutV lut3 = lut_load(lut3_), lut2 = lut_load(lut2_);
+    // Per-thread cached group-major INT16 packed activations for MXFP4 multi-row (packed once per group per run!)
+    struct Fp4PackCache {
+        uint64_t gen = ~0ull;
+        const void* own = nullptr;
+        int grp = -1, c0 = -1, K = 0, M = 0;
+        alignas(64) int16_t xp[8 * D];
+        alignas(64) float sp[8 * (D / 32)];
+    };
+    static thread_local Fp4PackCache tl_p1, tl_p3;
+
     // phase 1: gate / up, 16-row blocks of (job, matrix 0/1)
     const int BG = INTER / 16;
     int gb0, gb1;
     split_blocks(BG, id, nt, gb0, gb1);   // per expert matrix: this thread's rows (as prefetch_work)
     auto rows1 = [&](int gm, int r0, int r1, int gb1) {   // rows [r0, r1) of matrix gm % 2 of group gm / 2
+    {
+        const int gg = gm / 2, m = gm % 2, g0 = gs_[gg], gn = gs_[gg + 1] - g0;
+        const CpuJob& J0 = jobs_[gj_[g0]];
+        if (mat_fmt((XFmt)J0.fmt, m) == XF_FP4 && (fp4_i16 || fp4_f32)) {
+            MatView mv[3];
+            expert_views((XFmt)J0.fmt, J0.base, mv);
+            for (int c0 = 0; c0 < gn; c0 += 8) {
+                const int M = std::min(8, gn - c0);
+                float* yo[8];
+                for (int i = 0; i < M; i++) yo[i] = &gu_[(size_t)gj_[g0 + c0 + i] * 2 * INTER + m * INTER];
+                if (fp4_i16) {
+                    if (M == 1) {
+                        const int r = jobs_[gj_[g0 + c0]].row;
+                        mxfp4_cpu::matvec_i16_packed_avx2(mv[m].q, (const uint8_t*)mv[m].s, D, r0, r1,
+                                                          &aq16_[(size_t)r * D], &as16_[(size_t)r * (D / 32)],
+                                                          1, yo, gb1 * 16);
+                    } else {
+                        if (tl_p1.gen != g || tl_p1.own != this || tl_p1.grp != gg || tl_p1.c0 != c0) {
+                            const int16_t* xr[8];
+                            const float* sr[8];
+                            for (int i = 0; i < M; i++) {
+                                const int r = jobs_[gj_[g0 + c0 + i]].row;
+                                xr[i] = &aq16_[(size_t)r * D];
+                                sr[i] = &as16_[(size_t)r * (D / 32)];
+                            }
+                            mxfp4_cpu::pack_group_major_i16(xr, sr, D, M, tl_p1.xp, tl_p1.sp);
+                            tl_p1.gen = g; tl_p1.own = this; tl_p1.grp = gg; tl_p1.c0 = c0; tl_p1.K = D; tl_p1.M = M;
+                        }
+                        mxfp4_cpu::matvec_i16_packed_avx2(mv[m].q, (const uint8_t*)mv[m].s, D, r0, r1,
+                                                          tl_p1.xp, tl_p1.sp, M, yo, gb1 * 16);
+                    }
+                } else {
+                    const float *xe[8], *xo[8];
+                    for (int i = 0; i < M; i++) {
+                        const int r = jobs_[gj_[g0 + c0 + i]].row;
+                        xe[i] = &af32e_[(size_t)r * (D / 2)];
+                        xo[i] = &af32o_[(size_t)r * (D / 2)];
+                    }
+                    mxfp4_cpu::matvec_f32_avx2(mv[m].q, (const uint8_t*)mv[m].s, D, r0, r1, xe, xo, M, yo, gb1 * 16);
+                }
+            }
+            return;
+        }
+    }
     if (lmr_on() && gs_[gm / 2 + 1] - gs_[gm / 2] >= 2) {   // [dsv4-dec1-lmr] the group's rows in one pass over its weights
         const int m = gm % 2, g0 = gs_[gm / 2], gn = gs_[gm / 2 + 1] - g0;
         const CpuJob& J0 = jobs_[gj_[g0]];
@@ -798,7 +877,7 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         for (int gm = 0; gm < ng * 2; gm++)
             for (int b = gb0; b < gb1; b++) unit1(gm, b, gb1);
     } else
-        steal_loop(st1_.get(), id, nt, [&](int v, int u) {   // unit u of thread v's range: (gm, block) in its order
+        steal_loop(st1_.get(), id, nt, ccx_size_, [&](int v, int u) {   // unit u of thread v's range: (gm, block) in its order
             int a0, a1;
             split_blocks(BG, v, nt, a0, a1);
             unit1(u / (a1 - a0), a0 + u % (a1 - a0), a1);
@@ -868,10 +947,17 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         }
         q_fp8_row(h + c0, 128);
         float* sums = &hscl_[(size_t)j * HS];
-        if (mat_fmt((XFmt)jobs_[j].fmt, 2) == XF_FP4)
-            quant_row(h + c0, 128, &hq_[(size_t)j * INTER + c0], sums + c0 / 32, nullptr, nullptr,
-                      &sums[INTER / 32 + c0 / 128]);
-        else
+        if (mat_fmt((XFmt)jobs_[j].fmt, 2) == XF_FP4) {
+            if (fp4_i16)
+                mxfp4_cpu::quant_row_f32_i16_avx2(h + c0, 128, &hq16_[(size_t)j * INTER + c0],
+                                                  &hs16_[((size_t)j * INTER + c0) / 32]);
+            else if (fp4_f32)
+                mxfp4_cpu::prep_row_scalar(h + c0, 128, &hf32e_[(size_t)j * (INTER / 2) + c0 / 2],
+                                           &hf32o_[(size_t)j * (INTER / 2) + c0 / 2]);
+            else
+                quant_row(h + c0, 128, &hq_[(size_t)j * INTER + c0], sums + c0 / 32, nullptr, nullptr,
+                          &sums[INTER / 32 + c0 / 128]);
+        } else
             quant_row(h + c0, 128, nullptr, nullptr, &hq_[(size_t)j * INTER + c0], sums + c0 / 128,
                       &sums[INTER / 32 + c0 / 128]);
     }
@@ -891,9 +977,14 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         }
         q_fp8_row(h, INTER);
         float* sums = &hscl_[(size_t)j * HS];
-        if (mat_fmt((XFmt)jobs_[j].fmt, 2) == XF_FP4)
-            quant_row(h, INTER, &hq_[(size_t)j * INTER], sums, nullptr, nullptr, &sums[INTER / 32]);
-        else
+        if (mat_fmt((XFmt)jobs_[j].fmt, 2) == XF_FP4) {
+            if (fp4_i16)
+                mxfp4_cpu::quant_row_f32_i16_avx2(h, INTER, &hq16_[(size_t)j * INTER], &hs16_[(size_t)j * (INTER / 32)]);
+            else if (fp4_f32)
+                mxfp4_cpu::prep_row_scalar(h, INTER, &hf32e_[(size_t)j * (INTER / 2)], &hf32o_[(size_t)j * (INTER / 2)]);
+            else
+                quant_row(h, INTER, &hq_[(size_t)j * INTER], sums, nullptr, nullptr, &sums[INTER / 32]);
+        } else
             quant_row(h, INTER, nullptr, nullptr, &hq_[(size_t)j * INTER], sums, &sums[INTER / 32]);
     }
     bar();
@@ -955,6 +1046,50 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
     if (spk && jobs_[gj_[gs_[gg]]].w2t) {
         if (b % (16 * tpu) == 0) unit3_sp(gg, b >> 4, std::min(b / 16 + tpu, D / 256));
         return;
+    }
+    {
+        const int g0 = gs_[gg], gn = gs_[gg + 1] - g0;
+        const CpuJob& J0 = jobs_[gj_[g0]];
+        if (mat_fmt((XFmt)J0.fmt, 2) == XF_FP4 && (fp4_i16 || fp4_f32)) {
+            MatView mv[3];
+            expert_views((XFmt)J0.fmt, J0.base, mv);
+            for (int c0 = 0; c0 < gn; c0 += 8) {
+                const int M = std::min(8, gn - c0);
+                float* yo[8];
+                for (int i = 0; i < M; i++) yo[i] = &yj_[(size_t)gj_[g0 + c0 + i] * D];
+                if (fp4_i16) {
+                    if (M == 1) {
+                        const int j = gj_[g0 + c0];
+                        mxfp4_cpu::matvec_i16_packed_avx2(mv[2].q, (const uint8_t*)mv[2].s, INTER, b * 16, b * 16 + 16,
+                                                          &hq16_[(size_t)j * INTER], &hs16_[(size_t)j * (INTER / 32)],
+                                                          1, yo, db1 * 16);
+                    } else {
+                        if (tl_p3.gen != g || tl_p3.own != this || tl_p3.grp != gg || tl_p3.c0 != c0) {
+                            const int16_t* hr[8];
+                            const float* sr[8];
+                            for (int i = 0; i < M; i++) {
+                                const int j = gj_[g0 + c0 + i];
+                                hr[i] = &hq16_[(size_t)j * INTER];
+                                sr[i] = &hs16_[(size_t)j * (INTER / 32)];
+                            }
+                            mxfp4_cpu::pack_group_major_i16(hr, sr, INTER, M, tl_p3.xp, tl_p3.sp);
+                            tl_p3.gen = g; tl_p3.own = this; tl_p3.grp = gg; tl_p3.c0 = c0; tl_p3.K = INTER; tl_p3.M = M;
+                        }
+                        mxfp4_cpu::matvec_i16_packed_avx2(mv[2].q, (const uint8_t*)mv[2].s, INTER, b * 16, b * 16 + 16,
+                                                          tl_p3.xp, tl_p3.sp, M, yo, db1 * 16);
+                    }
+                } else {
+                    const float *he[8], *ho[8];
+                    for (int i = 0; i < M; i++) {
+                        const int j = gj_[g0 + c0 + i];
+                        he[i] = &hf32e_[(size_t)j * (INTER / 2)];
+                        ho[i] = &hf32o_[(size_t)j * (INTER / 2)];
+                    }
+                    mxfp4_cpu::matvec_f32_avx2(mv[2].q, (const uint8_t*)mv[2].s, INTER, b * 16, b * 16 + 16, he, ho, M, yo, db1 * 16);
+                }
+            }
+            return;
+        }
     }
     if (lmr_on() && gs_[gg + 1] - gs_[gg] >= 2) {   // [dsv4-dec1-lmr] the group's jobs in one pass over the down weights
         const int g0 = gs_[gg], gn = gs_[gg + 1] - g0;
@@ -1022,7 +1157,7 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         for (int gg = 0; gg < ng; gg++)
             for (int b = db0; b < db1; b++) unit3(gg, b, db1);
     } else
-        steal_loop(st3_.get(), id, nt, [&](int v, int u) {
+        steal_loop(st3_.get(), id, nt, ccx_size_, [&](int v, int u) {
             int a0, a1;
             split_blocks(BD, v, nt, a0, a1);
             unit3(u / (a1 - a0), a0 + u % (a1 - a0), a1);
@@ -1046,7 +1181,6 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
                 for (int c = c0; c < c1; c++) yr[c] += s[c];
             }
     }
-    bar();
     if (id == 0) {
         auto t5 = clk::now();
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -1055,8 +1189,9 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         last_ms[2] = ms(t2, t3);
         last_ms[3] = ms(t3, t4);
         last_ms[4] = ms(t4, t5);
-        last_saved = (double)saved_.exchange(0, std::memory_order_relaxed);   // [d14-200-s1t7-wire] (all adds before the barriers)
+        last_saved = (double)saved_.exchange(0, std::memory_order_relaxed);   // [d14-200-s1t7-wire] (all adds before barrier 4)
     }
+    bar();
 }
 
 // ---------------------------------------------------------------- [dsv4-pf2-cpu] prefill experts on the CPU

@@ -32,19 +32,34 @@ set(CMAKE_CUDA_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CUDA_ARCHITECTURES OFF)
 
-set(QE_DSV4_COMMON $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_86> -O3)
+# Multi-arch CUDA SASS + PTX (Generalization §1): default covers Ampere/Ada/Hopper (80;86;89;90) + PTX on last arch;
+# NO --use_fast_math (IEEE exp/div required for lossless DeepSeek-V4.1 numerics).
+set(QE_DSV4_CUDA_ARCHS "80;86;89;90" CACHE STRING "CUDA SASS targets for DSV4 (PTX emitted on last arch)")
+set(QE_CPU_TUNE "generic" CACHE STRING "Portable -mtune for baseline DSV4 host objects (never -march=native)")
+set(QE_DSV4_GENCODE)
+list(LENGTH QE_DSV4_CUDA_ARCHS _n_archs)
+set(_idx 0)
+foreach(_a IN LISTS QE_DSV4_CUDA_ARCHS)
+  math(EXPR _idx "${_idx} + 1")
+  list(APPEND QE_DSV4_GENCODE $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_${_a},code=sm_${_a}>)
+  if(_idx EQUAL _n_archs)
+    list(APPEND QE_DSV4_GENCODE $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_${_a},code=compute_${_a}>)
+  endif()
+endforeach()
+
+set(QE_DSV4_COMMON ${QE_DSV4_GENCODE} -O3 $<$<COMPILE_LANGUAGE:CXX>:-mtune=${QE_CPU_TUNE}>)
 
 # the engine: one device TU + sampling + the plain CPU lane, GGUF reader, safetensors reader
 add_library(dsv4_obj OBJECT engine.cu tier_lane.cpp load_gguf.cpp ../../common/load_safetensors.cpp sample.cu
                             ../../common/kernels/sample.cu)
-set_source_files_properties(engine.cu PROPERTIES COMPILE_OPTIONS "-lineinfo;-Xcompiler=-O3")
-# the CPU lane kernels, three tiers
+set_source_files_properties(engine.cu PROPERTIES COMPILE_OPTIONS "-lineinfo;-Xcompiler=-O3,-mtune=${QE_CPU_TUNE}")
+# the CPU lane kernels, three tiers (baseline objects stay portable; AVX2/AVX-512 isolated via target pragmas)
 foreach(isa avx512 skx avx2)
   add_library(dsv4_lane_${isa} OBJECT tier_lane_isa.cpp)
 endforeach()
 target_compile_options(dsv4_lane_avx512 PRIVATE -mtune=znver4)
 target_compile_options(dsv4_lane_skx PRIVATE -mtune=skylake-avx512)
-target_compile_options(dsv4_lane_avx2 PRIVATE -mtune=znver4)
+target_compile_options(dsv4_lane_avx2 PRIVATE -mtune=${QE_CPU_TUNE})
 target_compile_definitions(dsv4_lane_avx512 PRIVATE DSV4_ISA_AVX512=1 DSV4_ISA_SKX=0)
 target_compile_definitions(dsv4_lane_skx PRIVATE DSV4_ISA_AVX512=1 DSV4_ISA_SKX=1)
 target_compile_definitions(dsv4_lane_avx2 PRIVATE DSV4_ISA_AVX512=0 DSV4_ISA_SKX=0)
@@ -55,12 +70,20 @@ set_target_properties(dsv4_run PROPERTIES POSITION_INDEPENDENT_CODE OFF)
 add_library(qdsv4 SHARED capi.cpp ${QE_DSV4_OBJS})
 set_target_properties(qdsv4 PROPERTIES DEFINE_SYMBOL "")   # no qdsv4_EXPORTS define (the former build had none)
 
-foreach(t dsv4_obj dsv4_lane_avx512 dsv4_lane_skx dsv4_lane_avx2 dsv4_run qdsv4)
+# Synthetic GPU kernel exactness unit test (Wave 2: MXFP4 MMA, F8 MMA, vectorized deq, head MMA, FP8 mapped Engram)
+set(QE_DSV4_EXTRA_TARGETS)
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/dsv4_kernels_unit.cu)
+  add_executable(dsv4_kernels_unit ${CMAKE_SOURCE_DIR}/tests/dsv4_kernels_unit.cu)
+  set_target_properties(dsv4_kernels_unit PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+  list(APPEND QE_DSV4_EXTRA_TARGETS dsv4_kernels_unit)
+endif()
+
+foreach(t dsv4_obj dsv4_lane_avx512 dsv4_lane_skx dsv4_lane_avx2 dsv4_run qdsv4 ${QE_DSV4_EXTRA_TARGETS})
   target_compile_options(${t} PRIVATE ${QE_DSV4_COMMON})
-  target_include_directories(${t} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${QE_DSV4_CUDA_INC}>)
+  target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src $<$<COMPILE_LANGUAGE:CXX>:${QE_DSV4_CUDA_INC}>)
   set_target_properties(${t} PROPERTIES EXCLUDE_FROM_ALL ON)
 endforeach()
-foreach(t dsv4_run qdsv4)   # linked as nvcc linked them: static CUDA runtime, -lcublas -lcublasLt -lpthread
+foreach(t dsv4_run qdsv4 ${QE_DSV4_EXTRA_TARGETS})   # linked as nvcc linked them: static CUDA runtime, -lcublas -lcublasLt -lpthread
   set_target_properties(${t} PROPERTIES LINKER_LANGUAGE CUDA CUDA_RUNTIME_LIBRARY Static
                         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR} LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
   target_link_libraries(${t} PRIVATE cublas cublasLt pthread)

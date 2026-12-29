@@ -28,7 +28,7 @@ QEngine runs large language models on your own NVIDIA cards (RTX 3000, 4000 and 
 - **One 24 GB card:** [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (also on 8 to 16 GB, slower), [Muse Glimmer
   1.5](docs/models/muse-glimmer-1.5.md), [Mistral 5 Nano](docs/models/mistral-5-nano.md#one-card) (with 64 GB of RAM, Linux)
   and [Inkling-2-Mini](docs/models/inkling-2-mini.md)
-- **Two 24 GB cards:** [Qwen3.8-27B](docs/models/qwen3.8-27b.md) and [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md)
+- **Two 24 GB cards:** [Qwen3.8-27B](docs/models/qwen3.8-27b.md) and [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) ([W8A16 + INT8 N-gram](docs/flash-next-int8.md))
 - **Three 24 GB cards:** [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md), [GLM-5.3-Flash](docs/models/glm-5.3-flash.md)
   and [gpt-oss-120B](docs/models/gpt-oss-120b.md)
 - **Three to four 24 GB cards (or 1–12 GPUs):** [Tencent Hy4 / Hy4.1-Flash](docs/models/hy4-flash.md) and
@@ -161,6 +161,7 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Qwen4-35B-A3B-KF4-DenseINT8-QEng
 | [Muse Glimmer 1.5](docs/models/muse-glimmer-1.5.md) | 1 × 24 GB, or 2-3 × 16 GB and more; RTX 4000 and 5000 untested | 17.8 GB | 160 / 288 (2 cards: 243 / 411, 3 cards: 339 / 590) |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | 2-3 × 24 GB (1: experimental) | 19.5 GB | 275 / 524 |
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) | 2 or more × 24 GB, 140 GB RAM recommended | 129 GB | 315 / 480 |
+| [Qwen3.8-Flash-Next W8A16](docs/flash-next-int8.md) | 2–4 × 24 GB (or 2–16 GPUs), 192–340 GB RAM (Linux) | 173 GB | 203 / 261 (4 cards, no P2P, 1M ctx) |
 | [gpt-oss-120B](docs/models/gpt-oss-120b.md) | 3 × 24 GB, RTX 3000 (4000 untested) | 65 GB | 301 / 301 |
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB, 192 GB RAM | 186 GB | 110 / 92 |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB (not RTX 5000), 170 GB free RAM | 344 GB | 96 / 123 |

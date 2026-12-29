@@ -35,6 +35,39 @@ the output (passing the same `--search` and `--norm` used during conversion):
 
 `--check` is the acceptance gate: a directory it rejects is not served.
 
+## Docker quickstart
+
+Standard QEngine Docker layout (see [Docker](docker.md)): build once from this repository with PyTorch enabled
+(default `VISION=1`), download [`dgaglioni/Qwen3.8-Flash-Next-W8A16-NGramINT8`](https://huggingface.co/dgaglioni/Qwen3.8-Flash-Next-W8A16-NGramINT8)
+into `./models/Qwen3.8-Flash-Next-W8A16`, and start with the standard `qengine-entrypoint`:
+
+```bash
+# Download checkpoint (~173 GB self-contained: W8A16 body + MTP + 51.8 GB INT8 n-gram + BF16 vision)
+hf download dgaglioni/Qwen3.8-Flash-Next-W8A16-NGramINT8 --local-dir models/Qwen3.8-Flash-Next-W8A16
+
+# Build the unified QEngine image (add --build-arg CUDA_ARCHS=86 for RTX 3090 only)
+DOCKER_BUILDKIT=1 docker build --build-arg CUDA_VERSION=13.5.0 --build-arg CUDA_ARCHS=86 \
+  --build-arg CPU_TUNE=generic --build-arg VISION=1 --build-arg REVISION=$(git rev-parse --short=7 HEAD) -t qengine .
+
+# Run (1M default context; 2M-4M optional via --max-ctx 2M|4M; omit QE_GPUS to use all visible GPUs)
+docker run -d --name qengine-qfn-w8a16 --restart unless-stopped \
+  --gpus all --ipc=host --ulimit memlock=-1 --ulimit core=0 \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:9393:9393 \
+  -v "$PWD/models:/app/models:ro" \
+  -v "$PWD/kv-cache:/kv-cache" \
+  -v qengine-cache:/root/.cache/qengine \
+  -e QE_MODEL=/app/models/Qwen3.8-Flash-Next-W8A16 \
+  -e FLASH_KV=ram -e FLASH_KV_FMT=int8 -e FLASH_KV_RAM_TOKENS=4M \
+  -e FLASH_NGRAM_PIN=1 -e FLASH_MAX_SEQS=16 \
+  -e QE_VISION_ONDEMAND=1 \
+  qengine --served-name qwen3.8-flash-next-w8a16 --max-ctx 1M --mtp-k 3 --vision 1 --think 1 \
+  --disk-cache /kv-cache --disk-cache-gb 200
+```
+
+*(On 128-256 GB RAM hosts, pass `-e FLASH_NGRAM_PIN=0` / `--engram-ram 0` to stage the 51.8 GB INT8 n-gram table from
+NVMe/page cache. On dual-socket NUMA servers in Docker, add `--cap-add=SYS_NICE` so automatic `SYS_mbind` placement
+succeeds without warning.)*
+
 ## Serving
 
 Serve the directory like any other checkpoint (engine config or `--model` path); `server/model_profile.py`

@@ -251,9 +251,8 @@ class Generator:
         self._reply_pending = None
         self._reply_io_th = None
         self.load_replies()
-        # end of turn: generation_config.json eos_token_id ([<|im_end|>, <|endoftext|>] for both
-        # models) plus those two tokens by name
-        self.eos = set(prof.eos_ids) | {self.tok.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>")
+        # end of turn: generation_config.json / config.json eos_token_id plus standard EOS tokens by name
+        self.eos = set(prof.eos_ids) | {self.tok.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>", "<｜end▁of▁sentence｜>")
                                         if self.tok.token_to_id(t) is not None}
         self.sampling_defaults = {t: prof.sampling(t, args.temperature, args.top_p, args.top_k, args.min_p, args.presence_penalty)
                                   for t in (True, False)}

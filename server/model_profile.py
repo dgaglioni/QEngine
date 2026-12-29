@@ -255,12 +255,17 @@ class Profile:
             self.family = "qwen38-flash-next"
         self.qfn_w8 = (self.family == "qwen38-flash-next" and not self.q35 and
                        os.path.isfile(os.path.join(model_dir, "qfn-int8-manifest.json")))
-        self.vocab_size = text.get("vocab_size")
+        self.vocab_size = text.get("vocab_size") or cfg.get("vocab_size")
         # (Inkling: model_max_length, 1,048,576; the server default context of that family, [ink-ctx-cap])
-        self.max_position = text.get("max_position_embeddings") or text.get("model_max_length")
-        self.mtp_layers = text.get("mtp_num_hidden_layers") or 0
+        self.max_position = (text.get("max_position_embeddings") or text.get("model_max_length")
+                             or cfg.get("max_position_embeddings") or cfg.get("model_max_length"))
+        self.mtp_layers = text.get("mtp_num_hidden_layers") or cfg.get("mtp_num_hidden_layers") or 0
         self.gen = _load(os.path.join(model_dir, "generation_config.json"))
-        eos = self.gen.get("eos_token_id", text.get("eos_token_id"))
+        eos = self.gen.get("eos_token_id")
+        if eos is None:
+            eos = text.get("eos_token_id")
+        if eos is None:
+            eos = cfg.get("eos_token_id")
         self.eos_ids = sorted(set(eos if isinstance(eos, list) else [eos] if eos is not None else []))
         self.defaults = dict(FAMILIES[self.family])
         if self.q35:

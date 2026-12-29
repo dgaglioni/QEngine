@@ -277,13 +277,21 @@ class Generator:
                 from features.vision_mistral import MistralVision as VisionEncoder
             elif getattr(prof, "is_hy4", False):
                 from features.vision_hy4 import Hy4VisionEncoder as VisionEncoder
+            elif prof.is_dsv4:  # [dsv4-images]
+                from features.vision_deepseek import DeepseekVision as VisionEncoder
             else:
                 from features.vision import VisionEncoder
-            dev = args.vision_device or ("cpu" if getattr(prof, "is_hy4", False) else f"cuda:{len(args.devices.split(',')) - 1}")
+            dev = args.vision_device or ("cpu" if (getattr(prof, "is_hy4", False) or prof.is_dsv4) else f"cuda:{len(args.devices.split(',')) - 1}")
             t0 = time.time()
-            self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
+            try:
+                self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
+            except FileNotFoundError as ex:  # DeepSeek: its image weights are a file of their own
+                from engine import EngineRefused
+                raise EngineRefused(f"--vision 1: {ex}") from None
             self.vision_lock = threading.Lock()
-            if hasattr(self.vision, "most_bytes") and self.vision.cuda:  # Mistral 5 on four small cards keeps this free (state.cuh)
+            if prof.is_dsv4:  # read by the engine at its start: the file with the experts' bias for images
+                os.environ["DSV4_IMAGES"] = self.vision.path
+            elif hasattr(self.vision, "most_bytes") and self.vision.cuda:  # Mistral 5 on four small cards keeps this free (state.cuh)
                 os.environ["M5_VISION_ROOM"] = f"{self.vision.dev.index or 0}:{self.vision.room_bytes()}"
             print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
                   f"(max {args.max_image_pixels / 1e6:.1f} MPix per image)", flush=True)

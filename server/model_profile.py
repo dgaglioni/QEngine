@@ -59,7 +59,7 @@ FAMILIES = {
     "dsv4": dict(
         served_name="deepseek-v4.1-flash-qengine",
         mtp_k=5,                  # DSpark drafts per pass (at most 5; the engine plans them itself)
-        split="", lib="build_dsv4/libqdsv4.so", vision=False, prefill_chunk_idle=0,
+        split="", lib="build_dsv4/libqdsv4.so", vision=True, prefill_chunk_idle=0,
         drop_empty_turns=False, merge_system=False,
         tool_format="dsml",       # "\n\n<｜DSML｜ calls>" blocks (dsv4_chat.parse_completion)
         think_close="",           # the forced think close writes "</think>" alone: dsv4_chat renders reasoning + "</think>" + content
@@ -507,8 +507,8 @@ def _card_ids(v):
 
 
 def dsv4_cards():
-    """The cards the DSV4 engine uses: the first 3 visible ones, 4 with DSV4_NC=4 (it refuses any other value)."""
-    return 4 if os.environ.get("DSV4_NC", "").strip() == "4" else 3
+    """The cards the DSV4 engine uses: the first 3 visible ones, 2 with DSV4_NC=2, 4 with DSV4_NC=4 (it refuses any other value)."""
+    return {"2": 2, "4": 4}.get(os.environ.get("DSV4_NC", "").strip(), 3)
 
 
 class Knob:
@@ -525,10 +525,10 @@ _ALWAYS = dict.fromkeys((M5, M5F, GL), "the model has no thinking-off mode: rend
 # server flags (argparse dest -> row); only flags given on the command line are checked
 FLAGS = {
     "lsa": Knob({Q27}, when=lambda v, a: str(v).strip().lower() not in _OFF, note="Latent Sparse Attention is for Qwen3.8-27B only; the model keeps its own attention"),
-    "vision": Knob(QWEN | M5_ALL | {GL, HY4}, note="no image input; images in requests are replaced by a text note",
+    "vision": Knob(QWEN | M5_ALL | {DSV4, GL, HY4}, note="no image input; images in requests are replaced by a text note",
                    when=lambda v, a: bool(v)),
-    "vision_device": Knob(QWEN | M5_ALL | {HY4}, note="no image input", notes={GL: "the engine runs the vision tower on its own cards"}),
-    "max_image_pixels": Knob(QWEN | M5_ALL | {GL, HY4}, note="no image input"),
+    "vision_device": Knob(QWEN | M5_ALL | {DSV4, HY4}, note="no image input", notes={GL: "the engine runs the vision tower on its own cards"}),
+    "max_image_pixels": Knob(QWEN | M5_ALL | {DSV4, GL, HY4}, note="no image input"),
     "mtp_k": Knob(ALL - {DSV4, GPTOSS, INK, GL, HY4}, note="the engine ignores the draft count: DSV4's / Inkling's DSpark and Hy4's DFly2 plan their own, gpt-oss drafts by prompt lookup (GPTOSS_LOOKUP)",
                   notes={GL: "the DFlash2 drafter plans its own"}),
     "mtp_file": Knob({Q27}, note="the engine loads its own MTP head (Flash-Next: mtp*.safetensors in the model directory)"),
@@ -537,7 +537,7 @@ FLAGS = {
     # the first 4 of more, unless GLM_NGPU is set)
     # (feature_matrix_review L2: DSV4, the only engine without the flag, runs on the first 3 visible cards, or the
     # first 4 with DSV4_NC=4, so a leading subset or a longer list is ignored too)
-    "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards (4 with DSV4_NC=4); choose them with CUDA_VISIBLE_DEVICES",
+    "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards (2 with DSV4_NC=2, 4 with DSV4_NC=4); choose them with CUDA_VISIBLE_DEVICES",
                     when=lambda v, a: _card_ids(v) != [str(i) for i in range(dsv4_cards())]),
     "max_ctx": Knob(QWEN | {DSV4, INK, GL, HY4} | M5_ALL, when=lambda v, a: v is not None and v > 262144,
                     note="the engine serves its own maximum: GLM-5.3-Flash 262,144 (GLM_MAX_CTX sets it), gpt-oss-120B "

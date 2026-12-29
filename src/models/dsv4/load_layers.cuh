@@ -135,6 +135,7 @@
         std::string f = p + "ffn.";
         W.gate_w = up_bf16(st.get(f + "gate.weight"));
         W.gate_b = up_f32(st.get(f + "gate.bias"));
+        if (E->img_st) W.gate_bv = img_bias(E, l);   // [dsv4-images]
         W.sh_w1 = up_f8_cat(st, f + "shared_experts.w1", f + "shared_experts.w3");   // R8: [w1; w3] one GEMV
         W.sh_w2 = up_f8(st, f + "shared_experts.w2");
         if (is_engram(l)) {
@@ -224,7 +225,7 @@
                 A.ng = sh.ng[i];
                 A.n0 = sh.n0[i];
                 A.nn = sh.nn[i];
-                DCHECK(A.ng > 0 && A.ng <= WOA_MAX && A.nn > 0 && A.nn <= WOB_MAX, "attention share of card %d", k);
+                DCHECK(A.ng > 0 && A.ng <= woa_max(NC) && A.nn > 0 && A.nn <= wob_max(NC), "attention share of card %d", k);
                 std::string a = "layers." + std::to_string(l) + ".attn.";
                 DCK(cudaSetDevice(E->cards[k].dev));
                 (void)view;

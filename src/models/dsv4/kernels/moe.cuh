@@ -886,6 +886,14 @@ __global__ void k_add4(float4* a, const float4* b, size_t n) {   // [dsv4-pf9-hs
     x.x += y.x; x.y += y.y; x.z += y.z; x.w += y.w;
     a[t] = x;
 }
+// P2-3.3: SM-posted 16 B peer write (st.global.cs.v4.u32) for zero-copy-engine P2P hsred (non-VMM cudaMalloc targets only)
+__global__ void k_push_fp32(uint4* __restrict__ dst_peer, const uint4* __restrict__ src_loc, size_t n4) {
+    size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n4) return;
+    const uint4 v = src_loc[t];
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(dst_peer + t), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
 __global__ void k_add(float* a, const float* b, size_t n) {
     size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t < n) a[t] += b[t];

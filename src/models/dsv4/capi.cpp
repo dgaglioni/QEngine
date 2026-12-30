@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 
 #include "engine.h"
+#include "kv_disk.h"
 #include "../../common/steer.h"
 #include "../../common/gpu_diag.h"
 
@@ -47,10 +49,15 @@ struct H {
         SteerSel sel;      // [dsv4-steer] the steering its K/V was computed with: reused / resumed only with an equal one
     };
     std::list<Entry> arch;
+    std::unique_ptr<dsv4_disk::DiskCache> disk;
+    int disk_eager_min = 65536;   // DSV4_DISK_EAGER_TOKS: eager async disk persist after large prefill (0 = off)
+    bool disk_eager_all = false;  // --disk-eager / DSV4_DISK_EAGER=1: async persist after every turn >= min_tokens
+    int part_computed = 0;        // newly computed tokens across dsv4_prefill_part calls of the current turn
+    int last_computed = 0;        // newly computed tokens in the most recent completed turn
     size_t arch_bytes = 0;
     double arch_cap_gib = 32;   // --archive-gib (0 = off)
     size_t park_failed = 0;     // [dsv4-rel9] review M1: a give-back park that did not fit, tried once per held length
-    int last_src = 0;           // the last start's reuse: 0 none, 1 held sequence, 2 snapshot, 3 archive
+    int last_src = 0;           // the last start's reuse: 0 none, 1 held sequence, 2 snapshot, 3 archive, 4 disk
     int live = 0;               // [dsv4-rel6-sched] the held conversation belongs to a request in service (its id), 0 = none
     int pfx_hint = 0;           // [dsv4-rel6-xprefix] the next start's shared prefix length (the system part), 0 = none
     int pf_follow = 0;          // [dsv4-xcall] the next dsv4_prefill_part: prompt tokens later prefill calls still feed
@@ -73,11 +80,22 @@ struct H {
     long st_pass = 0, st_tok = 0;
     std::string xray_buf;      // Persistent buffer for dsv4_xray_dump() C string return
 };
+static long long parse_toks(const std::string& s) {
+    if (s.empty()) return 0;
+    char* end = nullptr;
+    double v = strtod(s.c_str(), &end);
+    if (end && (*end == 'k' || *end == 'K')) v *= 1024.0;
+    else if (end && (*end == 'm' || *end == 'M')) v *= 1024.0 * 1024.0;
+    return (long long)(v + 0.5);
+}
 bool parse(const char* args, Options& o, std::string& err) {
     std::istringstream is(args ? args : "");
     std::string a;
     auto nx = [&](std::string& v) { return (bool)(is >> v); };
     while (is >> a) {
+        if (a.rfind("--engram-ram=", 0) == 0) { o.engram_ram = atoi(a.c_str() + 13) != 0 ? 1 : 0; continue; }
+        if (a.rfind("--disk-cache=", 0) == 0 || a.rfind("--disk-cache-gb=", 0) == 0 ||
+            a.rfind("--disk-min-tokens=", 0) == 0 || a.rfind("--disk-eager=", 0) == 0) continue;
         std::string v;
         if (!nx(v)) { err = "missing value for " + a; return false; }
         if (a == "--gguf") o.gguf_model = v;
@@ -86,12 +104,13 @@ bool parse(const char* args, Options& o, std::string& err) {
         else if (a == "--dspark-dir") o.dspark_dir = v;
         else if (a == "--cache-dir") o.cache_dir = v;
         else if (a == "--profile") o.profile = v;
-        else if (a == "--ctx") o.maxctx = atoi(v.c_str());
+        else if (a == "--ctx") o.maxctx = (int)std::max(1LL, parse_toks(v));
         else if (a == "--ctx-static") o.ctx_static = std::max(0, atoi(v.c_str()));   // [dsv4-rel8-ctxdef]
         else if (a == "--kv-pool-mib") o.kv_pool_mib = std::max(0, atoi(v.c_str()));   // [dsv4-rel4-p2]
         else if (a == "--dspark") o.dspark = atoi(v.c_str());
         else if (a == "--dspark-cb3") o.dspark_cb3 = atoi(v.c_str());
         else if (a == "--dspark-tau") o.dspark_tau = (float)atof(v.c_str());
+        else if (a == "--engram-ram") o.engram_ram = atoi(v.c_str()) != 0 ? 1 : 0;
         else if (a == "--car-margin") o.car_margin = (float)atof(v.c_str());
         else if (a == "--swap") o.swap = atoi(v.c_str());
         else if (a == "--asplit") o.asplit = atoi(v.c_str());
@@ -113,7 +132,8 @@ bool parse(const char* args, Options& o, std::string& err) {
         else if (a == "--reserve-gb") o.reserve_gb = atof(v.c_str());
         else if (a == "--chunk") o.chunk = atoi(v.c_str());
         else if (a == "--host-budget-gib") o.host_budget_gib = atof(v.c_str());
-        else if (a == "--tier-reset" || a == "--archive-gib") continue;   // (read by dsv4_create)
+        else if (a == "--tier-reset" || a == "--archive-gib" || a == "--disk-cache" ||
+                 a == "--disk-cache-gb" || a == "--disk-min-tokens" || a == "--disk-eager") continue;   // (read by dsv4_create)
         else { err = "unknown argument " + a; return false; }
     }
     if (o.gguf_model.empty() && o.ckpt.empty()) { err = "--gguf DIR or --ckpt DIR is required"; return false; }
@@ -182,8 +202,25 @@ size_t arch_host(H* h) {   // the archive's host bytes (blobs + the engine's hos
     seq_res_info(h->e, nullptr, nullptr, &hm, nullptr);
     return h->arch_bytes + (size_t)(hm * 1e6);
 }
+// Helper: spill an unsteered RAM archive entry to the persistent NVMe disk cache (materializing parked K/V if needed).
+void disk_enqueue_entry(H* h, const H::Entry& e, bool force) {
+    if (!h->disk || e.live || e.sel.vec >= 0 || e.blob.empty()) return;
+    if ((int)e.toks.size() < h->disk->min_tokens) return;
+    try {
+        auto full = std::make_shared<std::vector<uint8_t>>();
+        if (e.rid > 0) {
+            if (seq_materialize_parked(h->e, e.blob, e.rid, *full) == 0) return;
+        } else {
+            *full = e.blob;
+        }
+        h->disk->enqueue(e.toks, e.next, e.snap, e.snap_ok, e.pfx, std::move(full), force);
+    } catch (const std::bad_alloc&) {
+        fprintf(stderr, "[dsv4] disk cache: low host memory materializing %zu tokens: skipped\n", e.toks.size());
+    }
+}
 void arch_drop_front(H* h, const char* why) {
     H::Entry& e = h->arch.front();
+    disk_enqueue_entry(h, e, false);
     fprintf(stderr, "[dsv4] archive: dropped a conversation of %zu tokens (%.1f MB, %s); %zu left\n", e.toks.size(),
             ebytes(h, e) / 1e6, why, h->arch.size() - 1);
     h->arch_bytes -= e.blob.size();
@@ -193,6 +230,7 @@ void arch_drop_front(H* h, const char* why) {
 }
 // host memory pressure: LRU entries go while MemAvailable is below the floor
 void arch_pressure(H* h) {
+    if (h->disk) h->disk->reap();
     double av = meminfo_gib("MemAvailable");
     const double fl = arch_floor_gib();
     if (av >= 0 && av < fl && h->e) {   // [dsv4-rel5-p3] the engine's cache of free pinned buffers goes before any entry
@@ -335,12 +373,26 @@ void* dsv4_create(const char* args) {
     if (h->o.drop_w > 0.f)   // review dsv4_rel2 rel2b L2: lossy routing is never silent either
         fprintf(stderr, "dsv4_create: drop_w %.3f ON: adaptive top-k (a 5th / 6th expert choice below this weight is left "
                         "out: lossy)\n", h->o.drop_w);
-    {   // --tier-reset 0|1 (default 0)
+    std::string disk_dir = getenv("DSV4_DISK_CACHE") ? getenv("DSV4_DISK_CACHE") : "";
+    double disk_gb = getenv("DSV4_DISK_CACHE_GB") ? atof(getenv("DSV4_DISK_CACHE_GB")) : 200.0;
+    int disk_min_toks = getenv("DSV4_DISK_MIN_TOKENS") ? atoi(getenv("DSV4_DISK_MIN_TOKENS")) : 2048;
+    double disk_reserve_gb = getenv("DSV4_DISK_RESERVE_GB") ? atof(getenv("DSV4_DISK_RESERVE_GB")) : 1.0;
+    if (const char* es = getenv("DSV4_DISK_EAGER_TOKS"); es && *es) h->disk_eager_min = std::max(0, atoi(es));
+    if (const char* ea = getenv("DSV4_DISK_EAGER"); ea && *ea) h->disk_eager_all = (atoi(ea) != 0);
+    {   // --tier-reset 0|1 (default 0), --archive-gib F, --disk-cache DIR, --disk-cache-gb F, --disk-eager 0|1
         std::istringstream is(args ? args : "");
         std::string a, v;
         while (is >> a)
             if (a == "--tier-reset" && (is >> v)) h->tier_reset = atoi(v.c_str());
             else if (a == "--archive-gib" && (is >> v)) h->arch_cap_gib = std::max(0.0, atof(v.c_str()));
+            else if (a == "--disk-cache" && (is >> v)) disk_dir = v;
+            else if (a.rfind("--disk-cache=", 0) == 0) disk_dir = a.substr(13);
+            else if (a == "--disk-cache-gb" && (is >> v)) disk_gb = std::max(0.0, atof(v.c_str()));
+            else if (a.rfind("--disk-cache-gb=", 0) == 0) disk_gb = std::max(0.0, atof(a.c_str() + 16));
+            else if (a == "--disk-min-tokens" && (is >> v)) disk_min_toks = std::max(0, atoi(v.c_str()));
+            else if (a.rfind("--disk-min-tokens=", 0) == 0) disk_min_toks = std::max(0, atoi(a.c_str() + 18));
+            else if (a == "--disk-eager" && (is >> v)) h->disk_eager_all = (atoi(v.c_str()) != 0);
+            else if (a.rfind("--disk-eager=", 0) == 0) h->disk_eager_all = (atoi(a.c_str() + 13) != 0);
     }
     try {   // [dsv4-steer] vectors first (a refused QE_STEER / QE_STEER_DEFAULT fails before the long load)
         const std::string& mdir = !h->o.gguf_model.empty() ? h->o.gguf_model : h->o.ckpt;
@@ -375,12 +427,21 @@ void* dsv4_create(const char* args) {
     if (h->e) seq_res_floor(h->e, arch_floor_gib());   // review rel4 M1: evictions keep host copies above the archive's floor
     set_car(h->e, h->o.car_margin);
     set_dspark(h->e, -1, h->o.dspark_tau);
+    if (!disk_dir.empty() && disk_gb > 0.0) {
+        auto dk = std::make_unique<dsv4_disk::DiskCache>();
+        const std::string& mdir = !h->o.gguf_model.empty() ? h->o.gguf_model : h->o.ckpt;
+        const std::string fp = dsv4_disk::checkpoint_fingerprint(mdir, V, NL, E_kvpk, h->o.dspark);
+        if (dk->open_dir(disk_dir, fp, disk_gb, disk_reserve_gb, disk_min_toks, h->o.maxctx)) {
+            h->disk = std::move(dk);
+        }
+    }
     return h;
 }
 void dsv4_destroy(void* p) {
     H* h = (H*)p;
     if (!h) return;
     h->wait();
+    if (h->disk) h->disk->stop(false);
     destroy(h->e);
     delete h;
 }
@@ -446,7 +507,7 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
         h->next = -1;
         h->snap.clear();
         h->live = 0;
-    } else if (h->arch_cap_gib > 0) {   // [dsv4-rel1-arch] the conversation with the longest reusable part
+    } else if (h->arch_cap_gib > 0 || h->disk) {   // [dsv4-rel1-arch] the conversation with the longest reusable part (held / RAM / disk)
         int mode = 0;
         // [dsv4-rel6-sched] review rel6 H1: a conversation of a request still in service is never reused by another
         // prompt (it would be rewound or extended under that request): it goes to the archive, the prompt starts fresh
@@ -456,13 +517,53 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
         arch_prune(h);   // review rel4 M2: K/V dropped under memory pressure
         auto best = h->arch.end();
         int kb = ka;
-        for (auto it = h->arch.begin(); it != h->arch.end(); ++it) {
-            if (it->live || it->sel != h->sel) continue;   // [dsv4-steer]
-            int m2 = 0;
-            const int k2 = reusable(it->toks, it->next, it->snap, it->snap_ok, ids, n, &m2);
-            if (k2 > kb) kb = k2, best = it;
+        if (h->arch_cap_gib > 0) {
+            for (auto it = h->arch.begin(); it != h->arch.end(); ++it) {
+                if (it->live || it->sel != h->sel) continue;   // [dsv4-steer]
+                int m2 = 0;
+                const int k2 = reusable(it->toks, it->next, it->snap, it->snap_ok, ids, n, &m2);
+                if (k2 > kb) kb = k2, best = it;
+            }
         }
-        if (best != h->arch.end() && best->pfx) {   // [dsv4-rel6-xprefix] loaded from the prefix entry (it stays, LRU touch)
+        dsv4_disk::DiskCache::Entry* dk_best = nullptr;
+        int k_dk = 0;
+        if (h->disk && h->sel.vec < 0) {   // unsteered conversations only
+            auto dm = h->disk->best_match(ids, n, reusable);
+            if (dm.first && dm.second > kb) {
+                dk_best = dm.first;
+                k_dk = dm.second;
+            }
+        }
+        bool loaded_disk = false;
+        if (dk_best && k_dk > kb) {
+            std::vector<uint8_t> dblob;
+            if (h->disk->load_entry(dk_best, dblob)) {
+                arch_save_active(h);
+                apply(h, h->sel);
+                const int lr = seq_load(h->e, dblob);
+                if (lr == (int)dk_best->m.toks.size()) {
+                    h->toks = dk_best->m.toks;
+                    h->hsel = h->sel;
+                    h->next = dk_best->m.next;
+                    h->snap = dk_best->m.snap_ok ? dk_best->m.snap : std::vector<int>{};
+                    h->live = 0;
+                    h->n_loaded++;
+                    h->last_src = 4;
+                    loaded_disk = true;
+                } else {
+                    fprintf(stderr, "[dsv4] disk cache: seq_load failed for %zu tokens (rc=%d): falling back\n",
+                            dk_best->m.toks.size(), lr);
+                    reset(h->e);
+                    h->toks.clear();
+                    h->next = -1;
+                    h->snap.clear();
+                    h->live = 0;
+                }
+            }
+        }
+        if (loaded_disk) {
+            // restored from persistent NVMe disk cache
+        } else if (best != h->arch.end() && best->pfx) {   // [dsv4-rel6-xprefix] loaded from the prefix entry (it stays, LRU touch)
             std::list<H::Entry> keep;   // review rel6x L3: out of the list while the held one is saved (no copy; bytes stay counted)
             keep.splice(keep.end(), h->arch, best);
             arch_save_active(h);
@@ -609,8 +710,15 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     if (snap_pos(h->e) == n - 1) h->snap.assign(ids, ids + n - 1);
     else h->snap.clear();
     if (reuse_out) *reuse_out = k_reused;
+    const int newly_comp = std::max(0, n - k_reused);
+    if (part) {
+        h->part_computed += newly_comp;
+    } else {
+        h->last_computed = h->part_computed + newly_comp;
+        h->part_computed = 0;
+    }
     if (k_reused == 0) h->last_src = 0;
-    else if (h->last_src != 3) h->last_src = k_reused == P && P > 0 ? 2 : 1;   // (review rel6x L5)
+    else if (h->last_src != 3 && h->last_src != 4) h->last_src = k_reused == P && P > 0 ? 2 : 1;   // (review rel6x L5)
     return part ? 0 : t;
 }
 // [kb-dsv4-ctxgrow] a prefill whose context K/V cannot grow (CtxNoRoom, thrown before its rows moved): this request
@@ -846,6 +954,30 @@ double dsv4_end_request(void* p) {
     const double last = h->rt_ms;
     // dsv4_rel_review re-review M1 (long after longer): a held run above the base keeps the loan through the tier reset;
     // parked first, the reset gives it back and refills the seeds (the next turn restores the entry exactly)
+    // P2-3.1: Eager non-blocking NVMe disk persist after large prefills (>= DSV4_DISK_EAGER_TOKS, default 65536)
+    // or every turn when --disk-eager 1 (unsteered conversations only).
+    if (h->disk && !h->live && h->hsel.vec < 0 &&
+        (h->disk_eager_all || (h->disk_eager_min > 0 && h->last_computed >= h->disk_eager_min)) &&
+        (int)h->toks.size() >= h->disk->min_tokens) {
+        h->last_computed = 0;
+        const int sok = (!h->snap.empty() && snap_pos(h->e) == (int)h->snap.size()) ? 1 : 0;
+        const size_t approx = seq_bytes(h->e, false);
+        const uint64_t sig = dsv4_disk::entry_sig(h->toks, h->next, sok, sok ? h->snap.size() : 0, 0, approx);
+        if (approx > 0 && !h->disk->has_sig(sig)) {
+            try {
+                auto blob = std::make_shared<std::vector<uint8_t>>();
+                if (seq_save(h->e, *blob) > 0) {
+                    if (h->disk->enqueue(h->toks, h->next, h->snap, sok, 0, std::move(blob), false)) {
+                        fprintf(stderr, "[dsv4] disk cache: eager background persist queued (%zu tokens, %.2f GB)\n",
+                                h->toks.size(), approx / 1e9);
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+                fprintf(stderr, "[dsv4] disk cache: eager persist skipped (low host memory for %zu tokens)\n",
+                        h->toks.size());
+            }
+        }
+    }
     if (h->tier_reset && lz_held_above(h->e, false)) park_for_giveback(h, "before the tier reset");
     if (h->tier_reset) h->rt = std::thread([h] { h->rt_ms = tier_reset(h->e); });
     return last;
@@ -915,7 +1047,50 @@ int dsv4_reusable(void* p, const int* ids, int n) {
     if (h->arch_cap_gib > 0)   // [dsv4-steer] entries of the next start's steering only
         for (auto& e : h->arch)
             if (!e.live && e.sel == h->sel && (!e.rid || seq_res_alive(h->e, e.rid))) k = std::max(k, reusable(e.toks, e.next, e.snap, e.snap_ok, ids, n, &m));
+    if (h->disk && h->sel.vec < 0) {
+        auto dm = h->disk->best_match(ids, n, reusable);
+        if (dm.first) k = std::max(k, dm.second);
+    }
     return k;
+}
+// P2-3.1: Persistent NVMe disk cache (--disk-cache): enqueue active sequence (non-destructive) + RAM archives.
+void dsv4_persist(void* p) {
+    ENGINE_CALL;
+    H* h = (H*)p;
+    if (!h || !h->disk) return;
+    h->wait();
+    h->disk->reap();
+    if (!h->live && h->hsel.vec < 0 && (int)h->toks.size() >= h->disk->min_tokens) {
+        const int sok = (!h->snap.empty() && snap_pos(h->e) == (int)h->snap.size()) ? 1 : 0;
+        const size_t approx = seq_bytes(h->e, false);
+        const uint64_t sig = dsv4_disk::entry_sig(h->toks, h->next, sok, sok ? h->snap.size() : 0, 0, approx);
+        if (approx > 0 && !h->disk->has_sig(sig)) {
+            try {
+                auto blob = std::make_shared<std::vector<uint8_t>>();
+                if (seq_save(h->e, *blob) > 0) {
+                    h->disk->enqueue(h->toks, h->next, h->snap, sok, 0, std::move(blob), true);
+                }
+            } catch (const std::bad_alloc&) {
+                fprintf(stderr, "[dsv4] disk cache: no host memory to snapshot active sequence (%zu tokens)\n", h->toks.size());
+            }
+        }
+    }
+    for (auto& e : h->arch) disk_enqueue_entry(h, e, true);
+}
+int dsv4_disk_flush(void* p, double seconds) {
+    H* h = (H*)p;
+    if (!h || !h->disk) return 1;
+    return h->disk->flush(seconds) ? 1 : 0;
+}
+int dsv4_disk_info(void* p, double* bytes) {
+    H* h = (H*)p;
+    if (!h || !h->disk) {
+        if (bytes) *bytes = 0.0;
+        return 0;
+    }
+    h->disk->reap();
+    if (bytes) *bytes = h->disk->bytes();
+    return h->disk->num_archives();
 }
 // [dsv4-rel6-xprefix] the next dsv4_start / dsv4_prefill_part: its first `n` tokens are a part other prompts may share
 // (the system message); counters: prefix entries made / used

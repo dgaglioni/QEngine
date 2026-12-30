@@ -129,6 +129,9 @@ static const bool E_hsum_off = getenv("DSV4_NOHSUM") != nullptr;   // [dsv4-pf9-
 // per half (8)
 static const bool E_hsred_off = getenv("DSV4_NOHSRED") != nullptr;
 static const int E_hsred_nch = std::clamp(getenv("DSV4_HSRED_NCH") ? atoi(getenv("DSV4_HSRED_NCH")) : 8, 1, 64);
+// P2-3.3: Zero-extra-VRAM double-buffered pipelined SM-posted FP32 peer-write hsred (1.30-1.34x faster than peer-read
+// on 4x RTX 3090 P2P, bit-exact FP32 diff 6e-8; DSV4_HSRED_PUSH=0 falls back to legacy peer-read).
+static const bool E_hsred_push = seedtier::env_switch(getenv("DSV4_HSRED_PUSH"), true);
 static const double E_hsum_tail = std::clamp(getenv("DSV4_HSUM_TAIL") ? atof(getenv("DSV4_HSUM_TAIL")) : 0.12, 0.0, 0.9);
 static const int E_hsum_tmaxn = getenv("DSV4_HSUM_TMAXN") ? atoi(getenv("DSV4_HSUM_TMAXN")) : 4096;
 static const bool E_lb_off = getenv("DSV4_NOLB") != nullptr;   // [dsv4-pf-lb] off: host experts balanced by bytes (R11)

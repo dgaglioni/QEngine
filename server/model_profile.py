@@ -70,7 +70,8 @@ FAMILIES = {
         # [dsv4-rel8-ctxdef] without --max-ctx: 262144 with both context reservations (user 11-19). The lazy one (peer
         # access between every pair) holds memory for the base context only, the rest is lent by the expert pool on
         # demand; the static one maps every position at load (fewer experts in VRAM). An explicit --max-ctx always wins
-        max_ctx="auto", max_ctx_lazy=262144, max_ctx_static=262144,
+        # (up to 1,048,576 native trained context; >262K auto-enables native FP4 VMM lazy reservation).
+        max_ctx="auto", max_ctx_lazy=262144, max_ctx_static=262144, max_ctx_hard=1048576,
         prefill_turns="slices",   # a prompt chunk, then one 16-pass slice per decoding request (dsv4_app's turns)
         stats_file="~/.cache/qengine/stats-dsv4.json",
     ),
@@ -496,7 +497,7 @@ MODEL_NAMES = {Q27: "Qwen3.8-27B", QFN: "Qwen3.8-Flash-Next", DSV4: "DeepSeek-V4
 ALL = frozenset(MODEL_NAMES)
 QWEN = frozenset({Q27, QFN})
 M5_ALL = frozenset({M5, M5F})
-_DISK_FAM = QWEN | {HY4, M5F}
+_DISK_FAM = QWEN | {DSV4, HY4, M5F}
 
 
 _OFF = ("", "0", "off", "false", "no", "none")  # (lsa_map.OFF)
@@ -604,7 +605,7 @@ FLAGS = {
     "drop_w": Knob({DSV4, HY4}), "serial": Knob({DSV4, HY4, M5F}), "max_active": Knob({DSV4, HY4, M5F}),
     "tier_reset": Knob({DSV4, GPTOSS, HY4, M5F}), "no_prefix_share": Knob({DSV4, GPTOSS, HY4, M5F}),
     # Flash-Next / QFN3.8-W8A16, Hy4 and Mistral-5-Flash shared engine options
-    "engram_ram": Knob({QFN, HY4}, when=lambda v, a: v is not None, note="N-gram / Engram table RAM pinning is a Flash-Next / Hy4 option"),
+    "engram_ram": Knob({QFN, HY4, DSV4}, when=lambda v, a: v is not None, note="N-gram / Engram table RAM pinning is a Flash-Next / Hy4 / DeepSeek-V4.1 option"),
     "kv_ram": Knob({QFN, HY4, M5F}, when=lambda v, a: v is not None, note="host-RAM KV streaming is a Flash-Next / Hy4 / Mistral-5-Flash option"),
     "kv_ram_tokens": Knob({QFN, HY4}, when=lambda v, a: v is not None, note="host-RAM KV token budget is a Flash-Next / Hy4 option"),
     "pcie_bal": Knob({QFN}, when=lambda v, a: v is not None, note="PCIe-balanced expert split is a Flash-Next W8A16 option"),

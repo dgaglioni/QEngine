@@ -282,6 +282,8 @@ struct Options {
     bool ram_reserve_off = false;  // issue #11 rule (no env writes): the re-exec'd load ignores DSV4_RAM_RESERVE_GIB
     int xsplit = 1;              // R9: every layer's resident FP4 experts spread over the cards (traffic-balanced per
                                  // layer); peers get x / ids / weights and push their choice rows back (LL12); bit-identical
+    int engram_ram = 0;          // P2-3.2: 0 = NVMe io_uring + EgScaleRam + EgRowCache (default); 1 = preload full Engram
+                                 // weight tables into host RAM if MemAvailable leaves >= 24 GiB headroom (0 B swap)
 };
 struct StepTimes {               // decode step split (ms), summed over layers
     double total = 0, gpu_attn = 0, wait_route = 0, cpu = 0, tail = 0, head = 0, engram = 0;
@@ -363,6 +365,9 @@ int seq_load(Engine* E, const std::vector<uint8_t>& in);   // -4: no VRAM for it
 // the counters (activated in place, moved on the device, restored from host, evicted to host, dropped)
 int seq_park(Engine* E, std::vector<uint8_t>& out);
 int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id);
+// P2-3.1: materialize a parked RAM archive blob (h.parked=1) + live kvres[id] into a self-contained seq_save blob
+// (h.parked=0) for persistent NVMe disk caching without disturbing the active GPU sequence. Returns full bytes (0 = fail).
+size_t seq_materialize_parked(Engine* E, const std::vector<uint8_t>& parked_blob, int id, std::vector<uint8_t>& full_out);
 void seq_res_free(Engine* E, int id);
 size_t seq_res_host(Engine* E, int id);   // host bytes of a parked id (0 while in VRAM)
 bool seq_res_alive(Engine* E, int id);    // false: dropped (or unknown)

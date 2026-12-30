@@ -23,6 +23,7 @@ struct GmState {
     const uint8_t* dsp = nullptr;               // dspark.bin mapped (read-only)
     size_t dsp_size = 0;
     int eg_fd[2] = {-1, -1};                    // Engram tables: file and data offset per engram layer (Q6_K rows)
+    std::string eg_path[2];
     size_t eg_off[2] = {};
     size_t eg_rows[2] = {};
 };
@@ -411,6 +412,7 @@ static void gm_prepare(Engine* E) {
         const GgFile& F = M.files()[t.file];
         G.eg_off[li] = F.data_off + t.offset;
         G.eg_rows[li] = t.ne[1];
+        G.eg_path[li] = F.path;
         G.eg_fd[li] = open(F.path.c_str(), O_RDONLY | O_DIRECT);
         if (G.eg_fd[li] < 0) {
             logf_("warning: O_DIRECT open %s: %s; buffered Engram reads\n", F.path.c_str(), strerror(errno));

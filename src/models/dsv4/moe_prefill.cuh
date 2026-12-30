@@ -950,7 +950,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     bool oend = false;
     // [dsv4-pf9-hsum] S_1, S_2 added in card order (on st) once each helper recorded its event
     bool sdone = false;
-    auto add_s = [&]() {
+    auto add_s = [&](bool tail_free) {
         sdone = true;
         int hk[MAXCARDS], nh = 0;
         for (int k = 0; k < NC; k++)
@@ -1004,12 +1004,109 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             if (pf) pf_rec(E, pfo, 0, st, l, PK_XSC, pf_res ? PK_MHOST : PK_MRES, 0, -9);
             return;
         }
-        if (!E_hsred_off && !E->hostx && NC == 4 && nh == 3 && n >= 3) {   // Wave 2: 4-card 3-helper parallel disjoint-thirds tree combine (3x less owner inbound P2P!)
+        if (!E_hsred_off && !E->hostx && NC == 4 && nh == 3 && n >= 3) {   // Wave 2 + P2-3.3: 4-card 3-helper parallel disjoint-thirds tree combine
             for (int i = 0; i < 3; i++)
                 for (int sp = 0; !hsr[hk[i]].load(std::memory_order_acquire); sp++) if (sp < 4096) _mm_pause(); else std::this_thread::yield();
             Card* H3[3] = {&E->cards[hk[0]], &E->cards[hk[1]], &E->cards[hk[2]]};
             float* S3[3];
             for (int i = 0; i < 3; i++) S3[i] = (float*)((bf16*)H3[i]->phase + (size_t)n * D) + (size_t)mmax_k[hk[i]] * D;
+            constexpr int NCH_P = 6;
+            const size_t max_cr = (size_t)((n / 3 + 2 + NCH_P - 1) / NCH_P);
+            const size_t xq_bytes = (size_t)n * D * 2;
+            const bool phase_fit = (c.phase_bytes >= xq_bytes) && (H3[0]->phase_bytes >= xq_bytes) &&
+                                   (H3[1]->phase_bytes >= xq_bytes) && (H3[2]->phase_bytes >= xq_bytes) &&
+                                   ((size_t)6 * max_cr * D * 4 <= xq_bytes);
+            // P2-3.3: Zero-extra-VRAM double-buffered pipelined SM-posted FP32 peer-write tree combine
+            // Eligible when all owner & helper MoE ops are done (tail_free && n >= E_hsum_tmaxn -> rbmax == 0 ->
+            // (float*)phase [0..n*D*2) is 100% free non-VMM cudaMalloc scratch on all 4 cards).
+            if (E_hsred_push && tail_free && n >= E_hsum_tmaxn && n >= 72 && phase_fit) {
+                auto ensure_ev = [](Card& kc) {
+                    DevGuard dg(kc.dev);
+                    while ((int)kc.ev_hr.size() < 64) {
+                        cudaEvent_t ev;
+                        DCK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                        kc.ev_hr.push_back(ev);
+                    }
+                };
+                ensure_ev(c);
+                for (int i = 0; i < 3; i++) ensure_ev(*H3[i]);
+                // Protect owner (float*)c.phase before helpers push into it (ensure c.cxs D2H of xq finished if !xqh)
+                DCK(cudaSetDevice(c.dev));
+                if (!cjobs.empty() && !hxq_host && !xqh) DCK(cudaStreamWaitEvent(st, c.ev_cxq, 0));
+                DCK(cudaEventRecord(c.ev_hr[16], st));
+                if (pf) pf_rec(E, pfo, 0, st, l, PK_XWAIT, pf_res ? PK_MHOST : PK_MRES, 0, -9);
+
+                // Stage 1 initial barriers on each helper's ass stream: wait for all 3 helpers' ev_hs so peers' phase is free
+                for (int p = 0; p < 3; p++) {
+                    Card& X = *H3[p];
+                    DevGuard dg(X.dev);
+                    for (int j = 0; j < 3; j++) DCK(cudaStreamWaitEvent(X.ass, H3[j]->ev_hs, 0));
+                    DCK(cudaStreamWaitEvent(X.st, c.ev_hr[16], 0));   // Stage 2 on X.st waits owner c.phase free
+                }
+                auto rr_p = [&](int part, int ci, int& r0, int& r1) {
+                    const int a = (int)((long)n * part / 3), b = (int)((long)n * (part + 1) / 3);
+                    r0 = a + (int)((long)(b - a) * ci / NCH_P);
+                    r1 = a + (int)((long)(b - a) * (ci + 1) / NCH_P);
+                };
+                for (int ci = 0; ci < NCH_P; ci++) {
+                    const int slot = ci & 1;
+                    // Stage 1 (H3[src]->ass): SM-posted push of non-owned thirds into peers' (float*)phase[slot]
+                    for (int src_p = 0; src_p < 3; src_p++) {
+                        Card& Src = *H3[src_p];
+                        DevGuard dg(Src.dev);
+                        for (int d = 1; d <= 2; d++) {
+                            const int dst_p = (src_p + d) % 3;
+                            Card& Dst = *H3[dst_p];
+                            if (ci >= 2) DCK(cudaStreamWaitEvent(Src.ass, Dst.ev_hr[12 + slot], 0));
+                            int r0, r1;
+                            rr_p(dst_p, ci, r0, r1);
+                            if (r1 > r0) {
+                                const size_t n4 = (size_t)(r1 - r0) * D / 4;
+                                float* dst_buf = (float*)Dst.phase + ((size_t)(slot * 2 + (d - 1)) * max_cr) * D;
+                                k_push_fp32<<<cdiv(n4, 256), 256, 0, Src.ass>>>((uint4*)dst_buf, (const uint4*)(S3[src_p] + (size_t)r0 * D), n4);
+                            }
+                        }
+                        DCK(cudaEventRecord(Src.ev_hr[ci], Src.ass));
+                    }
+                    // Stage 2 (H3[part]->st): local sum S3[part] + peer chunks -> SM-posted push into owner (float*)c.phase[slot]
+                    for (int part = 0; part < 3; part++) {
+                        Card& X = *H3[part];
+                        const int y1 = (part + 1) % 3, y2 = (part + 2) % 3;
+                        DevGuard dg(X.dev);
+                        DCK(cudaStreamWaitEvent(X.st, H3[y1]->ev_hr[ci], 0));
+                        DCK(cudaStreamWaitEvent(X.st, H3[y2]->ev_hr[ci], 0));
+                        if (ci >= 2) DCK(cudaStreamWaitEvent(X.st, c.ev_hr[14 + slot], 0));
+                        int r0, r1;
+                        rr_p(part, ci, r0, r1);
+                        if (r1 > r0) {
+                            const size_t n4 = (size_t)(r1 - r0) * D / 4;
+                            float* in0 = (float*)X.phase + ((size_t)(slot * 2 + 0) * max_cr) * D;
+                            float* in1 = (float*)X.phase + ((size_t)(slot * 2 + 1) * max_cr) * D;
+                            k_add4<<<cdiv(n4, 256), 256, 0, X.st>>>((float4*)in0, (const float4*)(S3[part] + (size_t)r0 * D), n4);
+                            k_add4<<<cdiv(n4, 256), 256, 0, X.st>>>((float4*)in0, (const float4*)in1, n4);
+                            float* ow_buf = (float*)c.phase + ((size_t)(slot * 3 + part) * max_cr) * D;
+                            k_push_fp32<<<cdiv(n4, 256), 256, 0, X.st>>>((uint4*)ow_buf, (const uint4*)in0, n4);
+                        }
+                        DCK(cudaEventRecord(X.ev_hr[12 + slot], X.st));
+                        DCK(cudaEventRecord(X.ev_hr[6 + ci], X.st));
+                    }
+                    // Stage 3 (owner st): local add from (float*)c.phase[slot] into c.ao
+                    DCK(cudaSetDevice(c.dev));
+                    for (int part = 0; part < 3; part++) {
+                        DCK(cudaStreamWaitEvent(st, H3[part]->ev_hr[6 + ci], 0));
+                        int r0, r1;
+                        rr_p(part, ci, r0, r1);
+                        if (r1 > r0) {
+                            const size_t n4 = (size_t)(r1 - r0) * D / 4;
+                            const float* ow_buf = (const float*)c.phase + ((size_t)(slot * 3 + part) * max_cr) * D;
+                            k_add4<<<cdiv(n4, 256), 256, 0, st>>>((float4*)(c.ao + (size_t)r0 * D), (const float4*)ow_buf, n4);
+                        }
+                    }
+                    DCK(cudaEventRecord(c.ev_hr[14 + slot], st));
+                }
+                if (pf) pf_rec(E, pfo, 0, st, l, PK_XSC, pf_res ? PK_MHOST : PK_MRES, 0, -9);
+                return;
+            }
             const int th_len = n / 3, nch = std::min(E_hsred_nch, std::max(1, th_len));
             auto rr3 = [&](int part, int ci, int& r0, int& r1) {
                 const int a = (int)((long)n * part / 3), b = (int)((long)n * (part + 1) / 3);
@@ -1089,7 +1186,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             uint8_t pv;
             for (int sp = 0; !(pv = pxr[oi].load(std::memory_order_acquire)); sp++) if (sp < 4096) _mm_pause(); else std::this_thread::yield();   // [dsv4-pf-mtq]: its event is recorded
             if (pv == 2) continue;   // [dsv4-pf9-hsum] in S_k
-            if (hsk[asg[oi]] && !sdone) add_s();   // (the S sums before the first tail rows of a helper with S)
+            if (hsk[asg[oi]] && !sdone) add_s(false);   // (the S sums before the first tail rows of a helper with S)
             const float* Yr = E->hostx ? r.hrows + (size_t)yoff[oi] * D   // [dsv4-rel-hostx]
                                        : (const float*)((bf16*)r.phase + (size_t)n * D) + (size_t)yoff[oi] * D;
             DCK(cudaStreamWaitEvent(st, r.ev_px[pxi[oi]], 0));
@@ -1259,7 +1356,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         if (!oend) DCK(cudaEventRecord(c.ev_oxe, c.sxc));
         DCK(cudaStreamWaitEvent(st, c.ev_oxe, 0));
     }
-    if (!sdone) add_s();   // [dsv4-pf9-hsum] (no tail rows: S last)
+    if (!sdone) add_s(true);   // [dsv4-pf9-hsum] (no tail rows: S last; all owner & helper phase scratch is free)
     if (pf) {
         if (!pf_res) pf_rec(E, pfo, 0, st, l, PK_MRES);
         pf_rec(E, pfo, 0, st, l, PK_MHOST);

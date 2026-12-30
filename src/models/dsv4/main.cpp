@@ -140,6 +140,7 @@ int main(int argc, char** argv) {
         else if (a == "--drop-w") o.drop_w = atof(nx().c_str());
         else if (a == "--pool-min") o.pool_min = atoi(nx().c_str());
         else if (a == "--host-budget-gib") o.host_budget_gib = atof(nx().c_str());
+        else if (a == "--engram-ram") o.engram_ram = atoi(nx().c_str()) != 0 ? 1 : 0;
         else if (a == "--jobs") jobs_file = nx();
         else {
             fprintf(stderr, "unknown arg %s\n", a.c_str());

@@ -107,6 +107,8 @@ def resolve_model_args(args):
                 args.max_ctx, args.ctx_static = d["max_ctx_lazy"], d["max_ctx_static"]
             else:
                 args.max_ctx = d["max_ctx"]
+        elif d.get("max_ctx_hard") and args.max_ctx > d["max_ctx_hard"]:
+            args.max_ctx = d["max_ctx_hard"]
         if args.prefill_chunk is None:
             args.prefill_chunk = d["prefill_chunk"]
         if not args.engine_lib:
@@ -724,8 +726,10 @@ def parse_args(argv=None):
     os.environ.pop("FLASH_DISK_EAGER", None)
     os.environ.pop("HY4_DISK_CACHE", None)
     os.environ.pop("HY4_DISK_EAGER", None)
+    os.environ.pop("DSV4_DISK_CACHE", None)
+    os.environ.pop("DSV4_DISK_EAGER", None)
     os.environ.pop("QE_DISK_EAGER", None)
-    if args.disk_cache and args.disk_eager and not args.profile.is_flash and not args.profile.is_hy4 and not args.profile.is_mistral5_flash:  # (27B: engine.cpp disk_eager_)
+    if args.disk_cache and args.disk_eager and not args.profile.is_flash and not args.profile.is_hy4 and not args.profile.is_mistral5_flash and not args.profile.is_dsv4:  # (27B: engine.cpp disk_eager_)
         os.environ["QE_DISK_EAGER"] = "1"
     if args.disk_cache and args.profile.is_flash:
         os.environ["FLASH_DISK_CACHE"] = args.disk_cache
@@ -737,9 +741,14 @@ def parse_args(argv=None):
         os.environ["HY4_DISK_CACHE_GB"] = str(args.disk_cache_gb)
         if args.disk_eager:
             os.environ["HY4_DISK_EAGER"] = "1"
+    elif args.disk_cache and args.profile.is_dsv4:
+        os.environ["DSV4_DISK_CACHE"] = args.disk_cache
+        os.environ["DSV4_DISK_CACHE_GB"] = str(args.disk_cache_gb)
+        if args.disk_eager:
+            os.environ["DSV4_DISK_EAGER"] = "1"
     if args.disk_eager and not args.disk_cache:
         print("[settings] --disk-eager has no effect without --disk-cache DIR", flush=True)
-    elif args.disk_eager and not args.bg_archive and not args.profile.is_hy4 and not args.profile.is_mistral5_flash:  # (review L3: the copy after a reply is the idle archiver's)
+    elif args.disk_eager and not args.bg_archive and not args.profile.is_hy4 and not args.profile.is_mistral5_flash and not args.profile.is_dsv4:  # (review L3: the copy after a reply is the idle archiver's)
         print("[settings] --disk-eager has no effect with --bg-archive 0 (the idle archiver makes the copy it writes)", flush=True)
     if args.profile.is_flash:
         if args.engram_ram is not None:

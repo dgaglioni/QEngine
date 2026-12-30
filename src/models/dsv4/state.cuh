@@ -498,8 +498,10 @@ struct EgReader {
     }
     size_t offw[2] = {}, offs[2] = {};        // file offset of row 0 of weight / scale, per engram layer
     EgScaleRam scale_ram;                     // Wave 1: native FP8 scales in RAM (5.72 GiB -> 2x fewer NVMe IOPS)
+    EgWeightRam weight_ram;                   // P2-3.2: opt-in full Engram weight preload (--engram-ram 1 -> 0 NVMe IOPS)
     EgRowCache row_cache;                     // Wave 1: lock-free 2-way hot-row FP8 weight cache (0 NVMe IOPS on hit)
     bool use_scale_ram = false;
+    bool use_weight_ram = false;
     XrayState* xray = nullptr;
     struct Job { int fd; size_t off; int len; uint8_t* dst; int li; int fda = -1; int64_t row_id = -1; };   // fda: the original, for a mirrored job; row_id >= 0: cacheable native FP8 weight row
     std::atomic<size_t> done_l[2] = {0, 0};   // [dsv4-pf-egwait]: finished jobs per Engram layer (layer 1 waits for its own)
@@ -801,6 +803,10 @@ struct EgReader {
             int64_t r = rows[i].second;
             if (q6k) {
                 if (prewarm) continue;
+                if (use_weight_ram && weight_ram.read_weight(li, r, dst + i * 264)) {
+                    c_hit++;
+                    continue;
+                }
                 // [dsv4-pf17-egmirror] prefill batches: every second row of a layer through its mirror inode (btrfs
                 // serializes O_DIRECT reads per inode: ~490-520 K reads/s per file with 8 rings)
                 const bool mi = um[li] && (i & 1);
@@ -809,7 +815,7 @@ struct EgReader {
                 n_io++;
                 continue;
             }
-            // Native lossless FP8 Engram: check RAM scales (0 IOPS) and lock-free 2-way hot-row weight cache (0 IOPS)
+            // Native lossless FP8 Engram: check RAM scales (0 IOPS), full weight RAM (--engram-ram 1), and hot-row cache (0 IOPS)
             if (!prewarm) {
                 if (use_scale_ram && scale_ram.read_scale(li, r, dst + i * 264 + 256)) {
                     s_ram++;
@@ -819,7 +825,9 @@ struct EgReader {
                     n_io++;
                 }
             }
-            if (row_cache.get(li, r, dst + i * 264)) {
+            if (use_weight_ram && weight_ram.read_weight(li, r, dst + i * 264)) {
+                c_hit++;
+            } else if (row_cache.get(li, r, dst + i * 264)) {
                 c_hit++;
             } else {
                 c_miss++;

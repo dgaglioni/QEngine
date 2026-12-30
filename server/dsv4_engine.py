@@ -137,6 +137,14 @@ class CLib:
         if self.has_idle:
             L.dsv4_ctx_idle.restype = ctypes.c_int
             L.dsv4_ctx_idle.argtypes = [ctypes.c_void_p]
+        self.has_disk = hasattr(L, "dsv4_persist") and hasattr(L, "dsv4_disk_flush") and hasattr(L, "dsv4_disk_info")
+        if self.has_disk:
+            L.dsv4_persist.restype = None
+            L.dsv4_persist.argtypes = [ctypes.c_void_p]
+            L.dsv4_disk_flush.restype = ctypes.c_int
+            L.dsv4_disk_flush.argtypes = [ctypes.c_void_p, ctypes.c_double]
+            L.dsv4_disk_info.restype = ctypes.c_int
+            L.dsv4_disk_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
         self.has_xray = hasattr(L, "dsv4_xray_dump")
         if self.has_xray:
             L.dsv4_xray_reset.restype = None
@@ -247,7 +255,22 @@ class CLib:
     def archive_info(self):   # [dsv4-rel1-arch] (entries, bytes, last start's source, [saved, loaded, dropped, skipped])
         b, src, c = ctypes.c_double(0), ctypes.c_int(0), (ctypes.c_long * 4)()
         n = self.L.dsv4_archive_info(self.h, ctypes.byref(b), ctypes.byref(src), c)
-        return n, b.value, ("", "held", "snapshot", "archive")[src.value], list(c)
+        srcs = ("", "held", "snapshot", "archive", "disk")
+        return n, b.value, srcs[src.value] if 0 <= src.value < len(srcs) else "", list(c)
+
+    def persist(self):
+        if self.has_disk:
+            self.L.dsv4_persist(self.h)
+
+    def disk_flush(self, seconds):
+        return bool(self.L.dsv4_disk_flush(self.h, float(seconds))) if self.has_disk else True
+
+    def disk_info(self):
+        if not self.has_disk:
+            return 0, 0.0
+        b = ctypes.c_double(0)
+        n = self.L.dsv4_disk_info(self.h, ctypes.byref(b))
+        return int(n), float(b.value)
 
     def kvpool_info(self):   # [dsv4-rel4-p2] (parked in VRAM, their MB per card, host MB, [in place, moved, from host, evicted, dropped])
         v, hm, c = ctypes.c_double(0), ctypes.c_double(0), (ctypes.c_long * 5)()
@@ -367,6 +390,13 @@ def engine_args(a):
         args += f" --drop-w {a.drop_w}"
     if getattr(a, "cpu_threads", None) is not None and int(a.cpu_threads) > 0:
         args += f" --cpu-threads {int(a.cpu_threads)}"
+    if getattr(a, "engram_ram", None) is not None:
+        args += f" --engram-ram {1 if int(a.engram_ram) else 0}"
+    disk_dir = getattr(a, "disk_cache", "") or ""
+    if disk_dir:
+        args += f" --disk-cache {disk_dir} --disk-cache-gb {float(getattr(a, 'disk_cache_gb', 200.0))}"
+        if getattr(a, "disk_eager", False):
+            args += " --disk-eager 1"
     if a.engine_args:
         args += " " + a.engine_args
     # a fixed expert ranking at every start (greedy text = f(prompt, settings, files)); --engine-args "--profile
@@ -544,13 +574,13 @@ class Dsv4Engine(SteeringMixin):
         return self.pool_tokens
 
     def persist(self):
-        pass
+        self.c.persist()
 
     def disk_flush(self, seconds):
-        return True
+        return self.c.disk_flush(seconds)
 
     def num_disk_archives(self):
-        return 0
+        return self.c.disk_info()[0]
 
     def num_pinned(self):
         return 0
@@ -559,7 +589,7 @@ class Dsv4Engine(SteeringMixin):
         return 0
 
     def last_from_archive(self):
-        return self.last_src == "archive"
+        return self.last_src in ("archive", "disk")
 
     def num_archives(self):
         return self.c.archive_info()[0]
@@ -965,8 +995,9 @@ class Dsv4Engine(SteeringMixin):
         es = c.stats()
         if es is not None:   # DSV4_STATS=1: engine totals since the start
             d["passes"] = dict(zip(("passes", "tokens", "pass_ms", "lane_ms", "route_ms", "host_gb", "lane_gb"), es))
+        nd, db = c.disk_info()
         return {"pool_tokens": 0, "max_context": self.max_t, "slots": slots, "conversations": [],
-                "archives": {"ram": na, "ram_bytes": ab, "disk": 0, "disk_bytes": 0, "pinned_bytes": hp * 1e6, "pinned_used": 0},
+                "archives": {"ram": na, "ram_bytes": ab, "disk": nd, "disk_bytes": db, "pinned_bytes": hp * 1e6, "pinned_used": 0},
                 "events": {"grow": 0, "move": kc[1], "evict": kc[3], "pause": 0, "resume": cnt[1]}, "paused": 0, "dsv4": d}
 
     # ------------------------------------------------------------------ grammar (structured output, tool_choice, budget)

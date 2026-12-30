@@ -7,12 +7,14 @@
         load_hash(E);
         const Json& ej = pk["engram"];
         E->eg_nvme = ej.has("source") && ej["source"].str == "checkpoint";
+        std::string eg_weight_path[2];
         size_t etot = 0;
         if (E->eg_nvme && E->gm) {   // [dsv4-rel-q6k]: the GGUF's Q6_K tables (load_gguf_model.h opened them)
             for (int li = 0; li < 2; li++) {
                 E->egr.fdw[li] = E->gm->eg_fd[li];
                 E->egr.offw[li] = E->gm->eg_off[li];
                 E->eg[li].nrows = E->gm->eg_rows[li];
+                eg_weight_path[li] = E->gm->eg_path[li];
             }
             E->egr.q6k = E->eg_q6k = true;
             eg_mirror_open(E);
@@ -29,6 +31,7 @@
                     size_t off = 0;
                     std::string path = st.file_of(st.get(nm).data, &off);
                     if (k2 == 1) scale_path[li] = path;
+                    else eg_weight_path[li] = path;
                     int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
                     if (fd < 0) {   // review r7 M6: no O_DIRECT here (tmpfs, FUSE): buffered reads (page cache)
                         logf_("warning: O_DIRECT open %s: %s; buffered Engram reads\n", path.c_str(), strerror(errno));
@@ -686,8 +689,33 @@
             logf_("host experts load overlapped: reads %.1f s in the background = %.2f GB/s (wall read waits %.1f s above; the "
                   "GB/s above divides by the waits only)\n", g_ld_copy_bg_ms / 1e3,
                   (g_ld_bytes - g_ld_seed_bytes) / 1e6 / g_ld_copy_bg_ms, g_ld_copy_ms / 1e3);
-        // Wave 1: lock-free 2-way hot-row FP8 Engram cache in surplus host RAM (evictable by mem_guard; 0 B swap!)
-        if (E->eg_nvme && !E->eg_q6k) {
+        // P2-3.2: Opt-in full host-RAM Engram weight preload (--engram-ram 1 / DSV4_ENGRAM_RAM=1) with strict 24 GiB
+        // MemAvailable headroom guard (evaluated AFTER host experts so smaller rigs stay on NVMe + EgRowCache with 0 B swap).
+        const bool want_egram = (o.engram_ram != 0) || (getenv("DSV4_ENGRAM_RAM") && atoi(getenv("DSV4_ENGRAM_RAM")) != 0);
+        if (E->eg_nvme && want_egram && !eg_weight_path[0].empty() && !eg_weight_path[1].empty()) {
+            const size_t rb = E->eg_q6k ? 210 : 256;
+            const double need_gib = (double)(E->eg[0].nrows + E->eg[1].nrows) * (double)rb / 1073741824.0;
+            const double av = mem_avail_gib();
+            if (!EgWeightRam::check_headroom(need_gib, av, 24.0)) {
+                logf_("engram: --engram-ram 1 refused (needs %.2f GiB + 24.0 GiB headroom, MemAvailable %.2f GiB): "
+                      "staying on NVMe + EgScaleRam + EgRowCache (0 B swap)\n", need_gib, av);
+            } else {
+                const auto tw0 = clk::now();
+                bool ok0 = E->egr.weight_ram.load(0, eg_weight_path[0], E->egr.offw[0], E->eg[0].nrows, rb);
+                bool ok1 = ok0 && E->egr.weight_ram.load(1, eg_weight_path[1], E->egr.offw[1], E->eg[1].nrows, rb);
+                if (ok0 && ok1) {
+                    E->egr.use_weight_ram = true;
+                    const size_t wb = E->egr.weight_ram.bytes[0] + E->egr.weight_ram.bytes[1];
+                    logf_("engram: preloaded full %s weight tables in RAM (%.2f GiB in %.1f s -> 0 NVMe IOPS)\n",
+                          E->eg_q6k ? "Q6_K" : "native FP8", wb / 1073741824.0, ms_since(tw0) / 1e3);
+                } else {
+                    E->egr.weight_ram.release();
+                    logf_("warning: engram full RAM weight preload failed: falling back to NVMe + EgRowCache\n");
+                }
+            }
+        }
+        // Wave 1: lock-free 2-way hot-row FP8 Engram cache in surplus host RAM (skipped if full weight_ram is active)
+        if (E->eg_nvme && !E->eg_q6k && !E->egr.use_weight_ram) {
             const char* cg = getenv("DSV4_EG_CACHE_GIB");
             double want_gib = 0.0;
             const double av = mem_avail_gib();

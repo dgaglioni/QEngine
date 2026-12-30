@@ -408,6 +408,92 @@ int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id) {
     if (r < 0 && r != -4) seq_res_free(E, id);   // (-4: no VRAM now, the parked rows stay: kb re-review M1')
     return r;
 }
+size_t seq_materialize_parked(Engine* E, const std::vector<uint8_t>& parked_blob, int id, std::vector<uint8_t>& full_out) {
+    full_out.clear();
+    if (!E || id <= 0 || parked_blob.size() < sizeof(SeqHdr)) return 0;
+    SeqHdr h;
+    memcpy(&h, parked_blob.data(), sizeof h);
+    if (h.magic != SeqHdr().magic || h.ver != SeqHdr().ver || h.parked != 1 || h.pos <= 0 || h.ntok != h.pos) return 0;
+    auto it = E->kvres.find(id);
+    if (it == E->kvres.end() || it->second.dead) return 0;
+    const Engine::KvRes& r = it->second;
+    for (int si = 0; si < 4; si++)
+        if (r.tc[si] != h.tc[si]) return 0;
+    std::vector<SeqPiece> vp;
+    seq_pieces(E, h, vp);
+    size_t bp = sizeof h + (size_t)h.ntok * 4;
+    for (auto& p : vp) bp += p.bytes;
+    const size_t stb = g_seedtier ? seedtier::blob_bytes(NL, NE) : 0;
+    const bool has_tr = (stb > 0 && parked_blob.size() == bp + stb);
+    if (parked_blob.size() != bp && !has_tr) return 0;
+
+    SeqHdr hf = h;
+    hf.parked = 0;
+    std::vector<SeqPiece> vf;
+    seq_pieces(E, hf, vf);
+    size_t bf = sizeof hf + (size_t)hf.ntok * 4;
+    for (auto& p : vf) bf += p.bytes;
+    const size_t tr_len = has_tr ? stb : 0;
+    full_out.resize(bf + tr_len);
+
+    const uint8_t* src = parked_blob.data();
+    uint8_t* dst = full_out.data();
+    memcpy(dst, &hf, sizeof hf);
+    src += sizeof h;
+    dst += sizeof hf;
+    const size_t tok_b = (size_t)h.ntok * 4;
+    memcpy(dst, src, tok_b);
+    src += tok_b;
+    dst += tok_b;
+
+    const size_t tail_pieces = 16 + (h.dspark && h.mh_n > 0 ? 1 : 0);
+    if (vp.size() < tail_pieces) { full_out.clear(); return 0; }
+    const size_t n_ring = vp.size() - tail_pieces;
+    size_t ring_b = 0;
+    for (size_t i = 0; i < n_ring; i++) ring_b += vp[i].bytes;
+    memcpy(dst, src, ring_b);
+    src += ring_b;
+    dst += ring_b;
+
+    const uint8_t* hptr = r.host.empty() ? nullptr : r.host.p;
+    for (int si = 0; si < 4; si++) {
+        if (hf.tc[si] > 0) {
+            const size_t bk = (size_t)hf.tc[si] * kv_row_b(), bi = (size_t)hf.tc[si] * ik_row_b();
+            if (hptr) {
+                memcpy(dst, hptr, bk + bi);
+                hptr += bk + bi;
+            } else {
+                if (r.np[si] <= 0) { full_out.clear(); return 0; }
+                Card& c = E->cards[E->L[KV_SRCS[si]].card];
+                DevGuard dg(c.dev);
+                DCK(cudaStreamSynchronize(c.st));
+                DCK(cudaMemcpy(dst, kv_rowp(c.src[si].pck, (size_t)r.base[si] * KVPG), bk, cudaMemcpyDeviceToHost));
+                DCK(cudaMemcpy(dst + bk, ik_rowp(c.src[si].pik, (size_t)r.base[si] * KVPG), bi, cudaMemcpyDeviceToHost));
+            }
+            dst += bk + bi;
+        }
+        const size_t tsb = (size_t)4 * HD * 4;   // tail_kv, tail_sc, snap_kv, snap_sc
+        memcpy(dst, src, tsb);
+        src += tsb;
+        dst += tsb;
+    }
+    if (h.dspark && h.mh_n > 0) {
+        const size_t mhb = (size_t)h.mh_n * 3 * D * 4;
+        memcpy(dst, src, mhb);
+        src += mhb;
+        dst += mhb;
+    }
+    if (tr_len > 0) {
+        memcpy(dst, src, tr_len);
+        src += tr_len;
+        dst += tr_len;
+    }
+    if ((size_t)(src - parked_blob.data()) != parked_blob.size() || (size_t)(dst - full_out.data()) != full_out.size()) {
+        full_out.clear();
+        return 0;
+    }
+    return full_out.size();
+}
 void seq_res_free(Engine* E, int id) {
     auto it = E->kvres.find(id);
     if (it == E->kvres.end()) return;
@@ -456,7 +542,10 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
     SeqHdr h;
     if (in.size() < sizeof h) return -1;
     memcpy(&h, in.data(), sizeof h);
-    if (h.magic != SeqHdr().magic || h.ver != SeqHdr().ver || h.maxctx != E->o.maxctx || h.dspark != (int)E->dspark || h.kring != (int)g_kring ||
+    // With kring=1 (default), window rings are fixed ARING size so blobs survive --max-ctx upgrades (e.g. 262K -> 1M)
+    // as long as pos and tc[si] fit in this engine's maxctx.
+    const bool ctx_ok = h.kring ? (h.pos <= E->o.maxctx) : (h.maxctx == E->o.maxctx);
+    if (h.magic != SeqHdr().magic || h.ver != SeqHdr().ver || !ctx_ok || h.dspark != (int)E->dspark || h.kring != (int)g_kring ||
         h.pos <= 0 || h.pos > E->o.maxctx || h.ntok != h.pos || h.lo < 0 || h.lo > h.pos || h.slo < 0 || h.shi > h.lo ||
         h.mh_n < 0 || h.mh_n > WIN || h.snap_pos > h.pos)
         return -1;

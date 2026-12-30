@@ -111,6 +111,8 @@ def resolve_model_args(args):
             args.max_ctx = d["max_ctx_hard"]
         if args.prefill_chunk is None:
             args.prefill_chunk = d["prefill_chunk"]
+        if "disk_cache_gb" not in getattr(args, "given", ()) and d.get("disk_cache_gb"):
+            args.disk_cache_gb = d["disk_cache_gb"]
         if not args.engine_lib:
             args.engine_lib = os.environ.get("QE_DSV4_LIB") or os.path.join(ROOT, d["lib"])
         if args.stats_file == STATS_DEFAULT:

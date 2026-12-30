@@ -67,11 +67,11 @@ FAMILIES = {
         adapter="dsv4_engine:Dsv4Engine",
         renderer="dsv4",          # dsv4_chat.encode instead of a jinja template
         prefill_chunk=16384,      # 16K prefill pass eliminates 10K chunk-boundary cliff & cuts 90K from 9->6 chunks (auto-halves on <20GB)
-        # [dsv4-rel8-ctxdef] without --max-ctx: 262144 with both context reservations (user 11-19). The lazy one (peer
-        # access between every pair) holds memory for the base context only, the rest is lent by the expert pool on
-        # demand; the static one maps every position at load (fewer experts in VRAM). An explicit --max-ctx always wins
-        # (up to 1,048,576 native trained context; >262K auto-enables native FP4 VMM lazy reservation).
-        max_ctx="auto", max_ctx_lazy=262144, max_ctx_static=262144, max_ctx_hard=1048576,
+        # [dsv4-rel8-ctxdef] without --max-ctx: 1,048,576 (1M native trained context) via lazy FP4 VMM on P2P rigs
+        # (maps only 32K base upfront = +70 more expert slots than static 262K; lends up to 1.43 GB/card on demand),
+        # falling back cleanly to 262,144 static on non-P2P rigs or DSV4_NOCTXLAZY=1.
+        max_ctx="auto", max_ctx_lazy=1048576, max_ctx_static=262144, max_ctx_hard=1048576,
+        disk_cache_gb=128.0,
         prefill_turns="slices",   # a prompt chunk, then one 16-pass slice per decoding request (dsv4_app's turns)
         stats_file="~/.cache/qengine/stats-dsv4.json",
     ),

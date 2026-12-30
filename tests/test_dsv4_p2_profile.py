@@ -62,15 +62,16 @@ def test_engine_args_forwarding():
 
 def test_max_ctx_hard_clamp():
     from core import args as cargs
-    # Verify DSV4 max_ctx_hard clamp logic without requiring a full model directory
+    # Verify DSV4 1M P2P default, 262K static fallback, 1M hard cap, and 128 GB disk cache default
     d = mp.FAMILIES["dsv4"]
-    assert d["max_ctx_lazy"] == 262144
+    assert d["max_ctx_lazy"] == 1048576
     assert d["max_ctx_static"] == 262144
     assert d["max_ctx_hard"] == 1048576
+    assert d["disk_cache_gb"] == 128.0
     # Verify core/args.py source contains DSV4_DISK_CACHE handling
     src = open(os.path.join(ROOT, "server", "core", "args.py")).read()
     assert 'DSV4_DISK_CACHE' in src and 'not args.profile.is_dsv4' in src
-    print("PASS 3: server/core/args.py DSV4 disk cache env & max_ctx_hard checks verified")
+    print("PASS 3: server/core/args.py DSV4 1M default, 128GB disk default & max_ctx_hard checks verified")
 
 
 if __name__ == "__main__":

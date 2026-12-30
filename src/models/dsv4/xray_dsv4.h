@@ -75,17 +75,24 @@ struct XrayStepLayerDelta {
     int pf_tot = 0;
 };
 
-// Adaptive 2-parameter per-R exponentially-weighted binned WLS model of verify pass latency T(R) = a + b * R
-// + online per-position conditional acceptance calibration p_cal(j).
+// Adaptive 2-parameter verify-pass latency model T(R) = a + b * R + online acceptance calibration.
+// DSV4_DF_OPT=0: off (stock dspark_tau); 1: binned Huber WLS; 2: v2 RLS (anchored at R=1,6) + online cal_eff exponent!
 struct DsparkOpt {
-    bool enabled = false;  // Opt-in via DSV4_DF_OPT=1
-    double a = 11.0;      // fixed pass overhead ms (attention + dense + head + draft)
-    double b = 11.0;      // marginal cost per extra verify row ms (hybrid CPU cold MoE)
+    bool enabled = false;  // Opt-in via DSV4_DF_OPT=1|2
+    int mode = 0;          // 0=off, 1=binned WLS, 2=RLS + online cal_eff (GLM DFlashOpt v2)
+    int k_min = 0;         // DSV4_DF_KMIN
+    double a = 11.0;       // fixed pass overhead ms (attention + dense + head + draft)
+    double b = 11.0;       // marginal cost per extra verify row ms (hybrid CPU cold MoE)
     double a0 = 11.0, b0 = 11.0;
     double bin_t[7] = {0.0, 22.0, 33.0, 44.0, 55.0, 66.0, 77.0};
     double bin_w[7] = {};
     double bin_decay = 0.985;
     double huber_delta = 15.0;
+    // Mode 2 (DFlashOpt v2) exponentially-weighted 2-param RLS accumulators + online calibration exponent
+    double rls_w = 0.0, rls_m = 0.0, rls_m2 = 0.0, rls_y = 0.0, rls_my = 0.0;
+    double rls_decay = 0.97;
+    double cal_eff = 1.0;   // online exponent on cum_p (actual vs predicted acceptance rate)
+    double cal_obs_acc = 0.0, cal_obs_pred = 0.0;
     long n_obs = 0;
     double cal_num[5] = {8.0, 8.0, 8.0, 8.0, 8.0};
     double cal_den[5] = {8.0, 8.0, 8.0, 8.0, 8.0};
@@ -95,12 +102,32 @@ struct DsparkOpt {
     void reset() {
         a = a0; b = b0;
         for (int r = 1; r <= 6; r++) { bin_t[r] = a0 + b0 * (double)r; bin_w[r] = 0.0; }
+        rls_w = rls_m = rls_m2 = rls_y = rls_my = 0.0;
+        cal_eff = 1.0; cal_obs_acc = 0.0; cal_obs_pred = 0.0;
         n_obs = 0; pred_err_sum = 0.0;
         for (int i = 0; i < 5; i++) { cal_num[i] = 8.0; cal_den[i] = 8.0; }
         for (int i = 0; i < 6; i++) k_hist[i] = 0;
     }
 
     void refit() {
+        if (mode == 2 && rls_w > 0.5) {
+            // Weakly anchored at R=1 and R=6 to hardware prior (a0, b0) so narrow single-R runs stay stable
+            const double w_pr = 1.0;
+            const double y1 = a0 + 1.0 * b0, y6 = a0 + 6.0 * b0;
+            const double Sw  = rls_w  + 2.0 * w_pr;
+            const double Sm  = rls_m  + w_pr * (1.0 + 6.0);
+            const double Sm2 = rls_m2 + w_pr * (1.0 + 36.0);
+            const double Sy  = rls_y  + w_pr * (y1 + y6);
+            const double Smy = rls_my + w_pr * (1.0 * y1 + 6.0 * y6);
+            const double det = Sw * Sm2 - Sm * Sm;
+            if (det > 1e-6) {
+                const double slope = (Sw * Smy - Sm * Sy) / det;
+                const double inter = (Sy - slope * Sm) / Sw;
+                a = std::clamp(inter, 4.0, 200.0);
+                b = std::clamp(slope, 0.5, 80.0);
+            }
+            return;
+        }
         double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
         int nbins = 0;
         for (int r = 1; r <= 6; r++) {
@@ -130,6 +157,14 @@ struct DsparkOpt {
         const double yhat = a + b * (double)R;
         const double err = pass_ms - yhat;
         pred_err_sum += std::abs(err);
+        if (mode == 2) {
+            const double hw = (std::abs(err) <= huber_delta) ? 1.0 : (huber_delta / std::abs(err));
+            rls_w  = rls_w  * rls_decay + hw;
+            rls_m  = rls_m  * rls_decay + hw * (double)R;
+            rls_m2 = rls_m2 * rls_decay + hw * (double)R * (double)R;
+            rls_y  = rls_y  * rls_decay + hw * pass_ms;
+            rls_my = rls_my * rls_decay + hw * (double)R * pass_ms;
+        }
         if (bin_w[R] <= 0.0) {
             bin_t[R] = pass_ms;
             bin_w[R] = 1.0;
@@ -145,27 +180,51 @@ struct DsparkOpt {
     }
 
     void observe_accept(int nd, int accepted, const float* raw_p) {
-        for (int j = 0; j < nd && j <= accepted && j < 5; j++) {
+        double step_pred = 0.0, cum = 1.0;
+        for (int j = 0; j < nd && j < 5; j++) {
             const double rp = std::clamp((double)raw_p[j], 0.01, 0.999);
-            const double hit = (j < accepted) ? 1.0 : 0.0;
-            cal_num[j] = 0.98 * cal_num[j] + hit;
-            cal_den[j] = 0.98 * cal_den[j] + rp;
+            cum *= rp;
+            step_pred += cum;
+            if (j <= accepted) {
+                const double hit = (j < accepted) ? 1.0 : 0.0;
+                cal_num[j] = 0.98 * cal_num[j] + hit;
+                cal_den[j] = 0.98 * cal_den[j] + rp;
+            }
+        }
+        if (nd > 0) {
+            cal_obs_acc  = 0.96 * cal_obs_acc  + (double)accepted;
+            cal_obs_pred = 0.96 * cal_obs_pred + step_pred;
+            if (cal_obs_pred > 4.0) {
+                // If actual < predicted, exponent > 1 discounts optimistic cum_p; if actual > predicted, exponent < 1
+                const double ratio = std::clamp(cal_obs_acc / std::max(0.25, cal_obs_pred), 0.35, 1.50);
+                const double target_exp = std::clamp(1.0 / ratio, 0.65, 2.20);
+                cal_eff = 0.85 * cal_eff + 0.15 * target_exp;
+            }
         }
     }
 
     int choose_nd(int max_nd, const float* raw_p) {
         max_nd = std::clamp(max_nd, 0, 5);
+        const int lo_k = std::clamp(k_min, 0, max_nd);
         double best_rate = -1.0;
-        int best_k = 0;
+        int best_k = lo_k;
         double cum_p = 1.0;
         double exp_toks = 1.0;
         for (int k = 0; k <= max_nd; k++) {
             if (k > 0) {
-                const double scale = std::clamp(cal_num[k - 1] / std::max(1e-6, cal_den[k - 1]), 0.40, 1.00);
-                const double pj = std::clamp((double)raw_p[k - 1] * scale, 0.0, 0.995);
-                cum_p *= pj;
-                exp_toks += cum_p;
+                if (mode == 2) {
+                    const double scale = std::clamp(cal_num[k - 1] / std::max(1e-6, cal_den[k - 1]), 0.55, 1.15);
+                    const double pj = std::clamp((double)raw_p[k - 1] * scale, 1e-4, 0.995);
+                    cum_p *= pj;
+                    exp_toks += std::pow(std::max(1e-6, cum_p), cal_eff);
+                } else {
+                    const double scale = std::clamp(cal_num[k - 1] / std::max(1e-6, cal_den[k - 1]), 0.40, 1.00);
+                    const double pj = std::clamp((double)raw_p[k - 1] * scale, 0.0, 0.995);
+                    cum_p *= pj;
+                    exp_toks += cum_p;
+                }
             }
+            if (k < lo_k) continue;
             const double t_ms = std::max(0.5, a + b * (double)(k + 1));
             const double rate = exp_toks / t_ms;
             if (rate > best_rate) {
@@ -259,7 +318,11 @@ struct XrayState {
         const char* sp = getenv("DSV4_STAMP_DUMP");
         if (sp && *sp) stamp_dump_path = sp;
         const char* dfo = getenv("DSV4_DF_OPT");
-        df_opt.enabled = (dfo && *dfo && atoi(dfo) != 0);
+        df_opt.mode = (dfo && *dfo) ? std::clamp(atoi(dfo), 0, 2) : 0;
+        df_opt.enabled = df_opt.mode > 0;
+        if (const char* km = getenv("DSV4_DF_KMIN"); km && *km) df_opt.k_min = std::clamp(atoi(km), 0, 5);
+        if (const char* fx = getenv("DSV4_DF_FIXED_MS"); fx && *fx) df_opt.a0 = std::clamp(atof(fx), 1.0, 200.0);
+        if (const char* rw = getenv("DSV4_DF_ROW_MS"); rw && *rw) df_opt.b0 = std::clamp(atof(rw), 0.5, 80.0);
         const char* jp = getenv("DSV4_XRAY_JSONL");
         std::string np = (jp && *jp) ? jp : "";
         if (np != jsonl_path) {

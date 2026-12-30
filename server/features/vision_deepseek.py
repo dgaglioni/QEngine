@@ -7,6 +7,7 @@ delimiters are learned vectors), so to the engine an image is one run of rows wi
 Weights: one file, vision.safetensors (0.97 GB): in $DSV4_VISION_DIR, else beside the GGUF set in ../vision or vision/ (tools/dsv4/get_vision.py fetches
 it). The blocks stay in pinned host memory, a card holds two of them at a time: about 0.7 GB of one card with everything."""
 import contextlib
+import gc
 import hashlib
 import json
 import math
@@ -87,7 +88,10 @@ class DeepseekVision(VisionEncoder):
         self.dt = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}.get(
             env_str("QE_VISION_DTYPE", def_dt).strip().lower(), torch.float32 if self.dev.type == "cpu" else torch.float16)
         self.cuda = self.stream = self.dev.type == "cuda"
-        self.ondemand, self.reserve, self.wfree = False, None, [None, None]
+        # P1-2.4 Lazy On-Demand CUDA Vision (QE_VISION_ONDEMAND=1 default on CUDA): 0 MiB VRAM resident at startup
+        # during text-only serving; allocates device buffers & inv_freq only during _encode_dev() and releases via empty_cache().
+        self.ondemand = self.cuda and bool(env_int("QE_VISION_ONDEMAND", 1))
+        self.reserve, self.wfree = None, [None, None]
         self.retry_s = float(env_int("QE_VISION_RETRY_S", 60))
         self.gate = contextlib.nullcontext
         self.cache, self.cache_bytes, self.cache_limit = {}, 0, env_int("QE_VISION_CACHE_MB", 512) << 20
@@ -110,18 +114,61 @@ class DeepseekVision(VisionEncoder):
         w = {k: (t if "norm" in k or k.startswith("image_") else t.to(self.dt)) for k, t in w.items()}
         pin = (lambda t: t.pin_memory()) if self.cuda else (lambda t: t)
         self.hw = [{k: pin(w.pop(k)) for k in [k for k in w if k.startswith(f"vision.blocks.{i}.")]} for i in range(DEPTH)]
-        self.marks = {k: w.pop("image_" + k).to(self.dev, torch.bfloat16) for k in ("start", "newline", "end")}
-        self.w = {k: t.to(self.dev) for k, t in w.items()}
-        self.inv_freq = 1. / 10000. ** (torch.arange(0, DIM // HEADS // 2, 2, dtype=torch.float32) / (DIM // HEADS // 2))
-        if self.cuda:   # the blocks (50 MB for two) come from pinned host memory one after the other, the rest (150 MB) stays on the card
-            self.copy_stream = torch.cuda.Stream(self.dev)
-            self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
-            for size in ((2950, 1180), (1290, 1290), (1180, 2950), (600, 600)):   # the largest number of patches (9,000) and other shapes
-                torch.isfinite(self.rows(*self.preprocess(Image.new("RGB", size)))).all()
-            torch.cuda.synchronize(self.dev)
+        marks_cpu = {k: w.pop("image_" + k).to(torch.bfloat16) for k in ("start", "newline", "end")}
+        self.inv_freq_cpu = 1. / 10000. ** (torch.arange(0, DIM // HEADS // 2, 2, dtype=torch.float32) / (DIM // HEADS // 2))
+        self.inv_freq = self.inv_freq_cpu
+        if self.cuda and self.ondemand:
+            self.marks_host = {k: pin(t) for k, t in marks_cpu.items()}
+            self.whost = {k: pin(t) for k, t in w.items()}
+            self.marks = None
+            self.w = None
+            self.wbuf = None
+            self.copy_stream = None
+        else:
+            self.marks_host = None
+            self.whost = None
+            self.marks = {k: t.to(self.dev) for k, t in marks_cpu.items()}
+            self.w = {k: t.to(self.dev) for k, t in w.items()}
+            if self.cuda:   # non-ondemand resident CUDA mode
+                self.copy_stream = torch.cuda.Stream(self.dev)
+                self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
+                for size in ((2950, 1180), (1290, 1290), (1180, 2950), (600, 600)):
+                    torch.isfinite(self.rows(*self.preprocess(Image.new("RGB", size)))).all()
+                torch.cuda.synchronize(self.dev)
 
-    # ---- device memory: what the largest image takes stays with torch from the start on, in front of the engine's plan. Taken and given back for every image it cost 1.3 s of 1.4:
-    # beside this engine (peer access, 150 GB of pinned memory) the driver needs that long for it
+    def _dev_alloc(self):
+        """Allocate transient CUDA buffers for one image encode (QE_VISION_ONDEMAND=1)."""
+        if self.copy_stream is None:
+            self.copy_stream = torch.cuda.Stream(self.dev)
+        self.wfree = [None, None]
+        self.marks = {k: t.to(self.dev, non_blocking=True) for k, t in self.marks_host.items()}
+        self.w = {k: t.to(self.dev, non_blocking=True) for k, t in self.whost.items()}
+        self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
+        self.inv_freq = self.inv_freq_cpu.to(self.dev)
+
+    def _dev_free(self):
+        """Release all transient CUDA buffers back to driver after an on-demand encode (0 MiB retained)."""
+        with contextlib.suppress(Exception):
+            torch.cuda.current_stream(self.dev).synchronize()
+        if self.copy_stream is not None:
+            with contextlib.suppress(Exception):
+                self.copy_stream.synchronize()
+        self.w = None
+        self.marks = None
+        self.wbuf = None
+        self.wfree = [None, None]
+        self.copy_stream = None
+        self.inv_freq = self.inv_freq_cpu
+        gc.collect()
+        with contextlib.suppress(Exception):
+            torch.cuda.synchronize(self.dev)
+        with contextlib.suppress(Exception):
+            if hasattr(torch._C, "_cuda_clearCublasWorkspaces"):
+                torch._C._cuda_clearCublasWorkspaces()
+        with contextlib.suppress(Exception):
+            torch.cuda.empty_cache()
+
+    # ---- device memory: resident mode keeps buffers upfront; ondemand mode (default on CUDA) borrows via reserve() and frees after encode
     def need_bytes(self, n):
         """of an image of n patches, for the room after a device error (what torch took: 274 / 444 / 534 / 588 MiB at 1.5K / 3.8K / 8.4K / 8.6K patches)"""
         return (300 << 20) + n * (40 << 10)
@@ -129,28 +176,45 @@ class DeepseekVision(VisionEncoder):
     def _release(self):
         """after a device error: this encoder's own streams only (the engine's kernels may wait for each other on this card)"""
         with self.gate():
+            if self.ondemand:
+                self._dev_free()
+                return
             for s in (lambda: torch.cuda.current_stream(self.dev), lambda: self.copy_stream):
                 with contextlib.suppress(Exception):
-                    s().synchronize()
+                    if s() is not None:
+                        s().synchronize()
             with contextlib.suppress(Exception):
                 torch.cuda.empty_cache()
 
     def _encode_dev(self, patches, grid):
-        with self.gate():
-            e = self.rows(patches, grid)
-            fin = torch.isfinite(e).all() if self.dt == torch.float16 else None   # (in the gate as every launch: a kernel's first one loads it)
-        if fin is not None and not bool(fin):
-            print("vision: a value beyond fp16 in the encoder, the image once more in bf16", flush=True)
-            kept = self.dt, self.hw, self.w, self.wbuf
-            to = lambda d: {k: t.to(torch.bfloat16) if t.dtype == torch.float16 else t for k, t in d.items()}   # noqa: E731
-            try:
-                with self.gate():
-                    self.dt, self.hw, self.w, self.wbuf = torch.bfloat16, [to(d) for d in kept[1]], to(kept[2]), [to(d) for d in kept[3]]
-                    e = self.rows(patches, grid)
-                e = e.cpu()
-            finally:
-                self.dt, self.hw, self.w, self.wbuf = kept
-        return e.cpu()
+        if self.ondemand:
+            if self.reserve is not None:
+                self.reserve(self.need_bytes(patches.shape[0]))
+            self._dev_alloc()
+        try:
+            with self.gate():
+                e = self.rows(patches, grid)
+                fin = torch.isfinite(e).all() if self.dt == torch.float16 else None
+            if fin is not None and not bool(fin):
+                print("vision: a value beyond fp16 in the encoder, the image once more in bf16", flush=True)
+                del e
+                kept = self.dt, self.hw, self.w, self.wbuf
+                to = lambda d: {k: t.to(torch.bfloat16) if t.dtype == torch.float16 else t for k, t in d.items()}   # noqa: E731
+                try:
+                    with self.gate():
+                        self.dt, self.hw, self.w, self.wbuf = torch.bfloat16, [to(d) for d in kept[1]], to(kept[2]), [to(d) for d in kept[3]]
+                        e = self.rows(patches, grid)
+                    out = e.cpu()
+                    del e
+                finally:
+                    self.dt, self.hw, self.w, self.wbuf = kept
+                return out
+            out = e.cpu()
+            del e
+            return out
+        finally:
+            if self.ondemand:
+                self._dev_free()
 
     # ---- pixels
     def preprocess(self, img):

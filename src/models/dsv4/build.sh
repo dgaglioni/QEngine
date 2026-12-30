@@ -15,11 +15,15 @@ OUT=$(cd "$OUT" && pwd)
 CXX=${CXX:-$(command -v g++-15 || command -v g++)}
 GV=$($CXX -dumpversion | cut -d. -f1)
 [ "${GV:-0}" -ge 13 ] || { echo "build.sh: $CXX is GCC $GV; the DSV4 CPU kernels need GCC >= 13"; exit 1; }
-NVCC=$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)
+if [ -n "${CU:-}" ] && [ -x "${CU}/bin/nvcc" ]; then
+  NVCC="${CU}/bin/nvcc"
+else
+  NVCC=$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)
+fi
 GEN=""
 command -v ninja > /dev/null && GEN="-G Ninja"
-ARCHS="${CUDA_ARCH:-80;86;89;90}"
-TUNE="${QE_CPU_TUNE:-generic}"
+ARCHS="${CUDA_ARCH:-${ARCHS:-80;86;89;90;120}}"
+TUNE="${QE_CPU_TUNE:-${CPU_TUNE:-generic}}"
 cmake -S "$ROOT" -B "$OUT" $GEN -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$CXX" \
       -DCMAKE_CUDA_HOST_COMPILER="$CXX" -DCMAKE_CUDA_COMPILER="$NVCC" \
       -DCMAKE_CUDA_ARCHITECTURES="$ARCHS" -DQE_DSV4_CUDA_ARCHS="$ARCHS" -DQE_CPU_TUNE="$TUNE"

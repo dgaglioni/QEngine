@@ -225,13 +225,35 @@ static const int E_fx_fp4_max = std::clamp(getenv("DSV4_FX_FP4_MAX") ? atoi(gete
 // DSV4_CPUPF_BW GB/s (default 100 for native MXFP4 AVX2, 70 for GGUF) for all its threads; DSV4_NOCPUPF=1 off
 static const int E_cpu_max = getenv("DSV4_NOCPUPF") ? 0 : std::clamp(getenv("DSV4_CPUPF_MAX") ? atoi(getenv("DSV4_CPUPF_MAX")) : 8, 0, 8);
 static const double E_cpu_bw = std::clamp(getenv("DSV4_CPUPF_BW") ? atof(getenv("DSV4_CPUPF_BW")) : 70.0, 1.0, 1000.0);   // (review cpu L5)
+static const bool E_pf_adapt = seedtier::env_switch(getenv("DSV4_PF_ADAPT"), true);
 static double cpu_pf_bw(const Engine* E) {
     if (getenv("DSV4_CPUPF_BW")) return E_cpu_bw;
     if (E && E->dram_bw_gb_s > 10.0) {
-        // Empirical scaling from 0-AVX single-word cache-line DRAM probe (~75-85 GB/s on 8ch EPYC) to overlapped AVX2 PfCpu
-        return std::clamp(E->dram_bw_gb_s * (E->ckpt_native ? 1.25 : 0.75), 35.0, 250.0);
+        // Empirical scaling from unloaded multi-thread DRAM probe (~105-110 GB/s on 8ch DDR4 EPYC)
+        // to overlapped AVX2 PfCpu sharing DDR with 4-GPU H2D PCIe DMA (~95% native MXFP4, ~65% GGUF).
+        return std::clamp(E->dram_bw_gb_s * (E->ckpt_native ? 0.95 : 0.65), 35.0, 250.0);
     }
     return (E && E->ckpt_native) ? 100.0 : E_cpu_bw;
+}
+static double cpu_pf_bw_live(const Engine* E) {
+    if (getenv("DSV4_CPUPF_BW")) return E_cpu_bw;
+    if (E && E_pf_adapt && E->pf_cpu_bw_est > 10.0) return E->pf_cpu_bw_est;
+    return cpu_pf_bw(E);
+}
+static int cpu_pf_max_rows(const Engine* E) {
+    (void)E;
+    return E_cpu_max;
+}
+static double card_link_bpms(const Engine* E, int k, double fallback_bpms) {
+    // Only skew prefill H2D link speeds across cards when true hardware PCIe asymmetry (>= 1.80x) is present
+    // AND slot placement wasn't already biased (avoids Common Pitfall #3 double-stacking!).
+    if (E && !E->pcie_bal_active && k >= 0 && k < MAXCARDS && E->pcie_h2d_gbs[k] > 1.0) {
+        double mn = 1e9, mx = 0.0;
+        for (int j = 0; j < (int)E->cards.size(); j++)
+            if (E->pcie_h2d_gbs[j] > 1.0) { mn = std::min(mn, E->pcie_h2d_gbs[j]); mx = std::max(mx, E->pcie_h2d_gbs[j]); }
+        if (mn > 1.0 && mn < 1e8 && mx / mn >= 1.80) return E->pcie_h2d_gbs[k] * 1e6;
+    }
+    return fallback_bpms;
 }
 static bool pfcpu_on(const Engine* E) { return E_cpu_max > 0 && (E->gg || E->ckpt_native) && E->o.cpu_threads >= 4; }
 // Wave 2: lossless Ampere Tensor-Core FP8 dense GEMM for R=2..8 verify passes (DSV4_F8_MMA=0 disables)

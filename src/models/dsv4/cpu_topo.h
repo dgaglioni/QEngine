@@ -695,4 +695,74 @@ inline double probe_dram_bw_sweep(const CpuCoreMap& map, int* best_nt_out = null
     return peak_bw;
 }
 
+// P1-2.3 0-AVX RAII DRAM contention generator (mirrors GLM-5.3 DramLoadGuard):
+// Streams cache lines across lane_cpus from a 256 MiB NUMA-interleaved buffer while GPU PCIe H2D
+// and P2P-vs-Host decode-ring probes run, ensuring startup probes reflect real DDR4-contended decode/prefill.
+struct DramLoadGuard {
+    void* buf = nullptr;
+    size_t sz = 0;
+    std::atomic<bool> run{false};
+    std::atomic<int> ready{0};
+    std::atomic<uint64_t> bytes_read{0};
+    std::atomic<uint64_t> sink{0};
+    std::vector<std::thread> th;
+
+    DramLoadGuard(const std::vector<int>& load_cpus, bool enable = true) {
+        if (!enable || load_cpus.empty()) return;
+        const int nlth = std::min<int>((int)load_cpus.size(), 32);
+        sz = (size_t)256ULL << 20;
+        if (posix_memalign(&buf, 2u << 20, sz) != 0 || !buf) { buf = nullptr; sz = 0; return; }
+#ifdef MADV_HUGEPAGE
+        madvise(buf, sz, MADV_HUGEPAGE);
+#endif
+        numa_interleave_range(buf, sz);
+        const bool do_pin = !(getenv("DSV4_CPU_NOPIN") && atoi(getenv("DSV4_CPU_NOPIN")) != 0);
+        run.store(true, std::memory_order_release);
+        th.reserve(nlth);
+        for (int t = 0; t < nlth; t++) {
+            const int cpu = load_cpus[t];
+            th.emplace_back([this, t, nlth, cpu, do_pin] {
+                if (do_pin && cpu >= 0) {
+                    cpu_set_t cs;
+                    CPU_ZERO(&cs);
+                    CPU_SET(cpu, &cs);
+                    pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+                }
+                const size_t o0 = ((sz * (size_t)t) / (size_t)nlth) & ~(size_t)511;
+                const size_t o1 = (t + 1 == nlth) ? sz : (((sz * (size_t)(t + 1)) / (size_t)nlth) & ~(size_t)511);
+                uint8_t* p = static_cast<uint8_t*>(buf) + o0;
+                const size_t len = o1 > o0 ? (o1 - o0) : 0;
+                for (size_t o = 0; o < len; o += 4096) p[o] = (uint8_t)(1 + (t & 7));
+                ready.fetch_add(1, std::memory_order_release);
+                const uint64_t* q = reinterpret_cast<const uint64_t*>(p);
+                const size_t nw = len / 8;
+                uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                while (run.load(std::memory_order_relaxed)) {
+                    for (size_t i = 0; i + 32 <= nw && run.load(std::memory_order_relaxed); i += 32) {
+                        a0 += q[i]; a1 += q[i + 8]; a2 += q[i + 16]; a3 += q[i + 24];
+                    }
+                    bytes_read.fetch_add((uint64_t)len, std::memory_order_relaxed);
+                }
+                asm volatile("" : "+r"(a0), "+r"(a1), "+r"(a2), "+r"(a3) :: "memory");
+                sink.fetch_xor((a0 ^ a1) ^ (a2 ^ a3), std::memory_order_relaxed);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < nlth) std::this_thread::yield();
+    }
+
+    void stop() {
+        if (!buf) return;
+        run.store(false, std::memory_order_release);
+        for (auto& t : th) if (t.joinable()) t.join();
+        th.clear();
+        free(buf);
+        buf = nullptr;
+        sz = 0;
+    }
+
+    ~DramLoadGuard() { stop(); }
+    DramLoadGuard(const DramLoadGuard&) = delete;
+    DramLoadGuard& operator=(const DramLoadGuard&) = delete;
+};
+
 }  // namespace dsv4

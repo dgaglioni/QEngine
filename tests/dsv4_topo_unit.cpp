@@ -135,5 +135,17 @@ int main() {
     double bw = probe_dram_bw_sweep(live, &best_nt, &sweep_rep);
     assert(bw > 5.0 && best_nt >= 1 && best_nt <= (int)live.lane_cpus.size());
     printf("PASS 8: LIVE DRAM BW SWEEP: %s (bw=%.1f GB/s best_nt=%d)\n", sweep_rep.c_str(), bw, best_nt);
+
+    // 9. P1-2.3 0-AVX RAII DramLoadGuard contention generator
+    {
+        uint64_t bytes = 0;
+        {
+            DramLoadGuard dg(live.lane_cpus, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            bytes = dg.bytes_read.load(std::memory_order_relaxed);
+        }
+        assert(bytes >= (64ULL << 20));
+        printf("PASS 9: DramLoadGuard streamed %.2f GB in 30 ms and stopped cleanly\n", (double)bytes / 1e9);
+    }
     return 0;
 }

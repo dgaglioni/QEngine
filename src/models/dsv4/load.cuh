@@ -238,6 +238,180 @@ static std::string xcheck_cards(const std::vector<int>& dev, bool peer, bool hos
     cudaGetLastError();
     return bad;
 }
+// P1-2.3 Loaded Startup Probes under DramLoadGuard (0-AVX DDR4 contention):
+//   1. Simultaneous multi-GPU pinned H2D PCIe BW per card -> E->pcie_h2d_gbs[k] (feeds moe_prefill & DSV4_PCIE_BAL)
+//   2. Loaded P2P-vs-Host decode LL12 ring benchmark (when NC >= 4 && peer && DSV4_XRING=auto|unset)
+static void probe_pcie_and_xring(Engine* E, const std::vector<int>& dev, bool peer, bool auto_xring) {
+    const int nc = (int)dev.size();
+    if (nc <= 0) return;
+    const bool use_load = !(getenv("DSV4_NOLOADPROBE") && atoi(getenv("DSV4_NOLOADPROBE")) != 0);
+    CpuCoreMap pmap = build_cpu_core_map(E->o.cpu_threads, 1);
+    DramLoadGuard dload(pmap.lane_cpus, use_load);
+
+    // 1. Simultaneous multi-GPU pinned H2D PCIe bandwidth probe (32 MiB x 4 rounds; H2D-only -> zero full-duplex PCI SERR risk)
+    constexpr size_t H2D_B = 32ULL << 20;
+    constexpr int H2D_R = 4;
+    std::vector<uint8_t*> hbuf(nc, nullptr), dbuf(nc, nullptr);
+    std::vector<cudaStream_t> st(nc, nullptr);
+    std::vector<cudaEvent_t> e0(nc, nullptr), e1(nc, nullptr);
+    bool h2d_ok = true;
+    for (int k = 0; k < nc && h2d_ok; k++) {
+        if (cudaSetDevice(dev[k]) != cudaSuccess ||
+            cudaHostAlloc((void**)&hbuf[k], H2D_B, cudaHostAllocPortable) != cudaSuccess ||
+            cudaMalloc(&dbuf[k], H2D_B) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&st[k], cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreate(&e0[k]) != cudaSuccess || cudaEventCreate(&e1[k]) != cudaSuccess) {
+            h2d_ok = false;
+            cudaGetLastError();
+        } else {
+            memset(hbuf[k], 0x3c + k, H2D_B);
+        }
+    }
+    if (h2d_ok) {
+        std::vector<std::vector<float>> ms_all(nc);
+        for (int r = -1; r < H2D_R; r++) {
+            for (int k = 0; k < nc; k++) {
+                cudaSetDevice(dev[k]);
+                if (r >= 0) cudaEventRecord(e0[k], st[k]);
+                cudaMemcpyAsync(dbuf[k], hbuf[k], H2D_B, cudaMemcpyHostToDevice, st[k]);
+                if (r >= 0) cudaEventRecord(e1[k], st[k]);
+            }
+            for (int k = 0; k < nc; k++) {
+                cudaSetDevice(dev[k]);
+                cudaStreamSynchronize(st[k]);
+                if (r >= 0) {
+                    float ms = 0.f;
+                    cudaEventElapsedTime(&ms, e0[k], e1[k]);
+                    if (ms > 0.01f) ms_all[k].push_back(ms);
+                }
+            }
+        }
+        for (int k = 0; k < nc; k++) {
+            if (!ms_all[k].empty()) {
+                std::sort(ms_all[k].begin(), ms_all[k].end());
+                const float med = ms_all[k][ms_all[k].size() / 2];
+                E->pcie_h2d_gbs[k] = std::clamp(((double)H2D_B / 1e9) / ((double)med / 1e3), 2.0, 128.0);
+            }
+        }
+    }
+    for (int k = 0; k < nc; k++) {
+        cudaSetDevice(dev[k]);
+        if (e0[k]) cudaEventDestroy(e0[k]);
+        if (e1[k]) cudaEventDestroy(e1[k]);
+        if (st[k]) cudaStreamDestroy(st[k]);
+        if (dbuf[k]) cudaFree(dbuf[k]);
+        if (hbuf[k]) cudaFreeHost(hbuf[k]);
+    }
+    cudaGetLastError();
+
+    // 2. Loaded P2P-vs-Host decode ring benchmark (4+ cards with peer mesh, not two-ranks-on-one-card)
+    double p2p_us = -1.0, host_us = -1.0;
+    if (auto_xring && nc >= 4 && peer && !g_xgate) {
+        constexpr int W = 512, WT = 3 * W, NW = 4, NR = 24, NS = NW + NR;   // 8 KB/pair LL12 payload, dedicated slot/round (0 race!)
+        const size_t wb = (size_t)W * 16;
+        uint4* hb = nullptr;
+        std::vector<uint32_t*> src(nc, nullptr), dst(nc, nullptr);
+        std::vector<uint8_t*> rx(nc, nullptr);
+        std::vector<cudaStream_t> xs(nc, nullptr);
+        bool xok = (cudaHostAlloc((void**)&hb, wb * nc * NS, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess);
+        if (xok) memset(hb, 0, wb * nc * NS);
+        for (int k = 0; k < nc && xok; k++) {
+            if (cudaSetDevice(dev[k]) != cudaSuccess ||
+                cudaMalloc(&src[k], (size_t)WT * 4) != cudaSuccess ||
+                cudaMalloc(&dst[k], (size_t)WT * 4 * nc) != cudaSuccess ||
+                cudaMalloc(&rx[k], wb * nc * NS) != cudaSuccess ||
+                cudaStreamCreateWithFlags(&xs[k], cudaStreamNonBlocking) != cudaSuccess) {
+                xok = false;
+                cudaGetLastError();
+            } else {
+                cudaMemsetAsync(src[k], 1, (size_t)WT * 4, xs[k]);
+                cudaMemsetAsync(rx[k], 0, wb * nc * NS, xs[k]);
+            }
+        }
+        auto seg = [&](void* p) {
+            XSeg s{};
+            s.p[0] = (uint32_t*)p;
+            s.ld[0] = s.w[0] = WT;
+            s.rmask[0] = -1;
+            s.nr[0] = 1;
+            s.nseg = 1;
+            s.wpr = W;
+            s.tot = WT;
+            return s;
+        };
+        auto bench_ring = [&](bool use_host, unsigned tag0) -> double {
+            auto run_rounds = [&](int r0, int r1) {
+                for (int r = r0; r < r1; r++) {
+                    const unsigned tag = tag0 + (unsigned)r;
+                    const size_t hslot = (size_t)r * (size_t)nc * (size_t)W;
+                    const size_t rslot = (size_t)r * (size_t)nc * wb;
+                    for (int k = 0; k < nc; k++) {
+                        cudaSetDevice(dev[k]);
+                        XDst d{};
+                        if (use_host) {
+                            d.p[d.n++] = hb + hslot + (size_t)k * W;
+                        } else {
+                            for (int j = 0; j < nc; j++)
+                                if (j != k) d.p[d.n++] = (uint4*)(rx[j] + rslot + (size_t)k * wb);
+                        }
+                        k_xpush_n<<<W / 128, 128, 0, xs[k]>>>(seg(src[k]), 1, d, tag);
+                    }
+                    for (int j = 0; j < nc; j++) {
+                        cudaSetDevice(dev[j]);
+                        XSrcs x{};
+                        for (int k = 0; k < nc; k++)
+                            if (k != j) {
+                                x.m[x.n].g = seg(dst[j] + (size_t)k * WT);
+                                x.m[x.n].src = use_host ? (hb + hslot + (size_t)k * W) : (uint4*)(rx[j] + rslot + (size_t)k * wb);
+                                x.m[x.n].b0 = x.n * (W / 128);
+                                x.n++;
+                            }
+                        k_xpull_n<<<x.n * (W / 128), 128, 0, xs[j]>>>(x, 1, tag);
+                    }
+                }
+            };
+            run_rounds(0, NW);
+            for (int k = 0; k < nc; k++) { cudaSetDevice(dev[k]); cudaStreamSynchronize(xs[k]); }
+            const auto t0 = clk::now();
+            run_rounds(NW, NS);
+            for (int k = 0; k < nc; k++) { cudaSetDevice(dev[k]); cudaStreamSynchronize(xs[k]); }
+            return ms_since(t0) * 1000.0 / (double)NR;
+        };
+        if (xok) {
+            p2p_us = bench_ring(false, 0x6b000001u);
+            host_us = bench_ring(true, 0x6c000001u);
+            // Only auto-switch to pinned-host decode rings when P2P is genuinely pathological (>2x slower even under loaded DDR4);
+            // on healthy PCIe Gen4 P2P, VRAM rings keep all 80 inter-GPU barriers off DDR4 so the CPU lane owns 100% of host RAM BW!
+            if (host_us > 1.0 && p2p_us > 1.0 && host_us < p2p_us * 0.50) {
+                E->xring_host = true;
+            }
+        }
+        for (int k = 0; k < nc; k++) {
+            cudaSetDevice(dev[k]);
+            if (xs[k]) cudaStreamDestroy(xs[k]);
+            if (src[k]) cudaFree(src[k]);
+            if (dst[k]) cudaFree(dst[k]);
+            if (rx[k]) cudaFree(rx[k]);
+        }
+        if (hb) cudaFreeHost(hb);
+        cudaGetLastError();
+    }
+    dload.stop();
+
+    std::string h2d_s;
+    for (int k = 0; k < nc; k++) {
+        char b[32];
+        snprintf(b, sizeof b, "%s%.1f", k ? "/" : "", E->pcie_h2d_gbs[k]);
+        h2d_s += b;
+    }
+    if (p2p_us > 0.0 && host_us > 0.0) {
+        logf_("loaded probes (%s): concurrent H2D [%s] GB/s; decode ring p2p=%.1f us vs host=%.1f us -> %s\n",
+              use_load ? "DramLoadGuard" : "idle", h2d_s.c_str(), p2p_us, host_us,
+              E->xring_host ? "host (DSV4_XRING=auto)" : "vram P2P (DSV4_XRING=auto)");
+    } else if (h2d_ok) {
+        logf_("loaded probes (%s): concurrent H2D [%s] GB/s\n", use_load ? "DramLoadGuard" : "idle", h2d_s.c_str());
+    }
+}
 Engine* create(const Options& opt) {
     auto t0 = clk::now();
     const std::vector<int> devs = pick_cards(opt);
@@ -444,23 +618,27 @@ Engine* create(const Options& opt) {
         const auto tx = clk::now();
         logf_("%d cards (DSV4_NC): testing the exchange between all pairs\n", NC);
         bool peer = all_can_peer && !p2p_fail;
-        if (xr && *xr && peer) {
-            if (strcmp(xr, "host") && strcmp(xr, "vram")) logf_("warning: DSV4_XRING=%s ignored (host or vram)\n", xr);
+        bool auto_xring = (!xr || !*xr || !strcmp(xr, "auto"));
+        if (xr && *xr && peer && strcmp(xr, "auto")) {
+            if (strcmp(xr, "host") && strcmp(xr, "vram")) logf_("warning: DSV4_XRING=%s ignored (auto, host or vram)\n", xr);
             else E->xring_host = !strcmp(xr, "host");
-        } else if (xr && *xr) logf_("warning: DSV4_XRING ignored: without peer access the decode rings are in host memory\n");
-        bool host = !peer || E->xring_host;
+        } else if (xr && *xr && !peer && strcmp(xr, "auto"))
+            logf_("warning: DSV4_XRING ignored: without peer access the decode rings are in host memory\n");
+        bool host = !peer || E->xring_host || auto_xring;
         std::string why = xcheck_cards(devs, peer, host);
         if (!why.empty() && peer && !getenv("DSV4_NOHOSTX")) {
             logf_("warning: %d-card P2P integrity check failed (%s) -> rolling back P2P to host-memory collectives\n", NC, why.c_str());
             rollback_peer();
             peer = false;
             E->xring_host = false;
+            auto_xring = false;
             host = true;
             why = xcheck_cards(devs, false, true);
         }
         if (!why.empty()) throw CardsRefused("DSV4_NC=" + std::to_string(NC) + " refused: " + why);
         logf_("%d cards (DSV4_NC): exchange test passed between all %d pairs (%s, %.0f ms)\n", NC, NC * (NC - 1) / 2,
               peer ? (host ? "peer access and host memory" : "peer access") : "host memory", ms_since(tx));
+        probe_pcie_and_xring(E, devs, peer, auto_xring);
         if (E->xring_host && !getenv("DSV4_NOLLGATE")) {
             const int one = 1;   // one poller per block on host words, as without P2P
             for (auto& c : E->cards) {
@@ -468,7 +646,9 @@ Engine* create(const Options& opt) {
                 DCK(cudaMemcpyToSymbol(c_llgate, &one, sizeof one));
             }
         }
-        if (E->xring_host) logf_("decode exchange rings in pinned host memory (DSV4_XRING=host)\n");
+        if (E->xring_host) logf_("decode exchange rings in pinned host memory (DSV4_XRING=%s)\n", auto_xring ? "auto" : "host");
+    } else if (NC >= 2) {
+        probe_pcie_and_xring(E, devs, all_can_peer && !p2p_fail, false);
     }
     if (o.asplit) {   // R8: the attention split needs direct stores between every pair of cards
         E->asplit = all_can_peer && !p2p_fail;

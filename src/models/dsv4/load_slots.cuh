@@ -113,6 +113,29 @@
                       must, must - nsum);
             std::vector<std::vector<float>> load(NL, std::vector<float>(NC, 0.f));
             for (int l = 0; l < NL; l++) load[l][E->L[l].card] = 1.88f / TOPK;   // shared expert (35 MB FP8) on the owner
+            // P1-2.3 DSV4_PCIE_BAL=1 (default ON): only engage on genuine hardware link asymmetry (max/min >= 1.80x,
+            // e.g. x16 + x4 or Gen4 + Gen3; avoids starving shared-NBIO Gen4 x16 cards or double-stacking per Pitfall #3).
+            std::vector<float> pcie_scale(NC, 1.0f);
+            const bool pcie_bal = seedtier::env_switch(getenv("DSV4_PCIE_BAL"), true);
+            const double pcie_thresh = getenv("DSV4_PCIE_BAL_THRESH") ? std::max(1.10, atof(getenv("DSV4_PCIE_BAL_THRESH"))) : 1.80;
+            if (pcie_bal && NC >= 2) {
+                double mn = 1e9, mx = 0.0, sm = 0.0;
+                for (int k = 0; k < NC; k++) {
+                    if (E->pcie_h2d_gbs[k] > 1.0) {
+                        mn = std::min(mn, E->pcie_h2d_gbs[k]);
+                        mx = std::max(mx, E->pcie_h2d_gbs[k]);
+                        sm += E->pcie_h2d_gbs[k];
+                    }
+                }
+                if (mn > 1.0 && mn < 1e8 && mx / mn >= pcie_thresh) {
+                    const double mean_bw = sm / (double)NC;
+                    E->pcie_bal_active = true;
+                    for (int k = 0; k < NC; k++)
+                        pcie_scale[k] = (float)std::pow(std::max(1.0, E->pcie_h2d_gbs[k]) / mean_bw, 0.25);
+                    logf_("asymmetric PCIe H2D detected (ratio %.2fx >= %.2f): DSV4_PCIE_BAL biasing resident slots toward slower PCIe cards\n",
+                          mx / mn, pcie_thresh);
+                }
+            }
             std::vector<int> used(NC, 0);
             int nmoved = 0, nbad = 0, mv_l = -1, mv_e = -1, mv_k = -1;
             for (int i = 0; i < ns; i++) {
@@ -125,8 +148,10 @@
                     else if (pk2 >= 0 && nmoved++ == 0) { mv_l = l; mv_e = e; mv_k = pk2; }
                     for (int k = 0; k < NC; k++) {
                         if (used[k] >= cap[k]) continue;
-                        if (b < 0 || load[l][k] < load[l][b] - 1e-9f ||
-                            (fabsf(load[l][k] - load[l][b]) <= 1e-9f && cap[k] - used[k] > cap[b] - used[b]))
+                        const float lk = load[l][k] * pcie_scale[k];
+                        const float lb = (b >= 0) ? (load[l][b] * pcie_scale[b]) : 1e30f;
+                        if (b < 0 || lk < lb - 1e-9f ||
+                            (fabsf(lk - lb) <= 1e-9f && cap[k] - used[k] > cap[b] - used[b]))
                             b = k;
                     }
                 }

@@ -32,9 +32,9 @@ set(CMAKE_CUDA_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CUDA_ARCHITECTURES OFF)
 
-# Multi-arch CUDA SASS + PTX (Generalization §1): default covers Ampere/Ada/Hopper (80;86;89;90) + PTX on last arch;
+# Multi-arch CUDA SASS + PTX (Generalization §1): default covers Ampere/Ada/Hopper/Blackwell (80;86;89;90;120) + PTX on last arch;
 # NO --use_fast_math (IEEE exp/div required for lossless DeepSeek-V4.1 numerics).
-set(QE_DSV4_CUDA_ARCHS "80;86;89;90" CACHE STRING "CUDA SASS targets for DSV4 (PTX emitted on last arch)")
+set(QE_DSV4_CUDA_ARCHS "80;86;89;90;120" CACHE STRING "CUDA SASS targets for DSV4 (PTX emitted on last arch)")
 set(QE_CPU_TUNE "generic" CACHE STRING "Portable -mtune for baseline DSV4 host objects (never -march=native)")
 set(QE_DSV4_GENCODE)
 list(LENGTH QE_DSV4_CUDA_ARCHS _n_archs)

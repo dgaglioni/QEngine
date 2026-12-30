@@ -236,6 +236,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     const bool pd = E->o.pdist && E->asplit && NC >= (E_pd2 ? 2 : 3);
     static const bool pdchk = getenv("DSV4_PDCHK") != nullptr;   // check: the owner computes all, remote results compared
     std::vector<int> asg(order.size(), W.card);
+    double gpu_plan_ms = 0.0;
     if (pd && E_lb_off) {
         std::vector<double> ld(NC, 0.0);
         for (size_t oi = 0; oi < order.size(); oi++) {
@@ -267,22 +268,24 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             mov[oi] = 1;
         }
         // [dsv4-pf2-cpu] the CPU workers' finish times (ms; start after the xq D2H); one expert per worker (review cpu M1)
+        const double pf_cbw = cpu_pf_bw_live(E);
+        const int pf_cmax = cpu_pf_max_rows(E);
         std::vector<double> cpl(cpu_l ? std::max(1, E->pfcpu.threads()) : 0, 1.0);
         for (size_t oi = 0; oi < order.size(); oi++) {
             if (!mov[oi]) continue;
             const int e = order[oi], m = cnt[e];
-            const double tl = (double)expert_bytes((XFmt)W.hfmt[e]) / IlvModel::LBW, tc = IlvModel::cost(m, (XFmt)W.hfmt[e]);
+            const double xb_e = (double)expert_bytes((XFmt)W.hfmt[e]), tc = IlvModel::cost(m, (XFmt)W.hfmt[e]);
             int b = 0;
             double fb = 1e30;
             for (int k = 0; k < NC; k++) {
+                const double tl = xb_e / card_link_bpms(E, k, IlvModel::LBW);
                 const double f = std::max(lk[k] + tl, cp[k] + tc);
                 if (f < fb - 1e-9) { fb = f; b = k; }
             }
-            if (cpu_l && m <= E_cpu_max && W.hx[e] && PfCpu::fmt_ok(W.hfmt[e])) {
-                // per worker: the aggregate rate / threads (microbench: m <= 2 ~95, 4 ~80, 8 ~55-60 GB/s at 23 threads;
-                // DSV4_CPUPF_BW absorbs the DRAM shared with the links: review cpu M2)
-                const double tcpu = (double)expert_bytes((XFmt)W.hfmt[e]) * (double)cpl.size() /
-                                    (cpu_pf_bw(E) * 1e6 * (m <= 2 ? 1.0 : m <= 4 ? 0.88 : 0.66));
+            if (cpu_l && m <= pf_cmax && W.hx[e] && PfCpu::fmt_ok(W.hfmt[e])) {
+                // per worker: the aggregate rate / threads (closed-loop calibrated via DSV4_PF_ADAPT=1)
+                const double tcpu = xb_e * (double)cpl.size() /
+                                    (pf_cbw * 1e6 * (m <= 2 ? 1.0 : m <= 4 ? 0.88 : m <= 8 ? 0.66 : 0.48));
                 auto it = std::min_element(cpl.begin(), cpl.end());
                 if (*it + tcpu < fb - 1e-9) {
                     asg[oi] = NC;
@@ -291,9 +294,11 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 }
             }
             asg[oi] = b;
-            lk[b] += tl;
+            lk[b] += xb_e / card_link_bpms(E, b, IlvModel::LBW);
             cp[b] += tc;
         }
+        gpu_plan_ms = 0.0;
+        for (int k = 0; k < NC; k++) gpu_plan_ms = std::max(gpu_plan_ms, std::max(lk[k], cp[k]));
     }
     // [dsv4-pf3-pfx] the CPU set above is the lb model's as before; the GPU experts are placed again with the prefetched
     // ones on their slot's card (no link time), the others by the same rule (seeded ones stay on the owner)
@@ -321,15 +326,16 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         }
         for (int oi : mv) {
             const int e = order[oi], m = cnt[e];
-            const double tl = (double)expert_bytes((XFmt)W.hfmt[e]) / IlvModel::LBW, tc = IlvModel::cost(m, (XFmt)W.hfmt[e]);
+            const double xb_e = (double)expert_bytes((XFmt)W.hfmt[e]), tc = IlvModel::cost(m, (XFmt)W.hfmt[e]);
             int b = 0;
             double fb = 1e30;
             for (int k = 0; k < NC; k++) {
+                const double tl = xb_e / card_link_bpms(E, k, IlvModel::LBW);
                 const double f = std::max(lk[k] + tl, cp[k] + tc);
                 if (f < fb - 1e-9) { fb = f; b = k; }
             }
             asg[oi] = b;
-            lk[b] += tl;
+            lk[b] += xb_e / card_link_bpms(E, b, IlvModel::LBW);
             cp[b] += tc;
         }
         if (E_pfx_log) {
@@ -1330,16 +1336,39 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         if (g_st_log) logf_("seedtier layer %d n %d: %zu seeds copied (%d evictions)\n", l, n, tpairs.size() - nmiss, nev);
     }
     if (xqh && !xq_pull) DCK(cudaStreamWaitEvent(st, c.ev_xqd, 0));   // [dsv4-pf8-xqh] the pushes read opk before anything reuses it
-    if (!cjobs.empty()) {   // [dsv4-pf2-cpu]
+    if (!cjobs.empty()) {   // [dsv4-pf2-cpu] + P1-2.2 closed-loop adaptive pfcpu calibration (DSV4_PF_ADAPT=1)
+        const auto t_cwait = clk::now();
         E->pfcpu.wait_all();
+        const double cpu_wait_ms = ms_since(t_cwait);
         cpu_join.p = nullptr;
         DCK(cudaEventRecord(c.ev_cy, st));
         E->cy_last = c.ev_cy;
+        size_t rows = 0, by = 0;
+        double eff_by = 0.0;
+        for (const auto& J : cjobs) {
+            const size_t eb = expert_bytes((XFmt)J.fmt);
+            const double m_eff = (J.m <= 2 ? 1.0 : J.m <= 4 ? 0.88 : J.m <= 8 ? 0.66 : 0.48);
+            rows += J.m;
+            by += eb;
+            eff_by += (double)eb / m_eff;
+        }
+        if (E_pf_adapt && n >= 2048 && cjobs.size() >= 8 && E->pfcpu.busy_ms > 1.0 && eff_by > 0.0) {
+            const double base_bw = cpu_pf_bw(E);
+            if (E->pf_cpu_bw_est <= 10.0) E->pf_cpu_bw_est = base_bw;
+            // Normalize observed bytes by the planner's m-efficiency factor so obs_bw is in identical units to pf_cbw
+            const double obs_bw = std::clamp((eff_by / 1e9) / (E->pfcpu.busy_ms / 1e3), 20.0, 260.0);
+            const double lo_bw = std::max(20.0, base_bw * 0.70);
+            const double hi_bw = std::min(250.0, base_bw * 1.35);
+            if (gpu_plan_ms > 2.0 && E->pfcpu.busy_ms > 1.10 * gpu_plan_ms && cpu_wait_ms > 0.5) {
+                // CPU genuinely stalled GPU prefill: step down gently so CPU stops bottlenecking
+                E->pf_cpu_bw_est = std::clamp(std::min(E->pf_cpu_bw_est * 0.90, obs_bw * 0.95), 20.0, hi_bw);
+            } else {
+                E->pf_cpu_bw_est = std::clamp(0.85 * E->pf_cpu_bw_est + 0.15 * obs_bw, lo_bw, hi_bw);
+            }
+        }
         if (pf) {
-            size_t rows = 0, by = 0;
-            for (const auto& J : cjobs) { rows += J.m; by += expert_bytes((XFmt)J.fmt); }
-            logf_("pfcpu layer %d: %zu experts, %zu rows, %.2f GB, CPU busy %.1f ms, done %.1f ms after the start\n", l, cjobs.size(),
-                  rows, by / 1e9, E->pfcpu.busy_ms, ms_since(cpu_t0));
+            logf_("pfcpu layer %d: %zu experts, %zu rows, %.2f GB, CPU busy %.1f ms (wait %.1f ms, gpu_plan %.1f ms, est %.0f GB/s), done %.1f ms\n",
+                  l, cjobs.size(), rows, by / 1e9, E->pfcpu.busy_ms, cpu_wait_ms, gpu_plan_ms, cpu_pf_bw_live(E), ms_since(cpu_t0));
         }
     }
     if (E->pfx_l == l) {   // [dsv4-pf3-pfx] unused slots (mispredicted, CPU, seeded, sent back): their copy done before

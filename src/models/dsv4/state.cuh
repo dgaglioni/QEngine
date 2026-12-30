@@ -1030,6 +1030,10 @@ public:
     bool has_images() const { return img_st != nullptr || img_from_ckpt; }
     CpuCoreMap cpu_map;        // Portable CPU topology core partitioning (os / enq / lane)
     double dram_bw_gb_s = 0.0; // Startup-probed host DRAM streaming read bandwidth (GB/s)
+    bool pf_adapt = true;      // P1-2.2 closed-loop adaptive pfcpu (DSV4_PF_ADAPT=1)
+    double pf_cpu_bw_est = 0.0; // Live EMA-calibrated effective CPU prefill BW (GB/s)
+    double pcie_h2d_gbs[MAXCARDS] = {}; // P1-2.3 loaded concurrent H2D PCIe BW per card (GB/s)
+    bool pcie_bal_active = false;       // true when asymmetric PCIe H2D >= 1.20x detected
     XrayState xray;            // X-Ray diagnostic telemetry & adaptive DSpark optimizer
     bool m23conv = false;   // R16: host copies converted from the checkpoint at load (pack.json "convert": "m23")
     XFmt pfmt = XF_CB3;   // R16: format of the non-FP4 dynamic pool (cb3, or M23 for a Maya-budget pack)

@@ -85,6 +85,29 @@ int main() {
         if (!ok) fails++;
     }
 
+    // Test 4: DsparkOpt v2 (mode=2, GLM DFlashOpt v2 RLS + online cal_eff) collinear stability & bias correction
+    {
+        DsparkOpt opt;
+        opt.mode = 2;
+        opt.enabled = true;
+        opt.reset();
+        for (int i = 0; i < 60; i++) {
+            int r = (i % 4 == 0) ? 1 : (i % 4 == 1) ? 3 : 6;
+            double spike = (i == 20) ? 180.0 : 0.0;
+            opt.observe_pass(r, 12.0 + 9.5 * r + spike);
+        }
+        bool ok_rls = std::abs(opt.a - 12.0) < 2.0 && std::abs(opt.b - 9.5) < 1.5;
+        // Feed over-confident raw_p (raw 0.90 but actual accept only ~0.45): cal_eff must rise > 1.25 to discount!
+        float p_over[5] = {0.90f, 0.90f, 0.90f, 0.90f, 0.90f};
+        for (int i = 0; i < 40; i++) opt.observe_accept(5, (i % 2 == 0) ? 1 : 0, p_over);
+        bool ok_cal = (opt.cal_eff > 1.25 && opt.cal_eff <= 2.20);
+        int k_disc = opt.choose_nd(5, p_over);
+        bool ok_k = (k_disc <= 2);
+        printf("[%s] Test 4 (DsparkOpt v2 RLS + cal_eff): a=%.2f (12.0) b=%.2f (9.5) cal_eff=%.2f k=%d\n",
+               (ok_rls && ok_cal && ok_k) ? "PASS" : "FAIL", opt.a, opt.b, opt.cal_eff, k_disc);
+        if (!(ok_rls && ok_cal && ok_k)) fails++;
+    }
+
     printf("dsv4_dfopt_unit: %s (failures=%d)\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
     return fails ? 1 : 0;
 }

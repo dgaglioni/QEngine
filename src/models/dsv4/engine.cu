@@ -99,6 +99,7 @@ static void logf_(const char* fmt, ...) {
 // original order: the compiler sees the old token stream.
 #include "state.cuh"
 #include "step_launch.cuh"
+#include "xray_dsv4_gpu.cuh"
 #include "load_util.cuh"
 #include "step_vision.cuh"
 #include "load.cuh"

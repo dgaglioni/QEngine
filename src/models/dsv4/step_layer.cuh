@@ -178,6 +178,7 @@ static void layer_fwd(Engine* E, int l, int s, int n, int* selk) {
     steer_fo(E, c, l, n, st);   // [dsv4-steer] the FFN output, after its post (any path above)
     if (n <= MAXR) PP(l, 10, st);
     if (pf) pf_rec(E, W.card, 0, st, l, PK_POST);
+    if (DSV4_XRAY_UNLIKELY(E->xray.beh_on && n <= MAXR && !tl_cap)) xray_beh_layer(E, W.card, l, c.h, st);
     if (tl_cap && g_htrace != -1) {
         if (!g_hh) {
             DCK(cudaHostAlloc((void**)&g_hh, NL * 8, cudaHostAllocPortable | cudaHostAllocMapped));

@@ -89,29 +89,14 @@ static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
     DCHECK(t >= 0 && t < V, "token id %d", t);
     if (!from_spec) mem_guard(E, false);
     auto t0 = clk::now();
-    double xr_rw0 = 0, xr_ln0 = 0, xr_eg0 = 0, xr_lb0 = 0;
-    long xr_nc0 = 0, xr_nh0 = 0, xr_uc0 = 0, xr_ph0 = 0, xr_pt0 = 0;
-    XrayLayer xr_l0[NL];
-    if (E->xray.on) {
-        for (int l = 0; l < NL; l++) {
-            const auto& xl = E->xray.layers[l];
-            if (E->xray.layer_trace) xr_l0[l] = xl;
-            xr_rw0 += xl.route_wait_ms;
-            xr_ln0 += xl.lane_ms;
-            xr_eg0 += xl.engram_ms;
-            xr_lb0 += xl.lane_bytes;
-            xr_nc0 += xl.n_cold_jobs;
-            xr_nh0 += xl.n_hot_jobs;
-            xr_uc0 += xl.n_uniq_cold;
-            xr_ph0 += xl.n_pred_hit + xl.n_pred_early_hit;
-            xr_pt0 += xl.n_pred_tot + xl.n_pred_early_tot;
-        }
-    }
+    XrayPassSnap xsnap;
+    if (DSV4_XRAY_UNLIKELY(E->xray.on)) xsnap.begin(E->xray);
     E->tm = tm;
     E->toks.push_back(t);
     if (!from_spec) ns_tick();
     NvR nv_step("decode step");
-    if (!E->runahead && !E->graph) E->seq++;   // (run-ahead increments it in forward, the graph path in the capture)
+    const bool use_graph = E->graph && !E->xray.beh_on;
+    if (!E->runahead && !use_graph) E->seq++;   // (run-ahead increments it in forward, the graph path in the capture)
     if (E_dprof && !g_pe[0][0]) {
         for (int l = 0; l < NL; l++) {
             DCK(cudaSetDevice(E->cards[E->L[l].card].dev));
@@ -120,10 +105,11 @@ static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
     }
     int out = -1;
     auto t1 = clk::now();
-    if (E->graph) {   // R10: the whole step as one graph (head inside)
+    if (use_graph) {   // R10: the whole step as one graph (head inside)
         out = decode_graph(E, t);
         t1 = clk::now();
     } else {
+    if (E->graph) cap_wait(E);
     g_pon = E_dprof && (E->seq % 8 == 0);
     forward(E, E->pos, 1);
     t1 = clk::now();
@@ -154,55 +140,9 @@ static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
     E->pass_clock += 1;
     const double head_ms = ms_since(t1);
     const double step_ms = ms_since(t0);
-    if (E->xray.stamp == 4 && E->xray.stamp_step < XrayState::STAMP_MAX_STEPS) E->xray.stamp_step++;
-    if (E->xray.on) {
-        double xr_rw1 = 0, xr_ln1 = 0, xr_eg1 = 0, xr_lb1 = 0;
-        long xr_nc1 = 0, xr_nh1 = 0, xr_uc1 = 0, xr_ph1 = 0, xr_pt1 = 0;
-        XrayStepLayerDelta ldelta[NL];
-        for (int l = 0; l < NL; l++) {
-            const auto& xl = E->xray.layers[l];
-            xr_rw1 += xl.route_wait_ms;
-            xr_ln1 += xl.lane_ms;
-            xr_eg1 += xl.engram_ms;
-            xr_lb1 += xl.lane_bytes;
-            xr_nc1 += xl.n_cold_jobs;
-            xr_nh1 += xl.n_hot_jobs;
-            xr_uc1 += xl.n_uniq_cold;
-            xr_ph1 += xl.n_pred_hit + xl.n_pred_early_hit;
-            xr_pt1 += xl.n_pred_tot + xl.n_pred_early_tot;
-            if (E->xray.layer_trace) {
-                ldelta[l].l = l;
-                ldelta[l].route_ms = xl.route_wait_ms - xr_l0[l].route_wait_ms;
-                ldelta[l].lane_ms = xl.lane_ms - xr_l0[l].lane_ms;
-                ldelta[l].eg_ms = xl.engram_ms - xr_l0[l].engram_ms;
-                ldelta[l].cold = (int)(xl.n_cold_jobs - xr_l0[l].n_cold_jobs);
-                ldelta[l].hot = (int)(xl.n_hot_jobs - xr_l0[l].n_hot_jobs);
-                ldelta[l].ucold = (int)(xl.n_uniq_cold - xr_l0[l].n_uniq_cold);
-                ldelta[l].pf_hit = (int)((xl.n_pred_hit + xl.n_pred_early_hit) - (xr_l0[l].n_pred_hit + xr_l0[l].n_pred_early_hit));
-                ldelta[l].pf_tot = (int)((xl.n_pred_tot + xl.n_pred_early_tot) - (xr_l0[l].n_pred_tot + xr_l0[l].n_pred_early_tot));
-            }
-        }
-        const double d_rw = xr_rw1 - xr_rw0, d_ln = xr_ln1 - xr_ln0, d_eg = xr_eg1 - xr_eg0, d_lb = xr_lb1 - xr_lb0;
-        const int d_nc = (int)(xr_nc1 - xr_nc0), d_nh = (int)(xr_nh1 - xr_nh0), d_uc = (int)(xr_uc1 - xr_uc0);
-        const int d_ph = (int)(xr_ph1 - xr_ph0), d_pt = (int)(xr_pt1 - xr_pt0);
-        E->xray.passes++;
-        E->xray.tokens++;
-        E->xray.total_ms += step_ms;
-        auto& bm = E->xray.by_r[1];
-        bm.calls++;
-        bm.wall_ms += step_ms;
-        bm.route_wait_ms += d_rw;
-        bm.lane_ms += d_ln;
-        bm.head_ms += head_ms;
-        bm.engram_ms += d_eg;
-        bm.tok_emitted++;
-        bm.n_cold += d_nc;
-        bm.n_hot += d_nh;
-        bm.lane_bytes += d_lb;
-        E->xray.log_step_jsonl(E->pos - 1, 1, 0, "plain", step_ms, 0.0, d_rw, d_ln, head_ms, 0.0, d_eg,
-                               d_nc, d_nh, d_uc, d_lb, d_ph, d_pt, nullptr, 0,
-                               E->xray.layer_trace ? ldelta : nullptr);
-    }
+    if (DSV4_XRAY_UNLIKELY(E->xray.stamp == 4 && E->xray.stamp_step < XrayState::STAMP_MAX_STEPS)) E->xray.stamp_step++;
+    if (DSV4_XRAY_UNLIKELY(E->xray.on))
+        xsnap.end(E->xray, E->pos - 1, 1, 0, 1, "plain", step_ms, 0.0, head_ms, 0.0, nullptr, 0, true);
     if (tm) {
         tm->head += head_ms;
         tm->total += step_ms;
@@ -357,18 +297,8 @@ int verify_fixed_r(Engine* E, int t, int R) {
     DCHECK(E->pos + R <= E->o.maxctx, "verify_fixed_r context overflow");
     E->sv_pass = -1;
     const int s = E->pos;
-    double xr_rw0 = 0, xr_ln0 = 0, xr_eg0 = 0, xr_lb0 = 0;
-    long xr_nc0 = 0, xr_nh0 = 0;
-    if (E->xray.on) {
-        for (int l = 0; l < NL; l++) {
-            xr_rw0 += E->xray.layers[l].route_wait_ms;
-            xr_ln0 += E->xray.layers[l].lane_ms;
-            xr_eg0 += E->xray.layers[l].engram_ms;
-            xr_lb0 += E->xray.layers[l].lane_bytes;
-            xr_nc0 += E->xray.layers[l].n_cold_jobs;
-            xr_nh0 += E->xray.layers[l].n_hot_jobs;
-        }
-    }
+    XrayPassSnap xsnap;
+    if (DSV4_XRAY_UNLIKELY(E->xray.on)) xsnap.begin(E->xray);
     auto t0 = clk::now();
     E->toks.push_back(t);
     // Pad R-1 synthetic verify tokens from recent context (distinct token IDs avoid degenerate duplicate routing!)
@@ -394,39 +324,14 @@ int verify_fixed_r(Engine* E, int t, int R) {
     E->have_draft = false;
     const double head_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     const double pass_ms = ms_since(t0);
-    if (E->xray.stamp == 4 && E->xray.stamp_step < XrayState::STAMP_MAX_STEPS) E->xray.stamp_step++;
-    if (E->xray.on) {
-        double xr_rw1 = 0, xr_ln1 = 0, xr_eg1 = 0, xr_lb1 = 0;
-        long xr_nc1 = 0, xr_nh1 = 0;
-        for (int l = 0; l < NL; l++) {
-            xr_rw1 += E->xray.layers[l].route_wait_ms;
-            xr_ln1 += E->xray.layers[l].lane_ms;
-            xr_eg1 += E->xray.layers[l].engram_ms;
-            xr_lb1 += E->xray.layers[l].lane_bytes;
-            xr_nc1 += E->xray.layers[l].n_cold_jobs;
-            xr_nh1 += E->xray.layers[l].n_hot_jobs;
-        }
-        const double d_rw = xr_rw1 - xr_rw0, d_ln = xr_ln1 - xr_ln0, d_eg = xr_eg1 - xr_eg0, d_lb = xr_lb1 - xr_lb0;
-        const int d_nc = (int)(xr_nc1 - xr_nc0), d_nh = (int)(xr_nh1 - xr_nh0);
-        E->xray.passes++;
-        E->xray.tokens++;
-        E->xray.total_ms += pass_ms;
-        auto& bm = E->xray.by_r[R];
-        bm.calls++;
-        bm.wall_ms += pass_ms;
-        bm.route_wait_ms += d_rw;
-        bm.lane_ms += d_ln;
-        bm.head_ms += head_ms;
-        bm.engram_ms += d_eg;
-        bm.tok_emitted++;
-        bm.n_cold += d_nc;
-        bm.n_hot += d_nh;
-        bm.lane_bytes += d_lb;
-    }
+    if (DSV4_XRAY_UNLIKELY(E->xray.stamp == 4 && E->xray.stamp_step < XrayState::STAMP_MAX_STEPS)) E->xray.stamp_step++;
+    if (DSV4_XRAY_UNLIKELY(E->xray.on))
+        xsnap.end(E->xray, s, R, 0, 1, "fixed_r", pass_ms, 0.0, head_ms, 0.0, nullptr, 0, false);
     return g[0];
 }
 void reload_knobs(Engine* E) {
     E->xray.reload_env();
+    xray_init_gpu(E);
     const bool new_f8 = !getenv("DSV4_F8_MMA") || atoi(getenv("DSV4_F8_MMA")) != 0;
     if (new_f8 != E_f8_mma) { opt_changed(E); E_f8_mma = new_f8; }
     if (const char* lm = getenv("DSV4_L3_MB"); lm && *lm) {
@@ -553,6 +458,7 @@ void destroy(Engine* E) {
               (egh + egm) > 0 ? 100.0 * egh / (egh + egm) : 0.0, egh, egh + egm,
               E->xray.eg_scale_ram_hits.load(), E->xray.eg_nvme_reads.load());
     }
+    xray_free_gpu(E);
     log_mem("at exit");
     sp_free(E);   // [d14-200-s1t7-wire] (the lane is idle here)
     E->lane.stop();

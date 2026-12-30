@@ -745,7 +745,7 @@ static bool linq(Card& c, const F8& W, const float* x, int ldx, int n, float* y,
             }
             // Never use Split-K globals on side stream (sx != nullptr) so concurrent main/side calls stay race-free!
             f8_mma2_launch(n, W.w, W.s, W.N, W.K, xbin, Kx, y, ldy, grp, sx == nullptr, s);
-            g_f8_mma_calls.fetch_add(1, std::memory_order_relaxed);
+            if (DSV4_XRAY_UNLIKELY(g_xray_any)) g_f8_mma_calls.fetch_add(1, std::memory_order_relaxed);
             return used;
         }
         const int lpr = gemv_lpr(W.K), rpb = 8 * (32 / lpr);

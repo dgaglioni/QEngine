@@ -36,6 +36,8 @@ set(CMAKE_CUDA_ARCHITECTURES OFF)
 # NO --use_fast_math (IEEE exp/div required for lossless DeepSeek-V4.1 numerics).
 set(QE_DSV4_CUDA_ARCHS "80;86;89;90;120" CACHE STRING "CUDA SASS targets for DSV4 (PTX emitted on last arch)")
 set(QE_CPU_TUNE "generic" CACHE STRING "Portable -mtune for baseline DSV4 host objects (never -march=native)")
+option(QE_DSV4_XRAY_BUILD "Compile optional DSV4 X-Ray / behavioral telemetry hooks (0-overhead when DSV4_XRAY=0)" ON)
+set(QE_DSV4_XRAY_DEF "-DDSV4_XRAY_BUILD=$<IF:$<BOOL:${QE_DSV4_XRAY_BUILD}>,1,0>")
 set(QE_DSV4_GENCODE)
 list(LENGTH QE_DSV4_CUDA_ARCHS _n_archs)
 set(_idx 0)
@@ -47,7 +49,7 @@ foreach(_a IN LISTS QE_DSV4_CUDA_ARCHS)
   endif()
 endforeach()
 
-set(QE_DSV4_COMMON ${QE_DSV4_GENCODE} $<$<COMPILE_LANGUAGE:CUDA>:--threads=0> -O3 $<$<COMPILE_LANGUAGE:CXX>:-mtune=${QE_CPU_TUNE}>)
+set(QE_DSV4_COMMON ${QE_DSV4_GENCODE} ${QE_DSV4_XRAY_DEF} $<$<COMPILE_LANGUAGE:CUDA>:--threads=0> -O3 $<$<COMPILE_LANGUAGE:CXX>:-mtune=${QE_CPU_TUNE}>)
 
 # the engine: one device TU + sampling + the plain CPU lane, GGUF reader, safetensors reader
 add_library(dsv4_obj OBJECT engine.cu tier_lane.cpp load_gguf.cpp ../../common/load_safetensors.cpp sample.cu

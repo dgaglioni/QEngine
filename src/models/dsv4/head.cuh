@@ -166,6 +166,7 @@ static void head_rows(Engine* E, int row0, int n, int* argmax_out, const int* tg
                                                               c.pre + (size_t)(row0 + i0) * HC, m, xx);
         rms(c.st, xx, D, E->fnorm, xx, D, m, D);
         head_gemv(E, xx, m);
+        if (DSV4_XRAY_UNLIKELY(E->xray.beh_on && !tl_cap)) xray_beh_logits(E, m, c.d_logits, c.st);
         if (argmax_out && E->samp_on && !nll) {   // [dsv4-rel-sample]: one sampled token per row
             samp_rows(E->samp, c.d_logits, V, m, c.d_tok, c.st);
             DCK(cudaMemcpyAsync(argmax_out + i0, c.d_tok, m * 4, cudaMemcpyDeviceToHost, c.st));

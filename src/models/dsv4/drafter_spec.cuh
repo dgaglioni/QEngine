@@ -174,25 +174,8 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
     }
     E->tm = tm;
     const int R = nd + 1, s = E->pos;
-    // Snapshot X-Ray layer accumulators before forward() for exact per-pass deltas (0 cost when xray.on == false)
-    double xr_rw0 = 0, xr_ln0 = 0, xr_eg0 = 0, xr_lb0 = 0;
-    long xr_nc0 = 0, xr_nh0 = 0, xr_uc0 = 0, xr_ph0 = 0, xr_pt0 = 0;
-    XrayLayer xr_l0[NL];
-    if (E->xray.on) {
-        for (int l = 0; l < NL; l++) {
-            const auto& xl = E->xray.layers[l];
-            if (E->xray.layer_trace) xr_l0[l] = xl;
-            xr_rw0 += xl.route_wait_ms;
-            xr_ln0 += xl.lane_ms;
-            xr_eg0 += xl.engram_ms;
-            xr_lb0 += xl.lane_bytes;
-            xr_nc0 += xl.n_cold_jobs;
-            xr_nh0 += xl.n_hot_jobs;
-            xr_uc0 += xl.n_uniq_cold;
-            xr_ph0 += xl.n_pred_hit + xl.n_pred_early_hit;
-            xr_pt0 += xl.n_pred_tot + xl.n_pred_early_tot;
-        }
-    }
+    XrayPassSnap xsnap;
+    if (DSV4_XRAY_UNLIKELY(E->xray.on)) xsnap.begin(E->xray);
     E->toks.push_back(t);
     for (int j = 0; j < nd; j++) E->toks.push_back(dd[j]);
     E->seq++;
@@ -297,60 +280,10 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
         E->xray.df_opt.observe_pass(R, pass_ms);
         E->xray.df_opt.observe_accept(nd, a, pc);
     }
-    if (E->xray.stamp == 4 && E->xray.stamp_step < XrayState::STAMP_MAX_STEPS) E->xray.stamp_step++;
-    if (E->xray.on) {
-        double xr_rw1 = 0, xr_ln1 = 0, xr_eg1 = 0, xr_lb1 = 0;
-        long xr_nc1 = 0, xr_nh1 = 0, xr_uc1 = 0, xr_ph1 = 0, xr_pt1 = 0;
-        XrayStepLayerDelta ldelta[NL];
-        for (int l = 0; l < NL; l++) {
-            const auto& xl = E->xray.layers[l];
-            xr_rw1 += xl.route_wait_ms;
-            xr_ln1 += xl.lane_ms;
-            xr_eg1 += xl.engram_ms;
-            xr_lb1 += xl.lane_bytes;
-            xr_nc1 += xl.n_cold_jobs;
-            xr_nh1 += xl.n_hot_jobs;
-            xr_uc1 += xl.n_uniq_cold;
-            xr_ph1 += xl.n_pred_hit + xl.n_pred_early_hit;
-            xr_pt1 += xl.n_pred_tot + xl.n_pred_early_tot;
-            if (E->xray.layer_trace) {
-                ldelta[l].l = l;
-                ldelta[l].route_ms = xl.route_wait_ms - xr_l0[l].route_wait_ms;
-                ldelta[l].lane_ms = xl.lane_ms - xr_l0[l].lane_ms;
-                ldelta[l].eg_ms = xl.engram_ms - xr_l0[l].engram_ms;
-                ldelta[l].cold = (int)(xl.n_cold_jobs - xr_l0[l].n_cold_jobs);
-                ldelta[l].hot = (int)(xl.n_hot_jobs - xr_l0[l].n_hot_jobs);
-                ldelta[l].ucold = (int)(xl.n_uniq_cold - xr_l0[l].n_uniq_cold);
-                ldelta[l].pf_hit = (int)((xl.n_pred_hit + xl.n_pred_early_hit) - (xr_l0[l].n_pred_hit + xr_l0[l].n_pred_early_hit));
-                ldelta[l].pf_tot = (int)((xl.n_pred_tot + xl.n_pred_early_tot) - (xr_l0[l].n_pred_tot + xr_l0[l].n_pred_early_tot));
-            }
-        }
-        const double d_rw = xr_rw1 - xr_rw0, d_ln = xr_ln1 - xr_ln0, d_eg = xr_eg1 - xr_eg0, d_lb = xr_lb1 - xr_lb0;
-        const int d_nc = (int)(xr_nc1 - xr_nc0), d_nh = (int)(xr_nh1 - xr_nh0), d_uc = (int)(xr_uc1 - xr_uc0);
-        const int d_ph = (int)(xr_ph1 - xr_ph0), d_pt = (int)(xr_pt1 - xr_pt0);
-        E->xray.passes++;
-        E->xray.tokens += (a + 1);
-        E->xray.total_ms += pass_ms;
-        if (R >= 1 && R <= MAXR) {
-            auto& bm = E->xray.by_r[R];
-            bm.calls++;
-            bm.wall_ms += pass_ms;
-            bm.draft_ms += draft_ms;
-            bm.route_wait_ms += d_rw;
-            bm.lane_ms += d_ln;
-            bm.head_ms += head_ms;
-            bm.commit_ms += commit_ms;
-            bm.engram_ms += d_eg;
-            bm.tok_emitted += (a + 1);
-            bm.n_cold += d_nc;
-            bm.n_hot += d_nh;
-            bm.lane_bytes += d_lb;
-        }
-        const char* dr_tag = use_lk ? "lookup" : (plain_mode ? "plain" : "dspark");
-        E->xray.log_step_jsonl(s, R, a, dr_tag, pass_ms, draft_ms, d_rw, d_ln, head_ms, commit_ms, d_eg,
-                               d_nc, d_nh, d_uc, d_lb, d_ph, d_pt, use_lk ? nullptr : pc, use_lk ? 0 : nd,
-                               E->xray.layer_trace ? ldelta : nullptr);
-    }
+    if (DSV4_XRAY_UNLIKELY(E->xray.stamp == 4 && E->xray.stamp_step < XrayState::STAMP_MAX_STEPS)) E->xray.stamp_step++;
+    if (DSV4_XRAY_UNLIKELY(E->xray.on))
+        xsnap.end(E->xray, s, R, a, a + 1, use_lk ? "lookup" : (plain_mode ? "plain" : "dspark"),
+                  pass_ms, draft_ms, head_ms, commit_ms, use_lk ? nullptr : pc, use_lk ? 0 : nd, true);
     if (tm) {
         tm->head += head_ms;
         tm->draft += draft_ms;

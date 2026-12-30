@@ -312,23 +312,10 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
         memset(c.h_y, 0, (size_t)R * D * 4);
     }
     auto t2 = clk::now();
-    if (E->xray.on) {
-        auto& xl = E->xray.layers[l];
-        xl.calls++;
-        xl.route_wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        xl.lane_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        if (!E->jobs.empty()) for (int p = 0; p < 5; p++) xl.lane_ph[p] += E->lane.last_ms[p];
-        xl.n_cold_jobs += (long)E->jobs.size();
-        xl.n_hot_jobs += (long)(R * TOPK - (int)E->jobs.size());
-        xl.n_uniq_cold += xr_ucold;
-        xl.lane_bytes += xr_lbytes;
-        for (int e : pref) {
-            xl.n_pred_tot++;
-            bool used = false;
-            for (int k = 0; k < R * TOPK; k++) used |= h_ids[k] == e;
-            xl.n_pred_hit += used;
-        }
-    }
+    if (DSV4_XRAY_UNLIKELY(E->xray.on))
+        E->xray.record_layer(l, R, std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                             std::chrono::duration<double, std::milli>(t2 - t1).count(),
+                             E->lane.last_ms, (int)E->jobs.size(), xr_ucold, xr_lbytes, h_ids, pref);
     if (E->tm && R == 1) {
         for (int e : pref) {
             E->tm->npred++;
@@ -505,29 +492,10 @@ static void moe_process(Engine* E, int l) {
         }
     }
     if (E->o.dyn) dyn_route(E, c, W, l, h_ids, R, h_w);
-    if (E->xray.on) {
-        auto& xl = E->xray.layers[l];
-        xl.calls++;
-        xl.route_wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        xl.lane_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        if (!E->jobs.empty()) for (int p = 0; p < 5; p++) xl.lane_ph[p] += E->lane.last_ms[p];
-        xl.n_cold_jobs += (long)E->jobs.size();
-        xl.n_hot_jobs += (long)(R * TOPK - (int)E->jobs.size());
-        xl.n_uniq_cold += xr_ucold;
-        xl.lane_bytes += xr_lbytes;
-        for (int e : pref_e) {
-            xl.n_pred_early_tot++;
-            bool used = false;
-            for (int k = 0; k < R * TOPK; k++) used |= h_ids[k] == e;
-            xl.n_pred_early_hit += used;
-        }
-        for (int e : pref) {
-            xl.n_pred_tot++;
-            bool used = false;
-            for (int k = 0; k < R * TOPK; k++) used |= h_ids[k] == e;
-            xl.n_pred_hit += used;
-        }
-    }
+    if (DSV4_XRAY_UNLIKELY(E->xray.on))
+        E->xray.record_layer(l, R, std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                             std::chrono::duration<double, std::milli>(t2 - t1).count(),
+                             E->lane.last_ms, (int)E->jobs.size(), xr_ucold, xr_lbytes, h_ids, pref, &pref_e);
     if (E->tm) {
         E->tm->wait_route += std::chrono::duration<double, std::milli>(t1 - t0).count();
         E->tm->cpu += std::chrono::duration<double, std::milli>(t2 - t1).count();

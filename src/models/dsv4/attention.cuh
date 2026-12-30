@@ -586,18 +586,7 @@ static bool x2bf_on(const Engine* E, const Layer& W, int n) {
         if (!W.ash[j].wo_b.s || W.ash[j].wo_b.sq || W.ash[j].wo_b.si || W.ash[j].ng <= 0) return false;
     return true;
 }
-// X-Ray DSV4_STAMP=4: 1-thread GPU %globaltimer stamp kernel (0 cost when DSV4_STAMP != 4)
-__global__ static void k_stamp_gt(uint64_t* dst) {
-    unsigned long long t = 0;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    *dst = (uint64_t)t;
-}
-static inline void xray_stamp_rec(Engine* E, int ki, int l, int slot, cudaStream_t st) {
-    if (E->xray.stamp != 4 || !E->xray.stamp_dev[ki] || E->xray.stamp_step >= XrayState::STAMP_MAX_STEPS) return;
-    const size_t idx = (((size_t)E->xray.stamp_step * (size_t)E->xray.stamp_nc + (size_t)ki) * (size_t)NL + (size_t)l) *
-                       (size_t)XrayState::STAMP_SLOTS + (size_t)slot;
-    k_stamp_gt<<<1, 1, 0, st>>>(E->xray.stamp_dev[ki] + idx);
-}
+// (k_stamp_gt and xray_stamp_rec live in self-contained xray_dsv4_gpu.cuh)
 
 // [dsv4-200-chainA] X1a (default on since [d14-defaults], DSV4_X1A=0 = off): in a decode / verify pass the owner
 // runs wq_a alone (the rows of the fused [wq_a; wkv] GEMV: k_gemv_i8 / linq compute every output row with the same lane

@@ -914,23 +914,7 @@
     E->xray.l3_mb = l3_mb;
     E->xray.l3_src = l3_src;
     E->xray.l3_cap_bytes = E->lane.l3_cap_bytes();
-    if (E->xray.stamp == 4) {
-        E->xray.stamp_nc = NC;
-        const size_t nvals = (size_t)XrayState::STAMP_MAX_STEPS * (size_t)NC * (size_t)NL * (size_t)XrayState::STAMP_SLOTS;
-        if (cudaHostAlloc((void**)&E->xray.stamp_host, nvals * sizeof(uint64_t), cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
-            memset(E->xray.stamp_host, 0, nvals * sizeof(uint64_t));
-            for (int k = 0; k < NC; k++) {
-                DevGuard dg(E->cards[k].dev);
-                DCK(cudaHostGetDevicePointer((void**)&E->xray.stamp_dev[k], E->xray.stamp_host, 0));
-            }
-            logf_("X-Ray DSV4_STAMP=4: allocated barrier-anchored %%globaltimer buffer (%d steps x %d cards x %d layers -> %s)\n",
-                  XrayState::STAMP_MAX_STEPS, NC, NL, E->xray.stamp_dump_path.empty() ? "(no dump path)" : E->xray.stamp_dump_path.c_str());
-        } else {
-            cudaGetLastError();
-            E->xray.stamp_host = nullptr;
-            E->xray.stamp = 0;
-        }
-    }
+    xray_init_gpu(E);
     logf_("CPU lane: %d dedicated workers (P=%d E=%d sockets=%d L3dom=%d%s L3=%dMB[%s] pfcap=%zuMB ccx=%d os=%zu enq=%zu spin=%dus), %s kernels%s\n",
           E->lane.threads(), E->cpu_map.n_pcores, E->cpu_map.n_ecores, E->cpu_map.n_sockets,
           E->cpu_map.n_l3_domains, E->cpu_map.flattened_l3 ? "(flat-VM)" : "", l3_mb, l3_src,

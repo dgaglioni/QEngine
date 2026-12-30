@@ -37,8 +37,10 @@ int main() {
         assert(!M.tp_lane_shared && M.default_spin_us == 8000);
         // Stride-8 striping: first 4 lane CPUs should span buckets 0, 8, 16, 24!
         assert(M.lane_cpus[0] == 0 && M.lane_cpus[1] == 8 && M.lane_cpus[2] == 16 && M.lane_cpus[3] == 24);
+        // Same-L3 peer mask: worker 0 (cpu 0) must share bucket with worker 4 (cpu 1), NOT worker 1 (cpu 8)!
+        assert((M.l3_peer_mask[0] & (1ULL << 4)) != 0 && (M.l3_peer_mask[0] & (1ULL << 1)) == 0);
         check_no_dup(M.lane_cpus, "epyc32_vm");
-        printf("PASS 1: 32C EPYC VM (flattened L3 -> stride-8, os=4 enq=1 lane=27 spin=%d)\n", M.default_spin_us);
+        printf("PASS 1: 32C EPYC VM (flattened L3 -> stride-8, os=4 enq=1 lane=27 spin=%d, peer_mask ok)\n", M.default_spin_us);
     }
 
     // 2. 64C/128T Bare-Metal EPYC (8 CCDs x 8C, SMT on -> 32-thread 1P cap, no SMT siblings in lane)
@@ -51,7 +53,11 @@ int main() {
         assert(M.lane_cpus.size() == 32 && !M.tp_lane_shared && M.default_spin_us == 8000);
         for (int c : M.lane_cpus) assert(c < 64);  // strictly physical cores
         assert(M.lane_cpus[0] == 0 && M.lane_cpus[1] == 8 && M.lane_cpus[7] == 56);
-        printf("PASS 2: 64C/128T 1P EPYC (8 CCDs striped, SMT deduped, 1P cap=32)\n");
+        // Worker 0 (CCD0) peers with workers 8, 16, 24 (exact 3 same-CCD peers in 32t striped across 8 CCDs)
+        assert(__builtin_popcountll(M.l3_peer_mask[0]) == 3 && (M.l3_peer_mask[0] & (1ULL << 8)) != 0 && (M.l3_peer_mask[0] & (1ULL << 1)) == 0);
+        trim_lane_cpus(M, 24);
+        assert(M.lane_cpus.size() == 24 && __builtin_popcountll(M.l3_peer_mask[0]) == 2);
+        printf("PASS 2: 64C/128T 1P EPYC (8 CCDs striped, SMT deduped, 1P cap=32, trim_lane_cpus ok)\n");
     }
 
     // 3. 192C 2P EPYC Server (2 sockets -> 48-thread 2P cap)
@@ -122,5 +128,12 @@ int main() {
            live.n_phys, live.n_pcores, live.n_sockets, live.n_l3_domains, (int)live.flattened_l3,
            live.ccx_width, live.os_cpus.size(), live.enq_cpus.size(), live.lane_cpus.size(),
            live.default_spin_us, l3_mb, l3_src, (l3_mb * 3) / 4);
+
+    // 8. Live 0-AVX persistent-barrier DRAM BW thread-count sweep
+    int best_nt = 0;
+    std::string sweep_rep;
+    double bw = probe_dram_bw_sweep(live, &best_nt, &sweep_rep);
+    assert(bw > 5.0 && best_nt >= 1 && best_nt <= (int)live.lane_cpus.size());
+    printf("PASS 8: LIVE DRAM BW SWEEP: %s (bw=%.1f GB/s best_nt=%d)\n", sweep_rep.c_str(), bw, best_nt);
     return 0;
 }

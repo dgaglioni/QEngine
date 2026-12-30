@@ -706,11 +706,91 @@ static void pool_free(Card& c) {
 static void lz_shrink(Engine* E, bool force, bool restore = true);   // [dsv4-ctx-lazy] (with the K/V pool helpers)
 static size_t lz_restore(Engine* E);   // [dsv4-rel8-giveback]
 static size_t lz_seed_fill(Engine* E, const std::vector<std::pair<int, int>>& freed);
-// [dsv4-ctx-lazy] pool slot g lies in a loan zone (the last lz_nmax slots of its layer's region on its card)
+static inline uint8_t* lz_pool_base(const Engine* E, const Card& c) { return E->dyn_fp4 ? c.slots : c.dpool; }
+// P0-1.3 Native FP4 lazy context loan zone: one contiguous range right below [ns - nborrow, ns) on c.slots.
+// Every expert in this zone keeps its pinned FP4 host copy (guarded via in_lzone), so context growth evicts with 0 D2H!
+static bool lz_fp4_zones(Engine* E, Card& c, int ns) {
+    const size_t XB = expert_bytes(XF_FP4);
+    size_t lmax = 0;
+    for (auto& b : c.lzb) lmax += b.cap - b.mapped;
+    for (int l = 0; l < NL; l++) c.lz_nmax[l] = c.lz_n[l] = 0;
+    if (!lmax) return true;
+    const int tail = E->borrow ? c.nborrow : 0;
+    const int usable = ns - tail;
+    if (usable < 32) return false;
+    const size_t need = lmax + lmax / 8 + 2 * LZG;
+    const int z = (int)((need + XB - 1) / XB) + 1;
+    if (z > usable / 2) return false;
+    const size_t lo = lz_up((size_t)(usable - z) * XB);
+    const size_t hi = lz_dn((size_t)usable * XB);
+    if (hi <= lo || hi - lo < lmax) return false;
+    c.lz_nmax[0] = z;
+    return true;
+}
+static bool lz_slots_alloc(Engine* E, Card& c, int ns) {
+    const size_t XB = expert_bytes(XF_FP4);
+    const size_t off = (size_t)ns * XB;
+    const size_t tot = lz_up(std::max<size_t>(off, 1));
+    CUdeviceptr va = 0;
+    if (lzd().reserve(&va, tot, LZG, 0, 0) != CUDA_SUCCESS) return false;
+    c.lzc.clear();
+    std::vector<std::pair<size_t, size_t>> done;
+    bool ok = true;
+    auto big = [&](size_t a, size_t b) {
+        if (!ok || b <= a) return;
+        unsigned long long h = 0;
+        if (!lz_mk(c, b - a, &h)) { ok = false; return; }
+        if (lzd().map(va + a, b - a, 0, (CUmemGenericAllocationHandle)h, 0) != CUDA_SUCCESS) ok = false;
+        else done.push_back({a, b - a});
+        lzd().release((CUmemGenericAllocationHandle)h);
+    };
+    const int tail = E->borrow ? c.nborrow : 0;
+    const int usable = ns - tail;
+    for (int l = 0; l < NL; l++) c.lz_c0[l] = c.lz_c1[l] = 0;
+    if (c.lz_nmax[0] > 0) {
+        const size_t lo = lz_up((size_t)(usable - c.lz_nmax[0]) * XB);
+        const size_t hi = lz_dn((size_t)usable * XB);
+        big(0, lo);
+        for (size_t o = hi; o > lo && ok; o -= LZG) {
+            unsigned long long h = 0;
+            if (!lz_mk(c, LZG, &h)) { ok = false; break; }
+            if (lzd().map(va + o - LZG, LZG, 0, (CUmemGenericAllocationHandle)h, 0) != CUDA_SUCCESS) {
+                lzd().release((CUmemGenericAllocationHandle)h);
+                ok = false;
+                break;
+            }
+            done.push_back({o - LZG, LZG});
+            c.lzc.push_back({o - LZG, h, -1});
+        }
+        c.lz_c1[0] = (int)c.lzc.size();
+        big(hi, tot);
+    } else {
+        big(0, tot);
+    }
+    if (ok && lzd().access(va, tot, c.lz_acc.data(), c.lz_acc.size()) != CUDA_SUCCESS) ok = false;
+    if (!ok) {
+        for (auto& [o, b] : done) lzd().unmap(va + o, b);
+        for (auto& ch : c.lzc) lzd().release((CUmemGenericAllocationHandle)ch.h);
+        c.lzc.clear();
+        lzd().vfree(va, tot);
+        cudaGetLastError();
+        return false;
+    }
+    c.slots = (uint8_t*)(uintptr_t)va;
+    c.lz_vmm = true;
+    if (lz_zero() & 2) DCK(cudaMemset(c.slots, 0, tot));
+    if (c.dev >= 0 && c.dev < MAXCARDS) g_mb[c.dev][g_mtag] += (double)off;
+    return true;
+}
+// [dsv4-ctx-lazy] pool slot g lies in a loan zone (GGUF: last lz_nmax slots per layer; native FP4: contiguous zone below nborrow)
 static bool in_lzone(const Engine* E, int g) {
     if (!E->lz || g < 0) return false;
     const Card& k = E->cards[gs_card(g)];
     const int idx = gs_idx(g);
+    if (E->dyn_fp4) {
+        const int usable = k.used_slots - (E->borrow ? k.nborrow : 0);
+        return k.lz_nmax[0] > 0 && idx >= usable - k.lz_nmax[0] && idx < usable;
+    }
     for (int l = 0; l < NL; l++)
         if (idx >= k.ps0[l] && idx < k.ps0[l] + k.pnl[l]) return k.lz_nmax[l] > 0 && idx - k.ps0[l] >= k.pnl[l] - k.lz_nmax[l];
     return false;

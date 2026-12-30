@@ -322,6 +322,12 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
         xl.n_hot_jobs += (long)(R * TOPK - (int)E->jobs.size());
         xl.n_uniq_cold += xr_ucold;
         xl.lane_bytes += xr_lbytes;
+        for (int e : pref) {
+            xl.n_pred_tot++;
+            bool used = false;
+            for (int k = 0; k < R * TOPK; k++) used |= h_ids[k] == e;
+            xl.n_pred_hit += used;
+        }
     }
     if (E->tm && R == 1) {
         for (int e : pref) {
@@ -367,7 +373,9 @@ static void moe_process(Engine* E, int l) {
         int nx = pred_pick(E, W, l, R, xs, pref_e, E->hpred2, E->o.pf_early);
         if (nx) {
             E->lane.prefetch(nx, xs, E->pflag + l * 16, E->seq);
-            if (E->tm) E->tm->pf_mb += E->lane.pf_lines * 64.0 * E->lane.threads() / 1e6;
+            const double pmb = E->lane.pf_lines * 64.0 * E->lane.threads() / 1e6;
+            if (E->tm) E->tm->pf_mb += pmb;
+            if (E->xray.on) E->xray.layers[l].pf_mb += pmb;
         }
     }
     if (pred_on(E, R)) {   // predicted experts first (run-ahead + L3 prefetch)
@@ -381,7 +389,9 @@ static void moe_process(Engine* E, int l) {
         int nx = pred_pick(E, W, l, R, xs, pref);
         if (nx) {
             E->lane.prefetch(nx, xs, E->rflag + l * 16, E->seq);
-            if (E->tm) E->tm->pf_mb += E->lane.pf_lines * 64.0 * E->lane.threads() / 1e6;
+            const double pmb = E->lane.pf_lines * 64.0 * E->lane.threads() / 1e6;
+            if (E->tm) E->tm->pf_mb += pmb;
+            if (E->xray.on) E->xray.layers[l].pf_mb += pmb;
         }
     }
     {
@@ -505,6 +515,18 @@ static void moe_process(Engine* E, int l) {
         xl.n_hot_jobs += (long)(R * TOPK - (int)E->jobs.size());
         xl.n_uniq_cold += xr_ucold;
         xl.lane_bytes += xr_lbytes;
+        for (int e : pref_e) {
+            xl.n_pred_early_tot++;
+            bool used = false;
+            for (int k = 0; k < R * TOPK; k++) used |= h_ids[k] == e;
+            xl.n_pred_early_hit += used;
+        }
+        for (int e : pref) {
+            xl.n_pred_tot++;
+            bool used = false;
+            for (int k = 0; k < R * TOPK; k++) used |= h_ids[k] == e;
+            xl.n_pred_hit += used;
+        }
     }
     if (E->tm) {
         E->tm->wait_route += std::chrono::duration<double, std::milli>(t1 - t0).count();

@@ -42,7 +42,11 @@
         bool allp = !p2p_fail;
         for (int k = 0; k < NC; k++)
             for (int j = 0; j < NC; j++) allp = allp && (j == k || can_peer(k, j));
-        E->lz = E->gg && E->psplit && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok && allp;
+        // P0-1.3 Native FP4 VMM lazy context: packed 4-bit KV uses only ~320 MB/card at 262K so static cudaMalloc is
+        // virtually free at <=262K; auto-enable FP4 VMM above 262K (e.g. 512K/1M) or explicitly via DSV4_FP4_VMM=1.
+        const bool fp4_vmm_want = (o.maxctx > 262144) || (getenv("DSV4_FP4_VMM") && atoi(getenv("DSV4_FP4_VMM")) != 0);
+        const bool lz_fp4_elig = E->ckpt_native && E->dyn_fp4 && E->xsplit && fp4_vmm_want;
+        E->lz = ((E->gg && E->psplit) || lz_fp4_elig) && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok && allp;
         E->vg_nopeer = !allp;   // [dsv4-vram-headroom] the VRAM guard's own pool zones (vg_zones) only without peer access
         // [dsv4-rel8-ctxdef] the server's default context (no --max-ctx): the lazy reservation serves it for free; the
         // static one maps every position at load, so the default is ctx_static there (an explicit --max-ctx always wins)
@@ -54,14 +58,14 @@
                 logf_("context: %d positions, the default with the static context reservation (%s); the lazy one serves %d "
                       "by default; --max-ctx sets the context\n", o.maxctx,
                       getenv("DSV4_NOCTXLAZY") ? "DSV4_NOCTXLAZY=1" : !allp ? "it needs peer access between every pair of cards"
-                                                                          : "the lazy one needs the GGUF split pool",
+                                                                          : "the lazy one needs the GGUF split pool or native FP4 split slots",
                       m0);
             } else {
                 logf_("context: %d positions, the default%s; --max-ctx sets the context\n", o.maxctx,
                       E->lz ? " with the lazy context reservation (memory for the base context, the rest lent by the expert pool on demand)"
                             : getenv("DSV4_NOCTXLAZY") ? " with the static context reservation (DSV4_NOCTXLAZY=1)"
                             : !allp ? " with the static context reservation (the lazy one needs peer access between every pair of cards)"
-                                    : " with the static context reservation (the lazy one needs the GGUF split pool and the dynamic tier)");
+                                    : " with the static context reservation (the lazy one needs the GGUF split pool or native FP4 split slots)");
             }
             // review rel150 M4: the static reservation maps every position at load (cudaMalloc aborts when it does not fit):
             // a server default context halves (not below 32768) until its K/V + rope buffers leave 8 GiB free on the fullest
@@ -90,7 +94,7 @@
                           o.maxctx, m0, mf / 1e9);
             }
         }
-        if (!E->lz && !allp && E->gg && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY"))
+        if (!E->lz && !allp && (E->gg || lz_fp4_elig) && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY"))
             logf_("context reservation: static for all %d positions (the lazy one needs peer access between every pair of cards)\n", o.maxctx);
         if (E->lz) {
             const int bc = lz_base_ctx();

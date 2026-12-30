@@ -561,7 +561,10 @@ void CpuLane::ISA_FN(prefetch_work)(int id, uint64_t g) {
 done:
     alignas(64) static thread_local volatile long sink;
     sink = pf_sink(acc);
-    if (id == 0) pf_lines = lines;
+    if (id == 0) {
+        pf_lines = lines;
+        if (l3_cap_bytes_ > 0 && lines >= max_lines) pf_cap_hits.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 // [d14-200-s1t7-wire] the T7 rule (tier_lane_colform.h sel_w3's expression; the GLU below uses the same silu value)
@@ -610,31 +613,50 @@ static const int8_t* gg_ap(const void* lane, uint64_t g, int slot, int kind, con
         case 8: { constexpr int MT = 8; CALL; } break;          \
     }
 
-// R24 [dsv4-r24-steal]: a thread takes the units of its own range from the front, then units of the other threads'
-// ranges from their back (its own CCD first, 6 cores per CCD on this box), until every range is empty. A unit writes
-// only its own 16 output rows of one job, with the same kernel call as the static split: results are bit-identical
+// R24 + P0-1.1 Bitmask-Gated Same-L3 Work Stealing:
+// Each worker processes its own deque from the front, clears its bit in active_mask when empty, then
+// scans ONLY active bits (preferring true same-L3 peers via peer_mask, rotated from id+1 to avoid
+// herd contention). Zero victim cache lines touched once all deques are empty; results are bit-identical.
 template <class F>
-static void steal_loop(CpuLane::Steal* st, int id, int nt, int ccx_sz, const F& f, std::atomic<long>* stolen) {
-    long ns = 0;   // review r24 L3: counted locally, added once (only with DSV4_LANEPROF)
+static void steal_loop(CpuLane::Steal* st, std::atomic<uint64_t>& active_mask, int id, int nt, uint64_t peer_mask,
+                       const F& f, std::atomic<long>* stolen) {
+    (void)nt;
+    long ns = 0;
+    const uint64_t self_bit = 1ULL << id;
     for (;;) {   // own range, front
         uint64_t v = st[id].fb.load(std::memory_order_relaxed);
         const uint32_t fr = (uint32_t)(v >> 32), bk = (uint32_t)v;
         if (fr >= bk) break;
-        if (st[id].fb.compare_exchange_weak(v, v + (1ull << 32), std::memory_order_relaxed)) f(id, (int)fr);
+        if (st[id].fb.compare_exchange_weak(v, v + (1ULL << 32), std::memory_order_relaxed)) {
+            if (fr + 1 >= bk) active_mask.fetch_and(~self_bit, std::memory_order_relaxed);
+            f(id, (int)fr);
+        }
     }
-    const int cc = std::max(1, ccx_sz), c0 = id / cc * cc;
-    for (int k = 1; k < nt; k++) {
-        int vic = k < cc ? c0 + (id - c0 + k) % cc : (c0 + cc + (k - cc)) % nt;
-        if (k < cc && vic >= nt) continue;
-        if (k >= cc && vic >= c0 && vic < c0 + cc) continue;
-        for (;;) {   // victim's range, back
-            uint64_t v = st[vic].fb.load(std::memory_order_relaxed);
-            const uint32_t fr = (uint32_t)(v >> 32), bk = (uint32_t)v;
-            if (fr >= bk) break;
-            if (st[vic].fb.compare_exchange_weak(v, v - 1, std::memory_order_relaxed)) {
-                f(vic, (int)bk - 1);
-                ns++;
-            }
+    active_mask.fetch_and(~self_bit, std::memory_order_relaxed);
+
+    auto pick_rot = [&](uint64_t bits) -> int {
+        if (id + 1 < 64) {
+            const uint64_t hi = bits & (~0ULL << (id + 1));
+            if (hi) return __builtin_ctzll(hi);
+        }
+        return __builtin_ctzll(bits);
+    };
+
+    for (;;) {
+        const uint64_t m = active_mask.load(std::memory_order_relaxed) & ~self_bit;
+        if (!m) break;
+        const uint64_t local = m & peer_mask;
+        const int vic = local ? pick_rot(local) : pick_rot(m);
+        uint64_t v = st[vic].fb.load(std::memory_order_relaxed);
+        const uint32_t fr = (uint32_t)(v >> 32), bk = (uint32_t)v;
+        if (fr >= bk) {
+            active_mask.fetch_and(~(1ULL << vic), std::memory_order_relaxed);
+            continue;
+        }
+        if (st[vic].fb.compare_exchange_weak(v, v - 1, std::memory_order_relaxed)) {
+            if (fr >= bk - 1) active_mask.fetch_and(~(1ULL << vic), std::memory_order_relaxed);
+            f(vic, (int)bk - 1);
+            ns++;
         }
     }
     if (stolen && ns) stolen->fetch_add(ns, std::memory_order_relaxed);
@@ -644,12 +666,14 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
     using clk = std::chrono::steady_clock;
     auto t0 = clk::now();
     const int nt = nt_;
-    uint64_t nb = barbase_[g & 15];   // barriers passed (5 per run; the counter only grows)
+    uint64_t nb = barbase_[g & 15];   // barriers passed (5 per run; strictly monotonic)
     static const bool prof_env = (getenv("DSV4_LANEPROF") && atoi(getenv("DSV4_LANEPROF")) != 0) ||
                                  (getenv("DSV4_XRAY") && atoi(getenv("DSV4_XRAY")) != 0);
     const bool prof = prof_env;
     auto tp = t0;
     int ph = 0;
+    // Zero-contention cache-line-isolated barrier (wdone_[id] -> bar_go_ / done_gen_):
+    // eliminates 5 x nt cross-CCD RFO storms per layer!
     auto bar = [&] {
         if (prof) {
             const auto tn = clk::now();
@@ -657,14 +681,18 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
             tp = tn;
         }
         nb++;
-        uint64_t target = nb * (uint64_t)nt;
-        bar_.fetch_add(1, std::memory_order_acq_rel);
-        while (bar_.load(std::memory_order_acquire) < target) _mm_pause();
+        if (id > 0) {
+            wdone_[id].v.store(nb, std::memory_order_release);
+            while (bar_go_.load(std::memory_order_acquire) < nb) _mm_pause();
+        } else {
+            for (int w = 1; w < nt; w++)
+                while (wdone_[w].v.load(std::memory_order_acquire) < nb) _mm_pause();
+            bar_go_.store(nb, std::memory_order_release);
+        }
         if (prof) {
             const auto ta = clk::now();
             prof_[id].wait += std::chrono::duration<double, std::milli>(ta - tp).count();
             tp = ta;
-            if (ph == 5) prof_[id].n++;
         }
     };
     // phase 0: activation prep. R13: (row, 128-column group) units over the threads; quant_row works per group of
@@ -687,7 +715,17 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
     for (int r = id; r < R_; r += nt) {
         const float* xr = xrow((size_t)r * D, D, xtmp);
         if (any_fp4 && fp4_i16) {
-            mxfp4_cpu::quant_row_f32_i16_avx2(xr, D, &aq16_[(size_t)r * D], &as16_[(size_t)r * (D / 32)]);
+            int16_t* dst_q = &aq16_[(size_t)r * D];
+            float* dst_s = &as16_[(size_t)r * (D / 32)];
+            mxfp4_cpu::quant_row_f32_i16_avx2(xr, D, dst_q, dst_s);
+            const int nps = row_p1_cnt_[r];
+            for (int k = 0; k < nps; k++) {
+                const auto& ps = row_p1_slots_[r][k];
+                for (int gr = 0; gr < D / 32; gr++) {
+                    memcpy(&aq16_p_[(size_t)ps.base_q + ((size_t)gr * ps.M + ps.idx) * 32], dst_q + (size_t)gr * 32, 64);
+                    as16_p_[(size_t)ps.base_s + (size_t)gr * ps.M + ps.idx] = dst_s[gr];
+                }
+            }
         } else if (any_fp4 && fp4_f32) {
             mxfp4_cpu::prep_row_scalar(xr, D, &af32e_[(size_t)r * (D / 2)], &af32o_[(size_t)r * (D / 2)]);
         } else {
@@ -702,7 +740,19 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
             const size_t c0 = (size_t)(u % NG0) * 128;
             const float* xr = xrow((size_t)r * D + c0, 128, xtmp);
             if (any_fp4 && fp4_i16) {
-                mxfp4_cpu::quant_row_f32_i16_avx2(xr, 128, &aq16_[(size_t)r * D + c0], &as16_[((size_t)r * D + c0) / 32]);
+                int16_t* dst_q = &aq16_[(size_t)r * D + c0];
+                float* dst_s = &as16_[((size_t)r * D + c0) / 32];
+                mxfp4_cpu::quant_row_f32_i16_avx2(xr, 128, dst_q, dst_s);
+                const int nps = row_p1_cnt_[r];
+                const int gr0 = (int)(c0 >> 5);
+                for (int k = 0; k < nps; k++) {
+                    const auto& ps = row_p1_slots_[r][k];
+                    for (int dg = 0; dg < 4; dg++) {
+                        const int gr = gr0 + dg;
+                        memcpy(&aq16_p_[(size_t)ps.base_q + ((size_t)gr * ps.M + ps.idx) * 32], dst_q + (size_t)dg * 32, 64);
+                        as16_p_[(size_t)ps.base_s + (size_t)gr * ps.M + ps.idx] = dst_s[dg];
+                    }
+                }
             } else if (any_fp4 && fp4_f32) {
                 mxfp4_cpu::prep_row_scalar(xr, 128, &af32e_[(size_t)r * (D / 2) + c0 / 2],
                                            &af32o_[(size_t)r * (D / 2) + c0 / 2]);
@@ -726,15 +776,6 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
     bar();
     auto t1 = clk::now();
     const LutV lut3 = lut_load(lut3_), lut2 = lut_load(lut2_);
-    // Per-thread cached group-major INT16 packed activations for MXFP4 multi-row (packed once per group per run!)
-    struct Fp4PackCache {
-        uint64_t gen = ~0ull;
-        const void* own = nullptr;
-        int grp = -1, c0 = -1, K = 0, M = 0;
-        alignas(64) int16_t xp[8 * D];
-        alignas(64) float sp[8 * (D / 32)];
-    };
-    static thread_local Fp4PackCache tl_p1, tl_p3;
 
     // phase 1: gate / up, 16-row blocks of (job, matrix 0/1)
     const int BG = INTER / 16;
@@ -758,19 +799,10 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
                                                           &aq16_[(size_t)r * D], &as16_[(size_t)r * (D / 32)],
                                                           1, yo, gb1 * 16);
                     } else {
-                        if (tl_p1.gen != g || tl_p1.own != this || tl_p1.grp != gg || tl_p1.c0 != c0) {
-                            const int16_t* xr[8];
-                            const float* sr[8];
-                            for (int i = 0; i < M; i++) {
-                                const int r = jobs_[gj_[g0 + c0 + i]].row;
-                                xr[i] = &aq16_[(size_t)r * D];
-                                sr[i] = &as16_[(size_t)r * (D / 32)];
-                            }
-                            mxfp4_cpu::pack_group_major_i16(xr, sr, D, M, tl_p1.xp, tl_p1.sp);
-                            tl_p1.gen = g; tl_p1.own = this; tl_p1.grp = gg; tl_p1.c0 = c0; tl_p1.K = D; tl_p1.M = M;
-                        }
+                        const auto& ps = job_p1_[gj_[g0 + c0]];
                         mxfp4_cpu::matvec_i16_packed_avx2(mv[m].q, (const uint8_t*)mv[m].s, D, r0, r1,
-                                                          tl_p1.xp, tl_p1.sp, M, yo, gb1 * 16);
+                                                          &aq16_p_[ps.base_q], &as16_p_[ps.base_s],
+                                                          M, yo, gb1 * 16);
                     }
                 } else {
                     const float *xe[8], *xo[8];
@@ -880,18 +912,36 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         for (int gm = 0; gm < ng * 2; gm++)
             for (int b = gb0; b < gb1; b++) unit1(gm, b, gb1);
     } else
-        steal_loop(st1_.get(), id, nt, ccx_size_, [&](int v, int u) {   // unit u of thread v's range: (gm, block) in its order
+        steal_loop(st1_.get(), st1_mask_, id, nt, l3_peer_mask_[id], [&](int v, int u) {   // unit u of thread v's range: (gm, block) in its order
             int a0, a1;
             split_blocks(BG, v, nt, a0, a1);
             unit1(u / (a1 - a0), a0 + u % (a1 - a0), a1);
         }, prof ? &stolen1 : nullptr);
-    // Wave 6b (GLM bar_touch / Mistral 5 wait_touch): fast workers waiting at the Phase-1 / Phase-2 barriers
-    // warm their own upcoming Phase-3 w2 rows into L2/L3 cache instead of spinning idle! (DSV4_NOBARTOUCH=1 off)
-    static const bool bar_touch_on = !(getenv("DSV4_NOBARTOUCH") && atoi(getenv("DSV4_NOBARTOUCH")) != 0);
+    // Wave 6b (GLM bar_touch / Mistral 5 wait_touch) + P0-1.1 zero-contention barrier:
+    // fast workers waiting at Phase-1 / Phase-2 barriers warm their own upcoming Phase-3 w2 rows into L2/L3!
+    const bool bar_touch_on = bar_touch_;
     int bt_gg = 0, bt_r = 0;
     int bt_d0 = 0, bt_d1 = 0;
     split_blocks(D / 16, id, nt, bt_d0, bt_d1);
     bt_r = bt_d0 * 16;
+    auto touch_one_w2 = [&]() -> bool {
+        if (!bar_touch_on || bt_gg >= ng || bt_r >= bt_d1 * 16) return false;
+        const CpuJob& J0 = jobs_[gj_[gs_[bt_gg]]];
+        const int mf = mat_fmt((XFmt)J0.fmt, 2);
+        if (mf == XF_FP4 && !J0.w2t) {
+            MatView mv[3];
+            expert_views((XFmt)J0.fmt, J0.base, mv);
+            const char* qr = (const char*)(mv[2].q + (size_t)bt_r * (INTER / 2));
+            for (int off = 0; off < INTER / 2; off += 64) _mm_prefetch(qr + off, _MM_HINT_T1);
+            const char* sr = (const char*)((const uint8_t*)mv[2].s + (size_t)bt_r * (INTER / 32));
+            _mm_prefetch(sr, _MM_HINT_T1);
+            _mm_prefetch(sr + 64, _MM_HINT_T1);
+            if (++bt_r >= bt_d1 * 16) { bt_r = bt_d0 * 16; bt_gg++; }
+            return true;
+        }
+        bt_gg++;
+        return true;
+    };
     auto bar_touch_w2 = [&] {
         if (prof) {
             const auto tn = clk::now();
@@ -899,34 +949,22 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
             tp = tn;
         }
         nb++;
-        uint64_t target = nb * (uint64_t)nt;
-        bar_.fetch_add(1, std::memory_order_acq_rel);
-        while (bar_.load(std::memory_order_acquire) < target) {
-            if (bar_touch_on && bt_gg < ng && bt_r < bt_d1 * 16) {
-                const CpuJob& J0 = jobs_[gj_[gs_[bt_gg]]];
-                const int mf = mat_fmt((XFmt)J0.fmt, 2);
-                if (mf == XF_FP4 && !J0.w2t) {
-                    MatView mv[3];
-                    expert_views((XFmt)J0.fmt, J0.base, mv);
-                    const char* qr = (const char*)(mv[2].q + (size_t)bt_r * (INTER / 2));
-                    for (int off = 0; off < INTER / 2; off += 64) _mm_prefetch(qr + off, _MM_HINT_T1);
-                    const char* sr = (const char*)((const uint8_t*)mv[2].s + (size_t)bt_r * (INTER / 32));
-                    _mm_prefetch(sr, _MM_HINT_T1);
-                    _mm_prefetch(sr + 64, _MM_HINT_T1);
-                    if (++bt_r >= bt_d1 * 16) { bt_r = bt_d0 * 16; bt_gg++; }
-                    continue;
-                } else {
-                    bt_gg++;
-                    continue;
-                }
+        if (id > 0) {
+            wdone_[id].v.store(nb, std::memory_order_release);
+            while (bar_go_.load(std::memory_order_acquire) < nb) {
+                if (!touch_one_w2()) _mm_pause();
             }
-            _mm_pause();
+        } else {
+            for (int w = 1; w < nt; w++)
+                while (wdone_[w].v.load(std::memory_order_acquire) < nb) {
+                    if (!touch_one_w2()) _mm_pause();
+                }
+            bar_go_.store(nb, std::memory_order_release);
         }
         if (prof) {
             const auto ta = clk::now();
             prof_[id].wait += std::chrono::duration<double, std::milli>(ta - tp).count();
             tp = ta;
-            if (ph == 5) prof_[id].n++;
         }
     };
     if (sv1) saved_.fetch_add(sv1, std::memory_order_relaxed);   // [d14-200-s1t7-wire]
@@ -995,10 +1033,20 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         q_fp8_row(h + c0, 128);
         float* sums = &hscl_[(size_t)j * HS];
         if (mat_fmt((XFmt)jobs_[j].fmt, 2) == XF_FP4) {
-            if (fp4_i16)
-                mxfp4_cpu::quant_row_f32_i16_avx2(h + c0, 128, &hq16_[(size_t)j * INTER + c0],
-                                                  &hs16_[((size_t)j * INTER + c0) / 32]);
-            else if (fp4_f32)
+            if (fp4_i16) {
+                int16_t* dst_q = &hq16_[(size_t)j * INTER + c0];
+                float* dst_s = &hs16_[((size_t)j * INTER + c0) / 32];
+                mxfp4_cpu::quant_row_f32_i16_avx2(h + c0, 128, dst_q, dst_s);
+                const auto& ps = job_p3_[j];
+                if (ps.M >= 2) {
+                    const int gr0 = c0 >> 5;
+                    for (int dg = 0; dg < 4; dg++) {
+                        const int gr = gr0 + dg;
+                        memcpy(&hq16_p_[(size_t)ps.base_q + ((size_t)gr * ps.M + ps.idx) * 32], dst_q + (size_t)dg * 32, 64);
+                        hs16_p_[(size_t)ps.base_s + (size_t)gr * ps.M + ps.idx] = dst_s[dg];
+                    }
+                }
+            } else if (fp4_f32)
                 mxfp4_cpu::prep_row_scalar(h + c0, 128, &hf32e_[(size_t)j * (INTER / 2) + c0 / 2],
                                            &hf32o_[(size_t)j * (INTER / 2) + c0 / 2]);
             else
@@ -1025,9 +1073,18 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         q_fp8_row(h, INTER);
         float* sums = &hscl_[(size_t)j * HS];
         if (mat_fmt((XFmt)jobs_[j].fmt, 2) == XF_FP4) {
-            if (fp4_i16)
-                mxfp4_cpu::quant_row_f32_i16_avx2(h, INTER, &hq16_[(size_t)j * INTER], &hs16_[(size_t)j * (INTER / 32)]);
-            else if (fp4_f32)
+            if (fp4_i16) {
+                int16_t* dst_q = &hq16_[(size_t)j * INTER];
+                float* dst_s = &hs16_[(size_t)j * (INTER / 32)];
+                mxfp4_cpu::quant_row_f32_i16_avx2(h, INTER, dst_q, dst_s);
+                const auto& ps = job_p3_[j];
+                if (ps.M >= 2) {
+                    for (int gr = 0; gr < INTER / 32; gr++) {
+                        memcpy(&hq16_p_[(size_t)ps.base_q + ((size_t)gr * ps.M + ps.idx) * 32], dst_q + (size_t)gr * 32, 64);
+                        hs16_p_[(size_t)ps.base_s + (size_t)gr * ps.M + ps.idx] = dst_s[gr];
+                    }
+                }
+            } else if (fp4_f32)
                 mxfp4_cpu::prep_row_scalar(h, INTER, &hf32e_[(size_t)j * (INTER / 2)], &hf32o_[(size_t)j * (INTER / 2)]);
             else
                 quant_row(h, INTER, &hq_[(size_t)j * INTER], sums, nullptr, nullptr, &sums[INTER / 32]);
@@ -1111,19 +1168,10 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
                                                           &hq16_[(size_t)j * INTER], &hs16_[(size_t)j * (INTER / 32)],
                                                           1, yo, db1 * 16);
                     } else {
-                        if (tl_p3.gen != g || tl_p3.own != this || tl_p3.grp != gg || tl_p3.c0 != c0) {
-                            const int16_t* hr[8];
-                            const float* sr[8];
-                            for (int i = 0; i < M; i++) {
-                                const int j = gj_[g0 + c0 + i];
-                                hr[i] = &hq16_[(size_t)j * INTER];
-                                sr[i] = &hs16_[(size_t)j * (INTER / 32)];
-                            }
-                            mxfp4_cpu::pack_group_major_i16(hr, sr, INTER, M, tl_p3.xp, tl_p3.sp);
-                            tl_p3.gen = g; tl_p3.own = this; tl_p3.grp = gg; tl_p3.c0 = c0; tl_p3.K = INTER; tl_p3.M = M;
-                        }
+                        const auto& ps = job_p3_[gj_[g0 + c0]];
                         mxfp4_cpu::matvec_i16_packed_avx2(mv[2].q, (const uint8_t*)mv[2].s, INTER, b * 16, b * 16 + 16,
-                                                          tl_p3.xp, tl_p3.sp, M, yo, db1 * 16);
+                                                          &hq16_p_[ps.base_q], &hs16_p_[ps.base_s],
+                                                          M, yo, db1 * 16);
                     }
                 } else {
                     const float *he[8], *ho[8];
@@ -1204,7 +1252,7 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         for (int gg = 0; gg < ng; gg++)
             for (int b = db0; b < db1; b++) unit3(gg, b, db1);
     } else
-        steal_loop(st3_.get(), id, nt, ccx_size_, [&](int v, int u) {
+        steal_loop(st3_.get(), st3_mask_, id, nt, l3_peer_mask_[id], [&](int v, int u) {
             int a0, a1;
             split_blocks(BD, v, nt, a0, a1);
             unit3(u / (a1 - a0), a0 + u % (a1 - a0), a1);
@@ -1228,8 +1276,20 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
                 for (int c = c0; c < c1; c++) yr[c] += s[c];
             }
     }
-    if (id == 0) {
-        auto t5 = clk::now();
+    if (prof) {
+        const auto tn = clk::now();
+        prof_[id].ph[ph++] += std::chrono::duration<double, std::milli>(tn - tp).count();
+        tp = tn;
+        prof_[id].n++;
+    }
+    nb++;
+    if (id > 0) {
+        wdone_[id].v.store(nb, std::memory_order_release);
+    } else {
+        for (int w = 1; w < nt; w++)
+            while (wdone_[w].v.load(std::memory_order_acquire) < nb) _mm_pause();
+        const auto t5 = clk::now();
+        if (prof) prof_[0].wait += std::chrono::duration<double, std::milli>(t5 - tp).count();
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         last_ms[0] = ms(t0, t1);
         last_ms[1] = ms(t1, t2);
@@ -1237,8 +1297,8 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
         last_ms[3] = ms(t3, t4);
         last_ms[4] = ms(t4, t5);
         last_saved = (double)saved_.exchange(0, std::memory_order_relaxed);   // [d14-200-s1t7-wire] (all adds before barrier 4)
+        done_gen_.store(g, std::memory_order_release);
     }
-    bar();
 }
 
 // ---------------------------------------------------------------- [dsv4-pf2-cpu] prefill experts on the CPU

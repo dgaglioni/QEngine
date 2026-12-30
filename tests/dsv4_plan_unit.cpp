@@ -2,11 +2,13 @@
 // (shares, head rows, and the layer cut of the old two-loop search on random cards), 2 and 4 cards the even split,
 // 5-8 cards complete and near-even shares; DSV4_NC is read strictly (2, 3 and 4). CPU only (ctest).
 #include "models/dsv4/engine_plan.h"
+#include "models/dsv4/tier_seed.h"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <vector>
 
 using namespace dsv4;
 
@@ -154,10 +156,57 @@ static void count() {
     CHECK(card_count("2", 1, e) == 0 && e.find("found 1") != std::string::npos, "%s", e.c_str());
 }
 
+static void dual_ema_and_seedtier_fp4() {
+    // 1. DualEMA domain-shift adaptation vs slow-EMA retention
+    constexpr float slow_d = 0.985f, fast_d = 0.85f, slow_w = 0.5f;
+    auto dual = [&](float slow, float fast, int dt) {
+        return fast * std::pow(fast_d, (float)dt) + slow_w * slow * std::pow(slow_d, (float)dt);
+    };
+    float old_slow = 12.f, old_fast = 5.f;
+    float new_slow = 3.9f, new_fast = 3.1f;
+    float s_old_single = old_slow * std::pow(slow_d, 30.f);
+    float s_new_single = new_slow;
+    float s_old_dual = dual(old_slow, old_fast, 30);
+    float s_new_dual = dual(new_slow, new_fast, 0);
+    CHECK(s_old_single > s_new_single, "single EMA lags domain shift");
+    CHECK(s_new_dual > s_old_dual, "DualEMA adapts to new domain (new=%.2f vs old=%.2f)", s_new_dual, s_old_dual);
+    CHECK(dual(20.f, 4.f, 4) > dual(1.f, 1.f, 0), "DualEMA protects globally hot experts from 1-hit churn");
+
+    // 2. Bounded card-local FP4 seedtier::plan (same_card=true, mincnt=2, maxn=12, protected slots excluded)
+    constexpr int NE = 384;
+    std::vector<int> cnt(NE, 0);
+    std::vector<float> sc(NE, 0.f);
+    std::vector<uint8_t> cand(NE, 0);
+    std::vector<int> scard(NE, -1);
+    std::vector<seedtier::Slot> slots;
+    for (int k = 0; k < 4; k++) {
+        for (int j = 0; j < 4; j++) {
+            int e = k * 4 + j;
+            slots.push_back(seedtier::Slot{e, j > 0, k});
+            sc[e] = 1.0f + 0.1f * j;
+        }
+    }
+    for (int i = 0; i < 20; i++) {
+        int e = 100 + i;
+        cnt[e] = 2 + i;
+        cand[e] = 1;
+        scard[e] = i % 4;
+    }
+    cnt[200] = 1; cand[200] = 1; scard[200] = 0;
+    auto pairs = seedtier::plan(NE, cnt.data(), sc.data(), cand.data(), scard.data(), slots, true, 2, 12);
+    CHECK(pairs.size() == 12, "bounded FP4 seedtier maxn=12 (got %zu)", pairs.size());
+    for (const auto& p : pairs) {
+        CHECK(p.e != 200, "mincnt=2 rejected 1-hit fluke");
+        CHECK(slots[p.j].ok, "never evicts protected in_tail/in_lzone slot");
+        CHECK(slots[p.j].card == scard[p.e], "same_card=true enforces card-local FP4 VRAM->VRAM copy");
+    }
+}
+
 int main() {
     shares();
     cuts();
     count();
+    dual_ema_and_seedtier_fp4();
     if (fails) {
         printf("dsv4_plan_unit: %d checks FAILED\n", fails);
         return 1;

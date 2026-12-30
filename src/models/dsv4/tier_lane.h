@@ -53,10 +53,14 @@ public:
     void prefetch(int n, const CpuJob* xs, const volatile int* stop, int stopval);
     void clear_pf() { pf_bases_.clear(); }
     long pf_lines = 0;
+    std::atomic<long> pf_cap_hits{0};
     int threads() const { return nt_; }
     double last_ms[5] = {};
     std::string prof_report(bool reset);
-    void copy_worker_prof(int& nw, long& runs, double* busy_ms, double* wait_ms, int max_w) const;
+    void reset_prof();
+    void copy_worker_prof(int& nw, long& runs, double* gu_ms, double* dn_ms, double* busy_ms, double* wait_ms, int max_w) const;
+    void set_bar_touch(bool on) { bar_touch_ = on; }
+    bool bar_touch() const { return bar_touch_; }
     void set_steal(bool on) { steal_ = on; }
     std::atomic<long> stolen1{0}, stolen3{0};
     int isa() const { return isa_; }
@@ -92,18 +96,27 @@ private:
     int ccx_size_ = 8;
     int spin_us_ = 3000;
     size_t l3_cap_bytes_ = 24u << 20;
+    bool bar_touch_ = true;
     bool dedicated_workers_ = true;  // true: nt_ background workers, caller unpinned; false: legacy
 public:
+    static constexpr int MAX_LANE_T = 64;
     struct alignas(64) Steal { std::atomic<uint64_t> fb{0}; };
+    struct alignas(64) WDone { std::atomic<uint64_t> v{0}; };
 private:
     bool steal_ = false;
     std::unique_ptr<Steal[]> st1_, st3_;
+    alignas(64) std::atomic<uint64_t> st1_mask_{0};
+    alignas(64) std::atomic<uint64_t> st3_mask_{0};
+    uint64_t l3_peer_mask_[MAX_LANE_T] = {};
     struct alignas(64) Prof { double ph[5] = {}; double wait = 0; long n = 0; };
     std::vector<Prof> prof_;
     int nt_ = 0;
     std::vector<std::thread> th_;
-    std::atomic<uint64_t> gen_{0}, bar_{0};
-    std::atomic<int> sleepers_{0};
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    WDone wdone_[MAX_LANE_T];
+    alignas(64) std::atomic<uint64_t> bar_go_{0};
+    alignas(64) std::atomic<uint64_t> done_gen_{0};
+    alignas(64) std::atomic<int> sleepers_{0};
     void bump_gen(uint64_t g) {
         gen_.store(g, std::memory_order_seq_cst);
         if (sleepers_.load(std::memory_order_seq_cst) > 0) gen_.notify_all();
@@ -129,10 +142,18 @@ private:
     std::vector<const uint8_t*> pf_bases_;
     std::vector<int> gj2_, gs2_;
     float* y_ = nullptr;
-    // Buffers: legacy 8-bit + new 15-bit INT16 interleaved + FP32 reference / scalar
+    // Buffers: legacy 8-bit + new 15-bit INT16 interleaved + shared pre-packed multi-row + FP32 reference / scalar
     std::vector<int8_t> aq4_, aq_, hq_;
     std::vector<int16_t> aq16_, hq16_;
     std::vector<float> as16_, hs16_;
+    // Shared pre-packed group-major INT16 activations (packed once in Phase 0 / Phase 2 — ZERO per-thread re-pack thrash!)
+    std::vector<int16_t> aq16_p_, hq16_p_;
+    std::vector<float> as16_p_, hs16_p_;
+    struct PackSlot { int base_q = 0, base_s = 0, idx = 0, M = 1; };
+    PackSlot job_p1_[MAXR * TOPK], job_p3_[MAXR * TOPK];
+    int grp_p1_off_[MAXR * TOPK] = {}, grp_p3_off_[MAXR * TOPK] = {};
+    int row_p1_cnt_[MAXR] = {};
+    PackSlot row_p1_slots_[MAXR][MAXR * TOPK];
     std::vector<float> af32e_, af32o_, hf32e_, hf32o_;
     std::vector<float> as32_, as128_, ascl_, gu_, hs_, hscl_, yj_;
     std::vector<float> hc_;

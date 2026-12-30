@@ -304,6 +304,56 @@
                 // check) stays as planned
                 if (fr2 + slack < (size_t)ns * XB + keep) ns = std::max(nmin, (int)((fr2 > keep ? fr2 - keep : 0) / XB));
                 vram_steal_hook(k, true);
+                if (E->dyn_fp4 && E->lz) {
+                    // P0-1.3 Native FP4 VMM-backed c.slots with contiguous loan zone right below [ns - nborrow, ns)
+                    bool use_vmm = lz_fp4_zones(E, c, ns);
+                    if (!use_vmm) {
+                        bool okf = true;
+                        size_t base0[12];
+                        for (int j = 0; j < 12; j++) base0[j] = c.lzb[j].base;
+                        for (auto& b : c.lzb) okf = okf && lz_buf_full(c, b);
+                        if (!okf) lz_cap_ctx(E, c, base0, keep);
+                        for (int t = 8; t < 12; t++)
+                            DCK(cudaMemcpy((void*)(uintptr_t)c.lzb[t].va, E->lz_rope[t - 8].data(),
+                                           std::min(c.lzb[t].cap, (size_t)o.maxctx * 32 * 4), cudaMemcpyHostToDevice));
+                        logf_("card %d: FP4 slots too few for loan zone: context buffers mapped in full (%d positions)\n",
+                              c.dev, E->ctx_cap ? E->ctx_cap : o.maxctx);
+                        lz_sync_base(E);
+                        DCK(cudaMemGetInfo(&fr2, &tot2));
+                        if (fr2 + slack < (size_t)ns * XB + keep) ns = std::max(nmin, (int)((fr2 > keep ? fr2 - keep : 0) / XB));
+                    }
+                    bool got = false;
+                    while (!got) {
+                        if (use_vmm && lz_fp4_zones(E, c, ns) && lz_slots_alloc(E, c, ns)) {
+                            got = true;
+                            break;
+                        }
+                        if (!use_vmm) {
+                            void* sp = nullptr;
+                            if (cudaMalloc(&sp, std::max<size_t>((size_t)ns * XB, 16)) == cudaSuccess) {
+                                c.slots = (uint8_t*)sp;
+                                g_mb[k][g_mtag] += (double)ns * XB;
+                                got = true;
+                                break;
+                            }
+                            cudaGetLastError();
+                        }
+                        DCK(cudaMemGetInfo(&fr2, &tot2));
+                        if (ns <= nmin && E->borrow) {
+                            const int C1 = E->o.chunk;
+                            tail_step();
+                            tail_log(C1);
+                            nmin = E->borrow ? std::min(ns, c.nborrow + 1) : 0;
+                            continue;
+                        }
+                        DCHECK(ns > nmin, "card %d: cannot allocate even %d VMM expert slots (%.2f GB free)", k, ns, fr2 / 1e9);
+                        const int fit = (int)((fr2 > keep ? fr2 - keep : 0) / XB);
+                        ns = std::max(nmin, fit < ns ? fit : ns - 16);
+                    }
+                    if (c.lz_vmm && c.lz_nmax[0] > 0)
+                        logf_("card %d: VMM FP4 slots: %d total, loan zone %d slots (%zu chunks = %.0f MB lendable)\n",
+                              c.dev, ns, c.lz_nmax[0], c.lzc.size(), (double)c.lzc.size() * (double)LZG / 1e6);
+                } else {
                 void* sp = nullptr;
                 while (cudaMalloc(&sp, std::max<size_t>((size_t)ns * XB, 16)) != cudaSuccess) {
                     cudaGetLastError();
@@ -322,6 +372,7 @@
                 }
                 c.slots = (uint8_t*)sp;
                 g_mb[k][g_mtag] += (double)ns * XB;
+                }
                 if (ns < ns0) {
                     // review r14 M1 / r15 L1: cut the coldest of the plan (rank order), but keep the nborrow coldest
                     // FP4-host experts as the new borrowable tail (they cost no host RAM there); review r15 M2: only the
@@ -711,6 +762,7 @@
                         W.dyn_e.push_back(e);
                         W.inpool[e] = 1;
                         W.score[e] = 3.f;   // review r4 M3: the converter's hot set is not churned at the start
+                        if (!W.score_fast.empty()) W.score_fast[e] = 3.f;
                         np[gs_card(W.h_slot[e])]++;
                     }
                 W.pend_e.assign(W.dpool.size(), -1);

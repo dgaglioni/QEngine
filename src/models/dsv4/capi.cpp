@@ -962,6 +962,35 @@ void dsv4_xray_set_trace(void* p, const char* path) {
     h->wait();
     xray_set_trace(h->e, path);
 }
+void dsv4_xray_set_tier_freeze(void* p, int on) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    h->wait();
+    xray_set_tier_freeze(h->e, on);
+}
+void dsv4_xray_log_first_token(void* p, const char* tag, const char* drafter, int prompt_len,
+                               int first_tok, double pf_ms, double draft_ms, int first_k) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    xray_log_first_token(h->e, tag, drafter, prompt_len, first_tok, pf_ms, draft_ms, first_k);
+}
+void dsv4_xray_flush_stamps(void* p) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    h->wait();
+    xray_flush_stamps(h->e);
+}
+int dsv4_verify_fixed_r(void* p, int R) {
+    ENGINE_CALL;
+    H* h = (H*)p;
+    if (!h || !h->e || h->next < 0) return -1;
+    h->wait();
+    if ((int)h->toks.size() + R + 16 > h->o.maxctx) return -1;
+    const int tok = verify_fixed_r(h->e, h->next, R);
+    h->toks.push_back(h->next);
+    h->next = tok;
+    return tok;
+}
 void dsv4_reload_knobs(void* p) {
     H* h = (H*)p;
     if (!h || !h->e) return;

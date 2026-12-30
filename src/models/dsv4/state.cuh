@@ -115,10 +115,11 @@ struct Layer {
     std::vector<int> pend_e;                  // expert being copied into each owned slot (-1 none)
     std::vector<cudaEvent_t> pend_ev;
     std::vector<float> score;                 // LFU score per expert (lazy decay)
+    std::vector<float> score_fast;            // P0-1.2 DualEMA fast score (0.85 decay; fast domain-shift adaptation)
     std::vector<int> score_t, miss_t;         // token of the last score update / last miss
     // [dsv4-rel-tierreset]: the tier state at the end of the load (seeded pool), restored per request on opt-in
     std::vector<int> seed_e, seed_score_t, seed_miss_t;
-    std::vector<float> seed_score;
+    std::vector<float> seed_score, seed_score_fast;
     std::vector<int8_t> inpool;               // FP4 dynamic tier: expert sits in one of this layer's pool slots
     std::vector<int8_t> pin;                  // [dsv4-rel-ram]: a GGUF seed without a host copy: static in its pool slot
     std::vector<int8_t> bor;                  // R9: evicted for the current prefill (workspace borrowing)
@@ -1028,6 +1029,7 @@ public:
     std::string ckpt_cache;     // Derived cache directory for native --ckpt (for --profile learned / usage)
     bool has_images() const { return img_st != nullptr || img_from_ckpt; }
     CpuCoreMap cpu_map;        // Portable CPU topology core partitioning (os / enq / lane)
+    double dram_bw_gb_s = 0.0; // Startup-probed host DRAM streaming read bandwidth (GB/s)
     XrayState xray;            // X-Ray diagnostic telemetry & adaptive DSpark optimizer
     bool m23conv = false;   // R16: host copies converted from the checkpoint at load (pack.json "convert": "m23")
     XFmt pfmt = XF_CB3;   // R16: format of the non-FP4 dynamic pool (cb3, or M23 for a Maya-budget pack)

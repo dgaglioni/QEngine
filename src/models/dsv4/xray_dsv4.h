@@ -1,19 +1,20 @@
 #pragma once
-// DSV4.1 X-Ray Diagnostics, Live Knob Reload, and Adaptive DSpark Optimal-Pruning (Huber RLS).
-// Ported from GLM-5.3-Flash (tools/glm/glm_xray_diag.py + glm_step.cu + glm_dflash2_engine.cu)
-// with zero overhead when DSV4_XRAY=0 / unset!
+// DSV4.1 X-Ray Diagnostics, Live Knob Reload, Multi-GPU Barrier-Anchored Rank-Skew Stamping,
+// and Adaptive DSpark Optimal-Pruning (Huber RLS).
+// Upgraded to full GLM-5.3-Flash X-Ray parity with zero overhead when DSV4_XRAY=0 / unset!
 //
 // Controls (all reloadable live via dsv4_reload_knobs() for single-load multi-probe sweeps!):
-// - DSV4_XRAY=1              : Enable per-layer, per-m, per-thread CPU straggler, Engram, and DSpark telemetry
+// - DSV4_XRAY=1              : Enable per-layer, per-R, per-thread CPU straggler, L3 prefetch, Engram, and DSpark telemetry
 // - DSV4_XRAY_STEPS=N        : Auto-dump summary every N passes (0 = dump only via C API / destroy)
-// - DSV4_XRAY_JSONL=PATH     : Per-step JSONL flight recorder (pos, R, accepted, draft_ms, attn_ms, moe_ms, lane_ms, eg_ms, cold)
-// - DSV4_STAMP=0..5          : Step-level phase timestamps & GPU event syncs
-// - DSV4_DF_OPT=1            : Enable adaptive 2-param Huber RLS + online p_cal(k) optimal DSpark pruning (default 0 for deterministic greedy)
-// - DSV4_DF_EFF_MIN=0.80     : Minimum efficiency threshold for pruning
+// - DSV4_XRAY_LAYER_TRACE=1  : Embed 40-layer per-step deltas inside each decode_step JSONL record
+// - DSV4_XRAY_JSONL=PATH     : Per-step JSONL flight recorder (first_token + decode_step records)
+// - DSV4_STAMP=4             : Multi-GPU %globaltimer barrier-anchored rank-skew stamping -> DSV4_STAMP_DUMP binary file
+// - DSV4_CPU_VERIFY=1|2      : Startup live CPU-vs-GPU MXFP4 numerical parity verification (0 = off)
+// - DSV4_DF_OPT=1            : Enable adaptive 2-param Huber RLS + online p_cal(k) optimal DSpark pruning
 // - DSV4_FP4_MMA=1|0         : Toggle GPU MXFP4 Tensor-Core MMA vs legacy k_moe_gemv5
 // - DSV4_F8_MMA=1|0          : Toggle GPU FP8 dense Tensor-Core MMA (R>=2) vs k_gemv_f8
-// - DSV4_EG_SCALE_RAM=1|0    : Toggle native Engram scales preloaded in RAM (2x fewer NVMe IOPS)
-// - DSV4_EG_CACHE_GIB=auto|N : Hot-row Engram FP8 weight cache size in GiB (0 = off)
+// - DSV4_L3_MB=N             : Override aggregate L3 size (MiB) for L3-bounded prefetch cap (75%)
+// - DSV4_PREFETCH / DSV4_PF_EARLY / DSV4_EARLYMR / DSV4_NOBARTOUCH : Reloadable L3 prefetch controls
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +44,8 @@ struct XrayLayer {
     double lane_bytes = 0.0;
     long n_admit = 0;
     long n_pred_hit = 0, n_pred_tot = 0;
+    long n_pred_early_hit = 0, n_pred_early_tot = 0;
+    double pf_mb = 0.0;
 };
 
 struct XrayM {
@@ -60,21 +63,30 @@ struct XrayM {
     double lane_bytes = 0.0;
 };
 
+struct XrayStepLayerDelta {
+    int l = 0;
+    double route_ms = 0.0;
+    double lane_ms = 0.0;
+    double eg_ms = 0.0;
+    int cold = 0;
+    int hot = 0;
+    int ucold = 0;
+    int pf_hit = 0;
+    int pf_tot = 0;
+};
+
 // Adaptive 2-parameter per-R exponentially-weighted binned WLS model of verify pass latency T(R) = a + b * R
 // + online per-position conditional acceptance calibration p_cal(j).
-// Each R in [1..6] keeps independent bin memory so narrow-R stretches never collapse the slope b,
-// and Huber outlier clipping (delta=15 ms) suppresses OS/thermal spikes without clipping genuine hit-rate variance.
 struct DsparkOpt {
-    bool enabled = false;  // Opt-in via DSV4_DF_OPT=1 (stock dspark_tau=0.50 won Probe C A/B on narrative+code)
+    bool enabled = false;  // Opt-in via DSV4_DF_OPT=1
     double a = 11.0;      // fixed pass overhead ms (attention + dense + head + draft)
-    double b = 11.0;      // marginal cost per extra verify row ms (hybrid CPU cold MoE; adapts to any rig)
-    double a0 = 11.0, b0 = 11.0;   // gentle prior anchor
+    double b = 11.0;      // marginal cost per extra verify row ms (hybrid CPU cold MoE)
+    double a0 = 11.0, b0 = 11.0;
     double bin_t[7] = {0.0, 22.0, 33.0, 44.0, 55.0, 66.0, 77.0};
     double bin_w[7] = {};
     double bin_decay = 0.985;
     double huber_delta = 15.0;
     long n_obs = 0;
-    // Per-depth calibration scale: ratio of realized accept to raw sigmoid(dconf)
     double cal_num[5] = {8.0, 8.0, 8.0, 8.0, 8.0};
     double cal_den[5] = {8.0, 8.0, 8.0, 8.0, 8.0};
     long k_hist[6] = {};
@@ -89,7 +101,6 @@ struct DsparkOpt {
     }
 
     void refit() {
-        // Weighted least squares over per-R bins + adaptive prior anchor (vanishes once >=2 R bins have data!)
         double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
         int nbins = 0;
         for (int r = 1; r <= 6; r++) {
@@ -142,7 +153,6 @@ struct DsparkOpt {
         }
     }
 
-    // Choose optimal draft count k* in [0..max_nd] maximizing expected tokens / ms = (1 + sum_{j<k} prod_{i<=j} p_cal[i]) / T(k+1)
     int choose_nd(int max_nd, const float* raw_p) {
         max_nd = std::clamp(max_nd, 0, 5);
         double best_rate = -1.0;
@@ -151,7 +161,6 @@ struct DsparkOpt {
         double exp_toks = 1.0;
         for (int k = 0; k <= max_nd; k++) {
             if (k > 0) {
-                // Clamp calibration scale <= 1.0 so high-confidence (0.9->1.0) hits never over-inflate boundary drafts!
                 const double scale = std::clamp(cal_num[k - 1] / std::max(1e-6, cal_den[k - 1]), 0.40, 1.00);
                 const double pj = std::clamp((double)raw_p[k - 1] * scale, 0.0, 0.995);
                 cum_p *= pj;
@@ -170,19 +179,32 @@ struct DsparkOpt {
 };
 
 struct XrayState {
+    static constexpr int STAMP_MAX_STEPS = 256;
+    static constexpr int STAMP_SLOTS = 4;  // 0=pre_x2, 1=post_x2(barrier), 2=pre_x5, 3=post_x5
+
     bool on = false;
+    bool tier_freeze = false;
+    bool layer_trace = false;
     int dump_every = 0;
     int stamp = 0;
+    std::string stamp_dump_path;
     std::string jsonl_path;
     FILE* jsonl_fp = nullptr;
     std::mutex mu;
 
     long passes = 0;
     long tokens = 0;
+    long step_idx = 0;
     double total_ms = 0.0;
     double prefill_ms = 0.0;
     long prefill_toks = 0;
     long prefill_calls = 0;
+
+    // Hardware / L3 telemetry
+    int l3_mb = 0;
+    std::string l3_src = "probed";
+    size_t l3_cap_bytes = 0;
+    long pf_cap_hits = 0;
 
     // Engram telemetry
     std::atomic<long long> eg_cache_hits{0};
@@ -198,12 +220,28 @@ struct XrayState {
     XrayLayer layers[NL] = {};
     XrayM by_r[MAXR + 1] = {};
 
-    // CPU lane per-worker straggler stats (rdtsc cycles)
+    // Per-position DSpark calibration telemetry (independent of DsparkOpt enabled/disabled!)
+    long pos_tested[5] = {};
+    long pos_acc[5] = {};
+    double pos_pcal_sum[5] = {};
+
+    // CPU lane per-worker straggler stats (synced from CpuLane::copy_worker_prof in xray_dump)
     static constexpr int MAX_W = 64;
     int n_workers = 0;
+    double worker_gu_ms[MAX_W] = {};
+    double worker_dn_ms[MAX_W] = {};
     double worker_busy_ms[MAX_W] = {};
     double worker_wait_ms[MAX_W] = {};
     long worker_runs = 0;
+    long stolen1 = 0;
+    long stolen3 = 0;
+
+    // Multi-GPU %globaltimer rank-skew stamp buffer (allocated ONLY when DSV4_STAMP=4)
+    static constexpr int STAMP_MAX_CARDS = 8;
+    int stamp_nc = 0;
+    int stamp_step = 0;
+    uint64_t* stamp_host = nullptr;   // pinned mapped [STAMP_MAX_STEPS][stamp_nc][NL][STAMP_SLOTS]
+    uint64_t* stamp_dev[STAMP_MAX_CARDS] = {};
 
     // Adaptive DSpark optimizer
     DsparkOpt df_opt;
@@ -212,10 +250,14 @@ struct XrayState {
         std::lock_guard<std::mutex> lk(mu);
         const char* v = getenv("DSV4_XRAY");
         on = v && *v && atoi(v) != 0;
+        const char* lt = getenv("DSV4_XRAY_LAYER_TRACE");
+        layer_trace = lt && *lt && atoi(lt) != 0;
         const char* ds = getenv("DSV4_XRAY_STEPS");
         dump_every = (ds && *ds) ? std::max(0, atoi(ds)) : 0;
         const char* st = getenv("DSV4_STAMP");
         stamp = (st && *st) ? atoi(st) : 0;
+        const char* sp = getenv("DSV4_STAMP_DUMP");
+        if (sp && *sp) stamp_dump_path = sp;
         const char* dfo = getenv("DSV4_DF_OPT");
         df_opt.enabled = (dfo && *dfo && atoi(dfo) != 0);
         const char* jp = getenv("DSV4_XRAY_JSONL");
@@ -231,6 +273,7 @@ struct XrayState {
         std::lock_guard<std::mutex> lk(mu);
         if (jsonl_fp) { fclose(jsonl_fp); jsonl_fp = nullptr; }
         jsonl_path = (path && *path) ? path : "";
+        step_idx = 0;
         if (!jsonl_path.empty()) {
             jsonl_fp = fopen(jsonl_path.c_str(), "w");
             on = true;
@@ -239,29 +282,93 @@ struct XrayState {
 
     void reset() {
         std::lock_guard<std::mutex> lk(mu);
-        passes = 0; tokens = 0; total_ms = 0.0;
+        passes = 0; tokens = 0; step_idx = 0; total_ms = 0.0;
         prefill_ms = 0.0; prefill_toks = 0; prefill_calls = 0;
         eg_cache_hits = 0; eg_cache_misses = 0; eg_nvme_reads = 0; eg_scale_ram_hits = 0;
         mxfp4_mma_calls = 0; f8_mma_calls = 0;
+        pf_cap_hits = 0; stolen1 = 0; stolen3 = 0;
         for (int l = 0; l < NL; l++) layers[l] = XrayLayer{};
         for (int r = 0; r <= MAXR; r++) by_r[r] = XrayM{};
-        for (int w = 0; w < MAX_W; w++) { worker_busy_ms[w] = 0.0; worker_wait_ms[w] = 0.0; }
+        for (int j = 0; j < 5; j++) { pos_tested[j] = 0; pos_acc[j] = 0; pos_pcal_sum[j] = 0.0; }
+        for (int w = 0; w < MAX_W; w++) {
+            worker_gu_ms[w] = 0.0; worker_dn_ms[w] = 0.0;
+            worker_busy_ms[w] = 0.0; worker_wait_ms[w] = 0.0;
+        }
         worker_runs = 0;
+        stamp_step = 0;
     }
 
-    void log_step_jsonl(int pos, int R, int accepted, double wall_ms, double draft_ms,
-                        double route_ms, double lane_ms, double head_ms, double eg_ms,
-                        int ncold, int nhot, double lane_bytes) {
+    void flush_stamps() {
+        if (!stamp_host || stamp_step <= 0 || stamp_dump_path.empty()) return;
+        FILE* f = fopen(stamp_dump_path.c_str(), "wb");
+        if (!f) return;
+        // Binary header: magic(4), version(4), steps(4), nc(4), nl(4), slots(4) = 24 bytes
+        const uint32_t hdr[6] = {0x34565344u, 1u, (uint32_t)stamp_step, (uint32_t)stamp_nc, (uint32_t)NL, (uint32_t)STAMP_SLOTS};
+        fwrite(hdr, sizeof(uint32_t), 6, f);
+        const size_t nvals = (size_t)stamp_step * (size_t)stamp_nc * (size_t)NL * (size_t)STAMP_SLOTS;
+        fwrite(stamp_host, sizeof(uint64_t), nvals, f);
+        fclose(f);
+    }
+
+    void log_first_token_jsonl(const char* tag, const char* drafter, int prompt_len, int first_tok,
+                               double pf_ms, double draft_ms, int first_k) {
         if (!jsonl_fp) return;
         std::lock_guard<std::mutex> lk(mu);
         if (!jsonl_fp) return;
         fprintf(jsonl_fp,
-                "{\"pos\":%d,\"R\":%d,\"acc\":%d,\"wall_ms\":%.3f,\"draft_ms\":%.3f,"
-                "\"route_ms\":%.3f,\"lane_ms\":%.3f,\"head_ms\":%.3f,\"eg_ms\":%.3f,"
-                "\"ncold\":%d,\"nhot\":%d,\"lane_mb\":%.2f,\"df_a\":%.3f,\"df_b\":%.3f}\n",
-                pos, R, accepted, wall_ms, draft_ms, route_ms, lane_ms, head_ms, eg_ms,
-                ncold, nhot, lane_bytes / 1e6, df_opt.a, df_opt.b);
+                "{\"type\":\"first_token\",\"tag\":\"%s\",\"drafter\":\"%s\",\"prompt_len\":%d,"
+                "\"first_tok\":%d,\"pf_ms\":%.3f,\"first_draft_ms\":%.3f,\"first_k\":%d}\n",
+                tag ? tag : "", drafter ? drafter : "dspark", prompt_len, first_tok, pf_ms, draft_ms, first_k);
         fflush(jsonl_fp);
+    }
+
+    void log_step_jsonl(int pos, int R, int accepted, const char* drafter,
+                        double wall_ms, double draft_ms, double route_ms, double lane_ms,
+                        double head_ms, double commit_ms, double eg_ms,
+                        int ncold, int nhot, int ucold, double lane_bytes,
+                        int pf_hit, int pf_tot, const float* p_cal, int nd_cal,
+                        const XrayStepLayerDelta* ldelta = nullptr) {
+        if (!jsonl_fp) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!jsonl_fp) return;
+        const long idx = ++step_idx;
+        const double bw = lane_ms > 1e-6 ? (lane_bytes / 1e6 / lane_ms) : 0.0;
+        fprintf(jsonl_fp,
+                "{\"type\":\"decode_step\",\"idx\":%ld,\"pos\":%d,\"drafter\":\"%s\",\"R\":%d,\"acc\":%d,"
+                "\"wall_ms\":%.3f,\"draft_ms\":%.3f,\"route_ms\":%.3f,\"lane_ms\":%.3f,"
+                "\"head_ms\":%.3f,\"commit_ms\":%.3f,\"eg_ms\":%.3f,"
+                "\"ncold\":%d,\"nhot\":%d,\"ucold\":%d,\"lane_mb\":%.2f,\"lane_gb_s\":%.1f,"
+                "\"pf_hit\":%d,\"pf_tot\":%d,\"df_a\":%.3f,\"df_b\":%.3f,\"p_cal\":[",
+                idx, pos, drafter ? drafter : "dspark", R, accepted,
+                wall_ms, draft_ms, route_ms, lane_ms, head_ms, commit_ms, eg_ms,
+                ncold, nhot, ucold, lane_bytes / 1e6, bw, pf_hit, pf_tot, df_opt.a, df_opt.b);
+        for (int j = 0; j < nd_cal && j < 5; j++) {
+            if (j) fputc(',', jsonl_fp);
+            fprintf(jsonl_fp, "%.4f", p_cal ? p_cal[j] : 0.0f);
+        }
+        fputc(']', jsonl_fp);
+        if (ldelta && layer_trace) {
+            fputs(",\"layers\":[", jsonl_fp);
+            for (int l = 0; l < NL; l++) {
+                if (l) fputc(',', jsonl_fp);
+                const auto& d = ldelta[l];
+                fprintf(jsonl_fp, "{\"l\":%d,\"r\":%.3f,\"ln\":%.3f,\"eg\":%.3f,\"c\":%d,\"h\":%d,\"u\":%d,\"ph\":%d,\"pt\":%d}",
+                        d.l, d.route_ms, d.lane_ms, d.eg_ms, d.cold, d.hot, d.ucold, d.pf_hit, d.pf_tot);
+            }
+            fputc(']', jsonl_fp);
+        }
+        fputs("}\n", jsonl_fp);
+        fflush(jsonl_fp);
+    }
+
+    static double calc_imbal(const double* vals, int n, double div) {
+        if (n <= 1 || div <= 0.0) return 1.0;
+        std::vector<double> v;
+        v.reserve(n);
+        for (int i = 0; i < n; i++) v.push_back(vals[i] / div);
+        std::sort(v.begin(), v.end());
+        const double med = v[n / 2];
+        return med > 1e-6 ? (v.back() / med) : 1.0;
     }
 
     std::string dump_json() {
@@ -271,6 +378,18 @@ struct XrayState {
         const double pf_tps = prefill_ms > 0.0 ? (1000.0 * prefill_toks / prefill_ms) : 0.0;
         const long long egh = eg_cache_hits.load(), egm = eg_cache_misses.load();
         const double eg_hr = (egh + egm) > 0 ? (double)egh / (double)(egh + egm) : 0.0;
+        long tot_pt = 0, tot_ph = 0, tot_et = 0, tot_eh = 0;
+        double tot_pf_mb = 0.0;
+        for (int l = 0; l < NL; l++) {
+            tot_pt += layers[l].n_pred_tot;
+            tot_ph += layers[l].n_pred_hit;
+            tot_et += layers[l].n_pred_early_tot;
+            tot_eh += layers[l].n_pred_early_hit;
+            tot_pf_mb += layers[l].pf_mb;
+        }
+        const double pf_hr = tot_pt > 0 ? (double)tot_ph / (double)tot_pt : 0.0;
+        const double pfe_hr = tot_et > 0 ? (double)tot_eh / (double)tot_et : 0.0;
+
         o << "{";
         o << "\"passes\":" << passes << ",\"tokens\":" << tokens
           << ",\"total_ms\":" << total_ms << ",\"tok_s\":" << tps
@@ -278,6 +397,10 @@ struct XrayState {
           << ",\"prefill_ms\":" << prefill_ms << ",\"prefill_tok_s\":" << pf_tps
           << ",\"mxfp4_mma_calls\":" << mxfp4_mma_calls.load()
           << ",\"f8_mma_calls\":" << f8_mma_calls.load()
+          << ",\"l3\":{\"l3_mb\":" << l3_mb << ",\"src\":\"" << l3_src << "\",\"cap_mb\":" << (l3_cap_bytes >> 20)
+          << ",\"pf_cap_hits\":" << pf_cap_hits << ",\"pf_tot\":" << tot_pt << ",\"pf_hit\":" << tot_ph
+          << ",\"pf_hit_rate\":" << pf_hr << ",\"pfe_tot\":" << tot_et << ",\"pfe_hit\":" << tot_eh
+          << ",\"pfe_hit_rate\":" << pfe_hr << ",\"pf_mb_per_pass\":" << (passes > 0 ? tot_pf_mb / passes : 0.0) << "}"
           << ",\"engram\":{\"cache_hits\":" << egh << ",\"cache_misses\":" << egm
           << ",\"cache_hit_rate\":" << eg_hr << ",\"nvme_reads\":" << eg_nvme_reads.load()
           << ",\"scale_ram_hits\":" << eg_scale_ram_hits.load() << "}";
@@ -285,7 +408,17 @@ struct XrayState {
           << ",\"a_ms\":" << df_opt.a << ",\"b_ms\":" << df_opt.b << ",\"obs\":" << df_opt.n_obs
           << ",\"k_hist\":[" << df_opt.k_hist[0] << "," << df_opt.k_hist[1] << "," << df_opt.k_hist[2]
           << "," << df_opt.k_hist[3] << "," << df_opt.k_hist[4] << "," << df_opt.k_hist[5] << "]}";
-        o << ",\"by_r\":{";
+        o << ",\"df_pos\":[";
+        for (int j = 0; j < 5; j++) {
+            if (j) o << ",";
+            const double cnt = (double)pos_tested[j];
+            const double pred = cnt > 0 ? pos_pcal_sum[j] / cnt : 0.0;
+            const double act = cnt > 0 ? (double)pos_acc[j] / cnt : 0.0;
+            const double ratio = pred > 1e-6 ? (act / pred) : 1.0;
+            o << "{\"pos\":" << j << ",\"cnt\":" << pos_tested[j]
+              << ",\"pred_pcal\":" << pred << ",\"actual_acc\":" << act << ",\"ratio\":" << ratio << "}";
+        }
+        o << "],\"by_r\":{";
         bool first = true;
         for (int r = 1; r <= MAXR; r++) {
             const auto& m = by_r[r];
@@ -318,20 +451,24 @@ struct XrayState {
               << ",\"ucold\":" << (L.n_uniq_cold / c)
               << ",\"lane_gb_s\":" << bw
               << ",\"admit\":" << L.n_admit
+              << ",\"pf_hit\":" << L.n_pred_hit << ",\"pf_tot\":" << L.n_pred_tot
               << ",\"ph\":[" << (L.lane_ph[0] / c) << "," << (L.lane_ph[1] / c) << ","
               << (L.lane_ph[2] / c) << "," << (L.lane_ph[3] / c) << "," << (L.lane_ph[4] / c) << "]}";
         }
-        o << "],\"workers\":{\"n\":" << n_workers << ",\"runs\":" << worker_runs << ",\"busy_ms\":[";
         const double wc = std::max(1.0, (double)worker_runs);
-        for (int w = 0; w < n_workers && w < MAX_W; w++) {
-            if (w) o << ",";
-            o << (worker_busy_ms[w] / wc);
-        }
+        const double gu_imbal = calc_imbal(worker_gu_ms, n_workers, wc);
+        const double dn_imbal = calc_imbal(worker_dn_ms, n_workers, wc);
+        const double busy_imbal = calc_imbal(worker_busy_ms, n_workers, wc);
+        o << "],\"workers\":{\"n\":" << n_workers << ",\"runs\":" << worker_runs
+          << ",\"gu_imbal\":" << gu_imbal << ",\"dn_imbal\":" << dn_imbal << ",\"busy_imbal\":" << busy_imbal
+          << ",\"stolen1\":" << stolen1 << ",\"stolen3\":" << stolen3 << ",\"gu_ms\":[";
+        for (int w = 0; w < n_workers && w < MAX_W; w++) { if (w) o << ","; o << (worker_gu_ms[w] / wc); }
+        o << "],\"dn_ms\":[";
+        for (int w = 0; w < n_workers && w < MAX_W; w++) { if (w) o << ","; o << (worker_dn_ms[w] / wc); }
+        o << "],\"busy_ms\":[";
+        for (int w = 0; w < n_workers && w < MAX_W; w++) { if (w) o << ","; o << (worker_busy_ms[w] / wc); }
         o << "],\"wait_ms\":[";
-        for (int w = 0; w < n_workers && w < MAX_W; w++) {
-            if (w) o << ",";
-            o << (worker_wait_ms[w] / wc);
-        }
+        for (int w = 0; w < n_workers && w < MAX_W; w++) { if (w) o << ","; o << (worker_wait_ms[w] / wc); }
         o << "]}}";
         return o.str();
     }

@@ -415,6 +415,11 @@ void print_memory(Engine* E);
 void xray_reset(Engine* E);
 std::string xray_dump(Engine* E);
 void xray_set_trace(Engine* E, const char* path);
+void xray_set_tier_freeze(Engine* E, int on);
+void xray_log_first_token(Engine* E, const char* tag, const char* drafter, int prompt_len,
+                          int first_tok, double pf_ms, double draft_ms, int first_k);
+void xray_flush_stamps(Engine* E);
+int verify_fixed_r(Engine* E, int t, int R);
 void reload_knobs(Engine* E);
 
 }  // namespace dsv4

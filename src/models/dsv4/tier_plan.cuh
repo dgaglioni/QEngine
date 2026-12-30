@@ -13,7 +13,7 @@ static bool pred_on(const Engine* E, int R) {
 }
 // R11 early prediction of layer l (computed on layer l-1's owner at its routing): same card as l-1
 // Wave 6c: default ON for verify passes R=2..PRED_ROWS (proven +5.3% speculative decode with auto-sized L3 cap; DSV4_EARLYMR=0 off)
-static const bool g_early_mr = seedtier::env_switch(getenv("DSV4_EARLYMR"), true);
+static bool g_early_mr = seedtier::env_switch(getenv("DSV4_EARLYMR"), true);
 static const bool E_pfcov = getenv("DSV4_PFCOV") != nullptr;   // [dsv4-dec1-pfmr] coverage / window counters (host only)
 // [dsv4-dec1-plate] DSV4_PREDLATE=1: the same-layer predictor joins the main stream only after its input read (its
 // GEMV + routing on the side stream run beside the FFN boundary and the router; own buffers); its outputs feed only the
@@ -28,6 +28,7 @@ static int pred_pick(Engine* E, Layer& W, int l, int R, CpuJob* xs, std::vector<
 // tier update after a layer's routing; in a DSpark verify pass it waits for the accepted length so that rejected
 // draft rows never feed the scores or admissions (review r6 M1 / M2): spec_commit()
 static void dyn_route(Engine* E, Card& c, Layer& W, int l, const int* ids, int R, const float* w) {
+    if (E->xray.tier_freeze) return;
     int f[MAXR * TOPK];
     if (E->o.drop_w > 0) {   // R8 adaptive top-k: left-out choices (weight 0) are not uses (-1: skipped by dyn_update)
         for (int i = 0; i < R * TOPK; i++) f[i] = w[i] == 0.f ? -1 : ids[i];
@@ -385,6 +386,22 @@ static void pfx_schedule(Engine* E, int l, int n) {
 // queue behind it. With DSV4_GQ8CHK the checked path (gq8_in_peer: cpd waits for the pack, the checker reads after it)
 static void st_copy(Engine* E, Layer& W, Card& sc, cudaStream_t s, int j, const uint8_t* src, const char* site,
                     const cudaEvent_t* frees, int nf, std::atomic<uint8_t>* spk) {
+    if (E->dyn_fp4) {
+        // P0-1.2 Native FP4 zero-D2H card-local VRAM->VRAM seed copy (sc == dc via same_card=true):
+        // Victim already has a host copy (W.hx[ve] != nullptr enforced by st_slots), so ZERO PCIe D2H DMA runs
+        // concurrently with r.cp H2D + cross-NBIO BAR1 P2P (prevents AMD EPYC/ESXi PCI SERR!).
+        // Pure 25 us VRAM-to-VRAM pack + immediate stage/pfx buffer release!
+        const size_t XB = expert_bytes(XF_FP4);
+        uint8_t* dst = slot_ptr(E, W.dpool[j]);
+        DevGuard dg(sc.dev);
+        if (!sc.ev_stf) DCK(cudaEventCreateWithFlags(&sc.ev_stf, cudaEventDisableTiming));
+        DCK(cudaEventRecord(sc.ev_stf, s));
+        DCK(cudaStreamWaitEvent(sc.cpd, sc.ev_stf, 0));
+        if (E->fp4_mma) mxfp4_to_frag_launch(src, dst, sc.cpd);
+        else DCK(cudaMemcpyAsync(dst, src, XB, cudaMemcpyDeviceToDevice, sc.cpd));
+        for (int i = 0; i < nf; i++) DCK(cudaEventRecord(frees[i], sc.cpd));
+        return;
+    }
     Card& oc = E->cards[W.card];
     Card& dc = pool_card(E, oc, W.dpool[j]);
     uint8_t* dst = pool_slot_ptr(E, oc, W.lid, W.dpool[j]);
@@ -405,27 +422,37 @@ static void st_copy(Engine* E, Layer& W, Card& sc, cudaStream_t s, int j, const 
     }, E->vg_nopeer ? dc.dev : -1, sc.dev));   // [dsv4-vram-headroom] no peer access: a peer copy (VMM pool)
 }
 // [d14-200-seedtier] the layer's slots as the planner sees them: a slot may be (re)filled when it is free or holds an
-// expert with a host copy that is not pinned and not in `busy` (read by this chunk); never a slot with a copy in
-// flight, a borrowed / lent / spare slot (pend_e != -1)
+// expert with a host copy (or an evictable native FP4 swap victim) not pinned and not in `busy` (read by this chunk);
+// never a slot with a copy in flight, a borrowed / lent / spare slot (pend_e != -1)
 static std::vector<seedtier::Slot> st_slots(Engine* E, Layer& W, const int* busy) {
     std::vector<seedtier::Slot> sl(W.dpool.size());
     for (size_t j = 0; j < W.dpool.size(); j++) {
         const int ve = W.dyn_e[j];
         sl[j].e = ve;
-        sl[j].card = E->psplit ? gs_card(W.dpool[j]) : W.card;
-        sl[j].ok = W.pend_e[j] == -1 &&
-                   (ve < 0 || (W.hx[ve] && (W.pin.empty() || !W.pin[ve]) && (!busy || !busy[ve]) && (W.bor.empty() || !W.bor[ve])));
+        if (E->dyn_fp4) {
+            sl[j].card = gs_card(W.dpool[j]);
+            const bool prot = in_tail(E, W.dpool[j]) || in_lzone(E, W.dpool[j]);
+            // Zero-D2H invariant: during moe_prefill only evict free slots or residents that ALREADY have a
+            // pinned host copy W.hx[ve] != nullptr (never issue concurrent D2H alongside r.cp H2D + cross-NBIO P2P!)
+            sl[j].ok = W.pend_e[j] == -1 &&
+                       (ve < 0 || (!prot && W.hx[ve] != nullptr && (!busy || !busy[ve]) &&
+                                   (W.bor.empty() || !W.bor[ve])));
+        } else {
+            sl[j].card = E->psplit ? gs_card(W.dpool[j]) : W.card;
+            sl[j].ok = W.pend_e[j] == -1 &&
+                       (ve < 0 || (W.hx[ve] && (W.pin.empty() || !W.pin[ve]) && (!busy || !busy[ve]) && (W.bor.empty() || !W.bor[ve])));
+        }
     }
     return sl;
 }
 static std::vector<float> st_scores(Engine* E, Layer& W) {
     std::vector<float> s(NE);
-    for (int e = 0; e < NE; e++) s[e] = W.score[e] * powf(E->o.dyn_decay, (float)(E->dyn_clock - W.score_t[e]));
+    for (int e = 0; e < NE; e++) s[e] = dual_score(E, W, e, E->dyn_clock);
     return s;
 }
 // (a frozen tier, --dyn-window -1, stays frozen: the old free-slot seeding there, as with the flag off)
 static bool st_on(Engine* E, Layer& W) {
-    return g_seedtier && E->o.dyn && !E->dyn_fp4 && !W.dpool.empty() && E->o.dyn_window >= 0;
+    return g_seedtier && E->o.dyn && (!E->dyn_fp4 || E->ckpt_native) && !W.dpool.empty() && E->o.dyn_window >= 0;
 }
 static int* st_hist(Engine* E, int l) {
     if (E->st_hist.size() != (size_t)NL * NE) E->st_hist.assign((size_t)NL * NE, 0);

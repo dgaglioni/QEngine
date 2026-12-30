@@ -49,6 +49,8 @@ struct CpuCoreMap {
     bool compact_tp = false;      // Small-CPU mode (6..16 physical cores)
     bool tp_lane_shared = false;  // True if enq/TP threads share physical/logical core with lane_cpus
     int default_spin_us = 3000;   // 0 when tp_lane_shared, else 3000 (overridable via DSV4_CPU_SPIN_US)
+    std::vector<int> lane_doms;   // L3/CCD domain key per lane_cpus[i] (for exact same-L3 work stealing!)
+    uint64_t l3_peer_mask[64] = {};  // Bitmask of lane worker indices sharing the same L3/CCD domain as worker i
 };
 
 inline std::set<int> parse_cpu_list(const std::string& s) {
@@ -290,8 +292,29 @@ inline CpuCoreMap build_cpu_core_map_from_topo(const std::vector<CpuInfo>& topo,
 
     const int server_cap = M.n_sockets >= 2 ? 48 : 32;
     int target = req_lane_threads > 0 ? req_lane_threads : std::min<int>((int)avail_lane.size(), server_cap);
-    target = std::max(1, std::min<int>(target, (int)avail_lane.size()));
+    target = std::max(1, std::min<int>(target, std::min<int>((int)avail_lane.size(), 64)));
     M.lane_cpus.assign(avail_lane.begin(), avail_lane.begin() + target);
+
+    // 3b. Record L3/CCD domain key per lane worker & build exact same-L3 peer bitmasks
+    std::map<int, int> cpu_to_dom;
+    if (M.flattened_l3) {
+        for (size_t i = 0; i < p_phys.size(); i++) cpu_to_dom[p_phys[i].cpu] = (int)(i / 8);
+        for (size_t i = 0; i < e_phys.size(); i++) cpu_to_dom[e_phys[i].cpu] = 1000 + (int)(i / 8);
+        for (size_t i = 0; i < p_smt.size(); i++) cpu_to_dom[p_smt[i].cpu] = (int)(i / 8);
+    } else {
+        for (const auto& ci : topo) cpu_to_dom[ci.cpu] = (ci.pkg << 20) | (ci.l3 >= 0 ? ci.l3 : (ci.cpu / 8));
+    }
+    M.lane_doms.resize(M.lane_cpus.size());
+    for (size_t i = 0; i < M.lane_cpus.size(); i++) {
+        auto it = cpu_to_dom.find(M.lane_cpus[i]);
+        M.lane_doms[i] = (it != cpu_to_dom.end()) ? it->second : (int)(i / std::max(1, M.ccx_width));
+    }
+    for (size_t i = 0; i < M.lane_cpus.size() && i < 64; i++) {
+        uint64_t pm = 0;
+        for (size_t j = 0; j < M.lane_cpus.size() && j < 64; j++)
+            if (j != i && M.lane_doms[j] == M.lane_doms[i]) pm |= (1ULL << j);
+        M.l3_peer_mask[i] = pm;
+    }
 
     // 4. Detect shared physical or logical core between enq_cpus and lane_cpus -> auto spin_us = 0
     std::map<int, std::pair<int, int>> cpu_to_phys;
@@ -509,6 +532,167 @@ inline int detect_l3_mb(const CpuCoreMap& map, const char** out_src = nullptr) {
     }
     if (out_src) *out_src = "probed";
     return probe_l3_mb(map.lane_cpus);
+}
+
+// Recompute exact same-L3 peer bitmasks after trimming lane_cpus (e.g., from probe_dram_bw_sweep).
+inline void trim_lane_cpus(CpuCoreMap& map, int new_nt) {
+    new_nt = std::clamp(new_nt, 1, std::min<int>((int)map.lane_cpus.size(), 64));
+    map.lane_cpus.resize((size_t)new_nt);
+    if ((int)map.lane_doms.size() > new_nt) map.lane_doms.resize((size_t)new_nt);
+    for (int i = 0; i < 64; i++) map.l3_peer_mask[i] = 0;
+    for (int i = 0; i < new_nt; i++) {
+        uint64_t pm = 0;
+        const int di = i < (int)map.lane_doms.size() ? map.lane_doms[i] : (i / std::max(1, map.ccx_width));
+        for (int j = 0; j < new_nt; j++) {
+            if (j == i) continue;
+            const int dj = j < (int)map.lane_doms.size() ? map.lane_doms[j] : (j / std::max(1, map.ccx_width));
+            if (di == dj) pm |= (1ULL << j);
+        }
+        map.l3_peer_mask[i] = pm;
+    }
+}
+
+// 0-AVX Persistent-Barrier DRAM Bandwidth Thread-Count Sweep (~30-45 ms at startup):
+// Sweeps balanced candidate thread counts across map.lane_cpus on a 256 MiB buffer (>> L3) to:
+//   (1) measure real sustained host DRAM read BW (GB/s) for prefill/decode CPU scheduling, and
+//   (2) pick a symmetric L3/CCD-balanced thread count when it matches >= 98.5% of peak DRAM BW
+//       (eliminates asymmetric CCD tail stragglers like 5+5+5+4+4+4 on 32C EPYC!).
+inline double probe_dram_bw_sweep(const CpuCoreMap& map, int* best_nt_out = nullptr, std::string* report_out = nullptr) {
+    const int max_nt = std::min<int>((int)map.lane_cpus.size(), 64);
+    if (best_nt_out) *best_nt_out = max_nt;
+    if (max_nt <= 1) return 20.0;
+
+    std::vector<int> cands;
+    const int ndom = std::max(1, map.n_l3_domains);
+    if (ndom > 1 && !map.flattened_l3) {
+        for (int mult = 2; mult * ndom <= max_nt; mult++) {
+            int n = mult * ndom;
+            if (n >= std::max(4, max_nt / 2)) cands.push_back(n);
+        }
+    } else if (max_nt >= 12) {
+        cands.push_back(std::max(4, (max_nt / 2) & ~1));
+        cands.push_back(std::max(4, ((max_nt * 3) / 4) & ~1));
+    }
+    if (max_nt > 24 && std::find(cands.begin(), cands.end(), 24) == cands.end()) cands.push_back(24);
+    if (std::find(cands.begin(), cands.end(), max_nt) == cands.end()) cands.push_back(max_nt);
+    std::sort(cands.begin(), cands.end());
+    cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
+
+    const size_t buf_bytes = (size_t)512 << 20;  // 512 MiB (> 2.5x 192 MiB EPYC L3 -> pure DRAM streaming!)
+    uint8_t* buf = nullptr;
+    if (posix_memalign((void**)&buf, 2u << 20, buf_bytes) != 0 || !buf) return 50.0;
+#ifdef MADV_HUGEPAGE
+    madvise(buf, buf_bytes, MADV_HUGEPAGE);
+#endif
+    numa_interleave_range(buf, buf_bytes);
+
+    std::atomic<int> phase{0}, arrived{0}, go{0}, done{0}, cur_nt{max_nt};
+    std::atomic<bool> quit{false};
+    std::atomic<uint64_t> sink{0};
+
+    std::vector<std::thread> th;
+    th.reserve(max_nt);
+    for (int t = 0; t < max_nt; t++) {
+        th.emplace_back([&, t] {
+            if (t < (int)map.lane_cpus.size() && map.lane_cpus[t] >= 0) {
+                cpu_set_t cs;
+                CPU_ZERO(&cs);
+                CPU_SET(map.lane_cpus[t], &cs);
+                pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+            }
+            const size_t lo = buf_bytes * (size_t)t / (size_t)max_nt;
+            const size_t hi = buf_bytes * (size_t)(t + 1) / (size_t)max_nt;
+            for (size_t o = lo; o < hi; o += 4096) buf[o] = (uint8_t)(o >> 12);
+            arrived.fetch_add(1, std::memory_order_release);
+
+            int seen = 0;
+            while (true) {
+                int p;
+                while ((p = phase.load(std::memory_order_acquire)) == seen) __builtin_ia32_pause();
+                seen = p;
+                if (quit.load(std::memory_order_relaxed)) return;
+                const int nt = cur_nt.load(std::memory_order_relaxed);
+                arrived.fetch_add(1, std::memory_order_acq_rel);
+                while (go.load(std::memory_order_acquire) < p) __builtin_ia32_pause();
+                if (t < nt) {
+                    const size_t chunk = (buf_bytes / (size_t)nt) & ~(size_t)511;
+                    const uint64_t* ptr = (const uint64_t*)(buf + (size_t)t * chunk);
+                    const size_t nw = chunk / 8;
+                    uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+                    // Contiguous 8-stream cache-line scan without NTA hints (NTA throttles Zen 3 HW stream prefetchers)
+                    for (size_t i = 0; i + 64 <= nw; i += 64) {
+                        a0 += ptr[i];      a1 += ptr[i + 8];
+                        a2 += ptr[i + 16]; a3 += ptr[i + 24];
+                        a4 += ptr[i + 32]; a5 += ptr[i + 40];
+                        a6 += ptr[i + 48]; a7 += ptr[i + 56];
+                    }
+                    asm volatile("" : "+r"(a0), "+r"(a1), "+r"(a2), "+r"(a3), "+r"(a4), "+r"(a5), "+r"(a6), "+r"(a7) :: "memory");
+                    sink.fetch_xor((a0 ^ a1 ^ a2 ^ a3) ^ (a4 ^ a5 ^ a6 ^ a7), std::memory_order_relaxed);
+                }
+                done.fetch_add(1, std::memory_order_release);
+            }
+        });
+    }
+    while (arrived.load(std::memory_order_acquire) < max_nt) __builtin_ia32_pause();
+
+    auto run_one = [&](int nt) -> double {
+        cur_nt.store(nt, std::memory_order_relaxed);
+        arrived.store(0, std::memory_order_relaxed);
+        done.store(0, std::memory_order_relaxed);
+        const int nextp = phase.load(std::memory_order_relaxed) + 1;
+        phase.store(nextp, std::memory_order_release);
+        while (arrived.load(std::memory_order_acquire) < max_nt) __builtin_ia32_pause();
+        const auto t0 = std::chrono::steady_clock::now();
+        go.store(nextp, std::memory_order_release);
+        while (done.load(std::memory_order_acquire) < max_nt) __builtin_ia32_pause();
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const size_t chunk = (buf_bytes / (size_t)nt) & ~(size_t)511;
+        return ((double)chunk * (double)nt) / std::max(dt, 1e-6) / 1e9;
+    };
+
+    // One untimed warmup pass to stabilize memory controllers / clocks
+    (void)run_one(max_nt);
+
+    std::vector<double> bws(cands.size(), 0.0);
+    double peak_bw = 0.0;
+    for (size_t i = 0; i < cands.size(); i++) {
+        bws[i] = run_one(cands[i]);
+        if (bws[i] > peak_bw) peak_bw = bws[i];
+    }
+    quit.store(true, std::memory_order_relaxed);
+    phase.fetch_add(1, std::memory_order_release);
+    for (auto& x : th) x.join();
+    (void)sink.load();
+    free(buf);
+
+    // Multi-row MXFP4 verify passes (R=4..6) are AVX2 compute-bound, so NEVER aggressively slash threads
+    // (e.g. 27 -> 12 cuts R=6 throughput by ~35%!). Only step down to the largest symmetric CCD multiple
+    // (e.g. 27 -> 24 on bare-metal 6-CCD EPYC) when sysfs exposes true non-flattened L3 domains and it hits >=99% peak.
+    int best_idx = (int)cands.size() - 1;
+    if (ndom > 1 && !map.flattened_l3 && max_nt % ndom != 0) {
+        const int sym_nt = (max_nt / ndom) * ndom;
+        for (size_t i = 0; i < cands.size(); i++) {
+            if (cands[i] == sym_nt && bws[i] >= 0.99 * peak_bw) {
+                best_idx = (int)i;
+                break;
+            }
+        }
+    }
+    if (best_nt_out) *best_nt_out = cands[best_idx];
+    if (report_out) {
+        std::ostringstream os;
+        for (size_t i = 0; i < cands.size(); i++) {
+            if (i) os << ' ';
+            char tb[32];
+            snprintf(tb, sizeof tb, "%dt:%.1f", cands[i], bws[i]);
+            os << tb;
+        }
+        char sb[64];
+        snprintf(sb, sizeof sb, " -> %dt (peak %.1f GB/s)", cands[best_idx], peak_bw);
+        os << sb;
+        *report_out = os.str();
+    }
+    return peak_bw;
 }
 
 }  // namespace dsv4

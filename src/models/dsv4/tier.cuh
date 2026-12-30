@@ -93,6 +93,7 @@ static void tier_snapshot(Engine* E) {
     for (auto& W : E->L) {
         W.seed_e = W.dyn_e;
         W.seed_score.assign(W.score.begin(), W.score.end());
+        W.seed_score_fast.assign(W.score_fast.begin(), W.score_fast.end());
         W.seed_score_t = W.score_t;
         W.seed_miss_t = W.miss_t;
     }
@@ -175,6 +176,8 @@ double tier_reset(Engine* E) {
             W.dyn_e[i] = e;
         }
         std::copy(W.seed_score.begin(), W.seed_score.end(), W.score.begin());
+        if (W.seed_score_fast.size() == W.score_fast.size())
+            std::copy(W.seed_score_fast.begin(), W.seed_score_fast.end(), W.score_fast.begin());
         W.score_t = W.seed_score_t;
         W.miss_t = W.seed_miss_t;
     }

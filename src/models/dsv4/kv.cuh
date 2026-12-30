@@ -208,6 +208,13 @@ static const double E_lz_hold = getenv("DSV4_CTX_HOLD_S") ? atof(getenv("DSV4_CT
 static size_t lz_pgb(int j) { return j < 4 ? kv_page_b() : ik_page_b(); }
 // chunks of zone l on card c that can be lent now (inside its evicted tail slots), counted from the region end
 static int lz_avail(Engine* E, const Card& c, int l) {
+    if (E->dyn_fp4) {
+        if (l != 0 || !c.lz_nmax[0]) return 0;
+        const size_t XB = expert_bytes(XF_FP4);
+        const int usable = c.used_slots - (E->borrow ? c.nborrow : 0);
+        const size_t t = lz_up((size_t)(usable - c.lz_n[0]) * XB), hi = lz_dn((size_t)usable * XB);
+        return hi > t ? std::min(c.lz_c1[0] - c.lz_c0[0], (int)((hi - t) / LZG)) : 0;
+    }
     if (!c.lz_nmax[l]) return 0;
     const size_t xb = expert_bytes(pool_fmt(E, l));
     const size_t t = lz_up(c.ploff[l] + (size_t)(c.pnl[l] - c.lz_n[l]) * xb), hi = lz_dn(c.ploff[l] + (size_t)c.pnl[l] * xb);
@@ -217,6 +224,46 @@ static int lz_avail(Engine* E, const Card& c, int l) {
 // it), a pending admission into it dropped; marked -4 (lent: neither free nor a victim). false: a static expert sits
 // there (not lendable). The caller synced the devices (pending copies done)
 static bool lz_evict_slot(Engine* E, int k, int l, int q) {
+    if (E->dyn_fp4) {
+        const int g = k * GS + q;
+        for (int l2 = 0; l2 < NL; l2++) {
+            Layer& W = E->L[l2];
+            for (size_t i = 0; i < W.dpool.size(); i++) {
+                if (W.dpool[i] != g) continue;
+                if (W.pend_job[i] >= 0) {
+                    XJob& J = E->cards[W.card].xj[W.pend_job[i]];
+                    int js;
+                    for (auto tw = clk::now(); (js = J.state.load(std::memory_order_acquire)) == 1;) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        DCHECK(ms_since(tw) < 120000, "FP4 expert read (context loan): no answer for 120 s");
+                    }
+                    J.state.store(0, std::memory_order_release);
+                    W.pend_job[i] = -1;
+                }
+                if (!W.pend_m.empty() && W.pend_m[i] >= 0) {
+                    W.hx[W.pend_m[i]] = W.pend_h[i];
+                    W.hfmt[W.pend_m[i]] = XF_FP4;
+                    W.pend_m[i] = -1;
+                    W.pend_h[i] = nullptr;
+                }
+                const int e = W.dyn_e[i];
+                if (e >= 0) {
+                    if (!W.hx[e]) return false;   // safety guard: never evict a copy-less expert
+                    set_slot(E, W, e, -1);
+                    if (!W.inpool.empty()) W.inpool[e] = 0;
+                    E->lz_ev.push_back({l2, g, e});
+                }
+                W.dyn_e[i] = -1;
+                W.pend_e[i] = -4;
+                E->lz_cnt[2]++;
+                return true;
+            }
+        }
+        for (int l2 = 0; l2 < NL; l2++)
+            for (int e = 0; e < NE; e++)
+                if (E->L[l2].h_slot[e] == g) return false;
+        return true;
+    }
     Layer& W = E->L[l];
     const int g = k * GS + E->cards[k].ps0[l] + q;
     for (size_t i = 0; i < W.dpool.size(); i++) {
@@ -328,9 +375,11 @@ static bool lz_ensure(Engine* E, const int top[4], int rpos) {
         };
         while (avail() < need) {
             bool step = false;
-            for (int l = 0; l < NL; l++) {
+            const int nzl = E->dyn_fp4 ? 1 : NL;
+            for (int l = 0; l < nzl; l++) {
                 if (c.lz_n[l] >= c.lz_nmax[l]) continue;
-                if (lz_evict_slot(E, (int)k, l, c.pnl[l] - 1 - c.lz_n[l])) {
+                const int q = E->dyn_fp4 ? ((c.used_slots - (E->borrow ? c.nborrow : 0)) - 1 - c.lz_n[0]) : (c.pnl[l] - 1 - c.lz_n[l]);
+                if (lz_evict_slot(E, (int)k, l, q)) {
                     c.lz_n[l]++;
                     nev++;
                     step = true;
@@ -356,7 +405,7 @@ static bool lz_ensure(Engine* E, const int top[4], int rpos) {
                 }
                 if (x >= 0) {
                     Card::LzChunk& ch = c.lzc[x];
-                    const CUdeviceptr pv = (CUdeviceptr)(uintptr_t)c.dpool + ch.off;
+                    const CUdeviceptr pv = (CUdeviceptr)(uintptr_t)lz_pool_base(E, c) + ch.off;
                     if (lzd().unmap(pv, LZG) != CUDA_SUCCESS) {   // (the chunk stays in the pool)
                         cudaGetLastError();
                         logf_("WARNING card %d: context loan: unmap from the pool failed: the growth fails\n", c.dev);
@@ -428,6 +477,17 @@ static bool lz_ensure(Engine* E, const int top[4], int rpos) {
 // [kb-dsv4-loanmap] the zone slots of layer l a give-back must keep out of the tier: from the lowest one a chunk not in
 // the pool (lost, or still lent) lies over, to the top (the zone stays one top range)
 static int lz_keep_n(const Engine* E, const Card& c, int l) {
+    if (E->dyn_fp4) {
+        if (l != 0 || !c.lz_n[0]) return 0;
+        const size_t XB = expert_bytes(XF_FP4);
+        const int usable = c.used_slots - (E->borrow ? c.nborrow : 0);
+        for (int q = usable - c.lz_n[0]; q < usable; q++) {
+            const size_t a0 = (size_t)q * XB, a1 = a0 + XB;
+            for (int x = c.lz_c0[0]; x < c.lz_c1[0]; x++)
+                if (c.lzc[x].user >= 0 && c.lzc[x].off < a1 && c.lzc[x].off + LZG > a0) return usable - q;
+        }
+        return 0;
+    }
     const size_t xb = expert_bytes(pool_fmt(E, l));
     for (int q = c.pnl[l] - c.lz_n[l]; q < c.pnl[l]; q++) {
         const size_t a0 = c.ploff[l] + (size_t)q * xb, a1 = a0 + xb;
@@ -484,7 +544,7 @@ static void lz_shrink(Engine* E, bool force, bool restore) {
                 }
                 if (x >= 0) {
                     Card::LzChunk& ch = c.lzc[x];
-                    if (lz_map_lg(c, (unsigned long long)(uintptr_t)c.dpool + ch.off, LZG, ch.h)) {
+                    if (lz_map_lg(c, (unsigned long long)(uintptr_t)lz_pool_base(E, c) + ch.off, LZG, ch.h)) {
                         vg_chunk_back(c, x);   // (the VRAM guard may take it now)
                         nret++;
                     } else if (cudaGetLastError(), lz_map(c, b.va + b.mapped, LZG, ch.h)) {   // back into the buffer
@@ -510,6 +570,20 @@ static void lz_shrink(Engine* E, bool force, bool restore) {
     std::vector<std::pair<int, int>> freed;   // (layer, pool index) of the slots given back
     for (size_t k = 0; k < E->cards.size(); k++) {
         Card& c = E->cards[k];
+        if (E->dyn_fp4) {
+            const int keep_n = lz_keep_n(E, c, 0);
+            const int usable = c.used_slots - (E->borrow ? c.nborrow : 0);
+            for (int q = usable - c.lz_n[0]; q < usable - keep_n; q++) {
+                const int g = (int)k * GS + q;
+                for (int l = 0; l < NL; l++) {
+                    Layer& W = E->L[l];
+                    for (size_t i = 0; i < W.dpool.size(); i++)
+                        if (W.dpool[i] == g && W.pend_e[i] == -4) W.pend_e[i] = -1, freed.push_back({l, (int)i});
+                }
+            }
+            c.lz_n[0] = keep_n;
+            continue;
+        }
         for (int l = 0; l < NL; l++) {
             Layer& W = E->L[l];
             // [kb-dsv4-loanmap] a chunk not in the pool (lost, or still lent): the zone keeps every slot from the lowest one
@@ -553,7 +627,9 @@ static size_t lz_restore(Engine* E) {
     std::set<long> taken;  // a slot evicted twice (refilled in between) takes one expert back (its dyn_e is set below)
     for (auto [l, g, e] : E->lz_ev) {
         Layer& W = E->L[l];
-        if (W.h_dslot[e] >= 0 || !W.hx[e] || W.hfmt[e] != pool_fmt(E, l) || done.count((long)l * NE + e)) continue;
+        const bool already_res = E->dyn_fp4 ? (W.h_slot[e] >= 0) : (W.h_dslot[e] >= 0);
+        const XFmt want_f = E->dyn_fp4 ? XF_FP4 : pool_fmt(E, l);
+        if (already_res || !W.hx[e] || W.hfmt[e] != want_f || done.count((long)l * NE + e)) continue;
         bool pend = false;
         for (int pe : W.pend_e) pend |= pe == e;
         if (pend) continue;
@@ -561,8 +637,18 @@ static size_t lz_restore(Engine* E) {
             if (W.dpool[i] == g && W.dyn_e[i] < 0 && W.pend_e[i] == -1 && taken.insert((long)l * (1L << 20) + (long)i).second) {
                 Card& sc = E->cards[gs_card(g)];
                 DevGuard dg(sc.dev);
-                DCK(cudaMemcpyAsync(pool_slot_ptr(E, sc, l, g), W.hx[e], expert_bytes(pool_fmt(E, l)), cudaMemcpyHostToDevice, sc.cp));
-                gq8_in(E, l, sc, pool_slot_ptr(E, sc, l, g), sc.cp, "W5 loan return", W.hx[e]);   // [d14-200-i2a-wire]
+                if (E->dyn_fp4) {
+                    const size_t XB = expert_bytes(XF_FP4);
+                    if (E->fp4_mma) {
+                        DCK(cudaMemcpyAsync(sc.fp4_tmp_h2d, W.hx[e], XB, cudaMemcpyHostToDevice, sc.cp));
+                        mxfp4_to_frag_launch(sc.fp4_tmp_h2d, slot_ptr(E, g), sc.cp);
+                    } else {
+                        DCK(cudaMemcpyAsync(slot_ptr(E, g), W.hx[e], XB, cudaMemcpyHostToDevice, sc.cp));
+                    }
+                } else {
+                    DCK(cudaMemcpyAsync(pool_slot_ptr(E, sc, l, g), W.hx[e], expert_bytes(pool_fmt(E, l)), cudaMemcpyHostToDevice, sc.cp));
+                    gq8_in(E, l, sc, pool_slot_ptr(E, sc, l, g), sc.cp, "W5 loan return", W.hx[e]);   // [d14-200-i2a-wire]
+                }
                 back.push_back({l, (int)i, e});
                 done.insert((long)l * NE + e);   // review rel re-review L1: only once a slot took it (another loan's entry may still)
                 break;
@@ -571,7 +657,12 @@ static size_t lz_restore(Engine* E) {
     kv_dev_sync(E);   // the bytes are in before the tables point at them
     for (auto [l, i, e] : back) {
         Layer& W = E->L[l];
-        set_pslot(E, W, e, W.dpool[i]);
+        if (E->dyn_fp4) {
+            if (g_swapchk) slot_check(E, l, e, W.dpool[i], "lz_restore FP4");
+            set_slot(E, W, e, W.dpool[i]);
+        } else {
+            set_pslot(E, W, e, W.dpool[i]);
+        }
         if (!W.inpool.empty()) W.inpool[e] = 1;
         W.dyn_e[i] = e;
     }
@@ -580,7 +671,8 @@ static size_t lz_restore(Engine* E) {
     std::vector<std::tuple<int, int, int>> rest;
     for (auto [l, g, e] : E->lz_ev) {
         const Layer& W = E->L[l];
-        if (done.count((long)l * NE + e) || W.h_dslot[e] >= 0) continue;
+        const bool already_res = E->dyn_fp4 ? (W.h_slot[e] >= 0) : (W.h_dslot[e] >= 0);
+        if (done.count((long)l * NE + e) || already_res) continue;
         bool lent = false;
         for (size_t i = 0; i < W.dpool.size() && !lent; i++) lent = W.dpool[i] == g && W.pend_e[i] == -4;
         if (lent) rest.push_back({l, g, e});

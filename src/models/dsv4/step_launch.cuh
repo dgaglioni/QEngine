@@ -143,6 +143,36 @@ static const int g_st_max = getenv("DSV4_SEEDTIER_MAX") ? std::max(0, atoi(geten
 static const bool g_st_local = seedtier::env_switch(getenv("DSV4_SEEDTIER_LOCAL"), true);
 static const bool g_st_chk = g_seedtier && seedtier::env_on(getenv("DSV4_SEEDTIER_CHK"));
 static const bool g_st_log = g_seedtier && seedtier::env_on(getenv("DSV4_SEEDTIER_LOG"));
+// P0-1.2 DualEMA (fast 0.85 + 0.5 * slow dyn_decay) for faster domain-shift adaptation without losing globally hot experts
+static bool g_dual_ema = seedtier::env_switch(getenv("DSV4_DUAL_EMA"), true);
+static constexpr float DUAL_EMA_FAST = 0.85f;
+static constexpr float DUAL_EMA_SLOW_W = 0.5f;
+static inline float dual_score(const Engine* E, const Layer& W, int e, int t) {
+    const float dt = (float)(t - W.score_t[e]);
+    const float slow = W.score[e] * powf(E->o.dyn_decay, dt);
+    if (!g_dual_ema || W.score_fast.empty()) return slow;
+    const float fast = W.score_fast[e] * powf(DUAL_EMA_FAST, dt);
+    return fast + DUAL_EMA_SLOW_W * slow;
+}
+static inline void dual_score_add(const Engine* E, Layer& W, int e, int t, float add) {
+    const float dt = (float)(t - W.score_t[e]);
+    W.score[e] = W.score[e] * powf(E->o.dyn_decay, dt) + add;
+    if (!W.score_fast.empty()) W.score_fast[e] = W.score_fast[e] * powf(DUAL_EMA_FAST, dt) + add;
+    W.score_t[e] = t;
+}
+static inline void dual_score_floor(const Engine* E, Layer& W, int e, int t, float floor_v) {
+    const float dt = (float)(t - W.score_t[e]);
+    W.score[e] = std::max(W.score[e] * powf(E->o.dyn_decay, dt), floor_v);
+    if (!W.score_fast.empty()) W.score_fast[e] = std::max(W.score_fast[e] * powf(DUAL_EMA_FAST, dt), floor_v);
+    W.score_t[e] = t;
+}
+// R14 swap verifier (DSV4_SWAPCHK=1): mutable so X-Ray Probe A can verify swaps then turn off for perf probes
+static bool g_swapchk = getenv("DSV4_SWAPCHK") && atoi(getenv("DSV4_SWAPCHK")) != 0;
+static long g_chk_n = 0, g_chk_bad = 0;
+static void set_slot(Engine* E, Layer& W, int e, int g);
+static uint8_t* slot_ptr(Engine* E, int g);
+static void swap_check(Engine* E, int l, int e, const uint8_t* got, const char* what, int g = -1);
+static void slot_check(Engine* E, int l, int e, int g, const char* what);
 // counters (Engine::st_n per prefill call, st_tot per process)
 enum { ST_OWN, ST_HELP, ST_PFX, ST_EVICT, ST_LEFT, ST_LCPU, ST_LNOST, ST_LCHURN, ST_LLATE, ST_HOST };
 static bool E_embm_off = getenv("DSV4_NOEMBM") != nullptr;   // R17: decode embedding rows read in place off
@@ -197,6 +227,10 @@ static const int E_cpu_max = getenv("DSV4_NOCPUPF") ? 0 : std::clamp(getenv("DSV
 static const double E_cpu_bw = std::clamp(getenv("DSV4_CPUPF_BW") ? atof(getenv("DSV4_CPUPF_BW")) : 70.0, 1.0, 1000.0);   // (review cpu L5)
 static double cpu_pf_bw(const Engine* E) {
     if (getenv("DSV4_CPUPF_BW")) return E_cpu_bw;
+    if (E && E->dram_bw_gb_s > 10.0) {
+        // Empirical scaling from 0-AVX single-word cache-line DRAM probe (~75-85 GB/s on 8ch EPYC) to overlapped AVX2 PfCpu
+        return std::clamp(E->dram_bw_gb_s * (E->ckpt_native ? 1.25 : 0.75), 35.0, 250.0);
+    }
     return (E && E->ckpt_native) ? 100.0 : E_cpu_bw;
 }
 static bool pfcpu_on(const Engine* E) { return E_cpu_max > 0 && (E->gg || E->ckpt_native) && E->o.cpu_threads >= 4; }

@@ -40,10 +40,8 @@ static void set_pslot(Engine* E, Layer& W, int e, int g) {
     if (old >= 0 && g >= 0 && gs_card(old) != k) dset(E->cards[gs_card(old)], W.d_dls[gs_card(old)], e, -1);
     if (k >= 0) dset(E->cards[k], W.d_dls[k], e, g >= 0 ? pool_lidx(E, W.lid, g) : -1);
 }
-// R14 swap verifier (DSV4_SWAPCHK=1): FP4 bytes of (l, e) as stored in the checkpoint vs a host buffer
-static const bool g_swapchk = getenv("DSV4_SWAPCHK") != nullptr;
-static long g_chk_n = 0, g_chk_bad = 0;
-static void swap_check(Engine* E, int l, int e, const uint8_t* got, const char* what, int g = -1) {
+// R14 swap verifier (g_swapchk / g_chk_n / g_chk_bad declared in step_launch.cuh)
+static void swap_check(Engine* E, int l, int e, const uint8_t* got, const char* what, int g) {
     std::string px = "layers." + std::to_string(E->L[l].lid) + ".ffn.experts." + std::to_string(e) + ".";
     size_t off = 0;
     bool ok = true;
@@ -211,7 +209,7 @@ static void dyn_apply(Engine* E, Card& c, Layer& W, int ahead = 0, int minage = 
             // the tables say resident from here; prefetch workers only ever read). Not in the borrowable tail.
             bool dup = false;   // review r13 H1 (guard): never recycle the copy of an expert listed in another entry
             for (size_t k = 0; k < W.dyn_e.size(); k++) dup |= k != i && W.dyn_e[k] == e;
-            if (E->swap && W.hx[e] && W.hfmt[e] == XF_FP4 && !in_tail(E, W.dpool[i]) && !dup && is_pinned(W.hx[e])) {
+            if (E->swap && E->hfree.size() < 256 && W.hx[e] && W.hfmt[e] == XF_FP4 && !in_tail(E, W.dpool[i]) && !in_lzone(E, W.dpool[i]) && !dup && is_pinned(W.hx[e])) {
                 E->hfree.push_back({(uint8_t*)W.hx[e], !W.own.empty() && W.own[e]});
                 W.hx[e] = nullptr;
                 W.hfmt[e] = -1;
@@ -236,6 +234,7 @@ static void dyn_apply(Engine* E, Card& c, Layer& W, int ahead = 0, int minage = 
 // [d14-200-seedtier] W14 (review L4): the next queued host-copy seed of this layer, if the plan still wants it now
 // (victim not used by this pass's rows), as a W10 admission: async on the slot card's cp, visible 2 passes later
 static void st_host_one(Engine* E, Card& c, Layer& W, const int* ids, int n) {
+    if (E->dyn_fp4) { W.st_q.clear(); return; }
     const int e = W.st_q.front();
     W.st_q.erase(W.st_q.begin());
     if (E->st_hist.size() != (size_t)NL * NE || !W.hx[e] || W.h_dslot[e] >= 0 || W.h_slot[e] >= 0 ||
@@ -269,8 +268,7 @@ static void st_host_one(Engine* E, Card& c, Layer& W, const int* ids, int n) {
     W.pend_e[j] = e;
     W.pend_job[j] = -1;
     W.pend_t[j] = E->pass_clock;
-    W.score[e] = std::max(sc[e], 1.f);   // (its prompt count put it here; the LFU takes over)
-    W.score_t[e] = E->dyn_clock;
+    dual_score_floor(E, W, e, E->dyn_clock, 1.f);   // (its prompt count put it here; DualEMA takes over)
     E->st_btot[1] += (double)PB;
     if (E->tm) {
         E->tm->nadmit++;
@@ -279,12 +277,11 @@ static void st_host_one(Engine* E, Card& c, Layer& W, const int* ids, int n) {
 }
 static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
     const int t = E->dyn_clock;
-    auto sc = [&](int e) { return W.score[e] * powf(E->o.dyn_decay, (float)(t - W.score_t[e])); };
+    auto sc = [&](int e) { return dual_score(E, W, e, t); };
     for (int i = 0; i < n; i++) {
         int e = ids[i];
         if (e < 0) continue;   // R8: left out by adaptive top-k
-        W.score[e] = sc(e) + 1.f;
-        W.score_t[e] = t;
+        dual_score_add(E, W, e, t, 1.f);
     }
     if (W.dpool.empty()) return;
     if (!W.st_q.empty()) st_host_one(E, c, W, ids, n);   // [d14-200-seedtier] review L4 (empty unless DSV4_SEEDTIER_HOST)

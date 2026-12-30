@@ -90,15 +90,21 @@ static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
     if (!from_spec) mem_guard(E, false);
     auto t0 = clk::now();
     double xr_rw0 = 0, xr_ln0 = 0, xr_eg0 = 0, xr_lb0 = 0;
-    long xr_nc0 = 0, xr_nh0 = 0;
+    long xr_nc0 = 0, xr_nh0 = 0, xr_uc0 = 0, xr_ph0 = 0, xr_pt0 = 0;
+    XrayLayer xr_l0[NL];
     if (E->xray.on) {
         for (int l = 0; l < NL; l++) {
-            xr_rw0 += E->xray.layers[l].route_wait_ms;
-            xr_ln0 += E->xray.layers[l].lane_ms;
-            xr_eg0 += E->xray.layers[l].engram_ms;
-            xr_lb0 += E->xray.layers[l].lane_bytes;
-            xr_nc0 += E->xray.layers[l].n_cold_jobs;
-            xr_nh0 += E->xray.layers[l].n_hot_jobs;
+            const auto& xl = E->xray.layers[l];
+            if (E->xray.layer_trace) xr_l0[l] = xl;
+            xr_rw0 += xl.route_wait_ms;
+            xr_ln0 += xl.lane_ms;
+            xr_eg0 += xl.engram_ms;
+            xr_lb0 += xl.lane_bytes;
+            xr_nc0 += xl.n_cold_jobs;
+            xr_nh0 += xl.n_hot_jobs;
+            xr_uc0 += xl.n_uniq_cold;
+            xr_ph0 += xl.n_pred_hit + xl.n_pred_early_hit;
+            xr_pt0 += xl.n_pred_tot + xl.n_pred_early_tot;
         }
     }
     E->tm = tm;
@@ -148,19 +154,37 @@ static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
     E->pass_clock += 1;
     const double head_ms = ms_since(t1);
     const double step_ms = ms_since(t0);
+    if (E->xray.stamp == 4 && E->xray.stamp_step < XrayState::STAMP_MAX_STEPS) E->xray.stamp_step++;
     if (E->xray.on) {
         double xr_rw1 = 0, xr_ln1 = 0, xr_eg1 = 0, xr_lb1 = 0;
-        long xr_nc1 = 0, xr_nh1 = 0;
+        long xr_nc1 = 0, xr_nh1 = 0, xr_uc1 = 0, xr_ph1 = 0, xr_pt1 = 0;
+        XrayStepLayerDelta ldelta[NL];
         for (int l = 0; l < NL; l++) {
-            xr_rw1 += E->xray.layers[l].route_wait_ms;
-            xr_ln1 += E->xray.layers[l].lane_ms;
-            xr_eg1 += E->xray.layers[l].engram_ms;
-            xr_lb1 += E->xray.layers[l].lane_bytes;
-            xr_nc1 += E->xray.layers[l].n_cold_jobs;
-            xr_nh1 += E->xray.layers[l].n_hot_jobs;
+            const auto& xl = E->xray.layers[l];
+            xr_rw1 += xl.route_wait_ms;
+            xr_ln1 += xl.lane_ms;
+            xr_eg1 += xl.engram_ms;
+            xr_lb1 += xl.lane_bytes;
+            xr_nc1 += xl.n_cold_jobs;
+            xr_nh1 += xl.n_hot_jobs;
+            xr_uc1 += xl.n_uniq_cold;
+            xr_ph1 += xl.n_pred_hit + xl.n_pred_early_hit;
+            xr_pt1 += xl.n_pred_tot + xl.n_pred_early_tot;
+            if (E->xray.layer_trace) {
+                ldelta[l].l = l;
+                ldelta[l].route_ms = xl.route_wait_ms - xr_l0[l].route_wait_ms;
+                ldelta[l].lane_ms = xl.lane_ms - xr_l0[l].lane_ms;
+                ldelta[l].eg_ms = xl.engram_ms - xr_l0[l].engram_ms;
+                ldelta[l].cold = (int)(xl.n_cold_jobs - xr_l0[l].n_cold_jobs);
+                ldelta[l].hot = (int)(xl.n_hot_jobs - xr_l0[l].n_hot_jobs);
+                ldelta[l].ucold = (int)(xl.n_uniq_cold - xr_l0[l].n_uniq_cold);
+                ldelta[l].pf_hit = (int)((xl.n_pred_hit + xl.n_pred_early_hit) - (xr_l0[l].n_pred_hit + xr_l0[l].n_pred_early_hit));
+                ldelta[l].pf_tot = (int)((xl.n_pred_tot + xl.n_pred_early_tot) - (xr_l0[l].n_pred_tot + xr_l0[l].n_pred_early_tot));
+            }
         }
         const double d_rw = xr_rw1 - xr_rw0, d_ln = xr_ln1 - xr_ln0, d_eg = xr_eg1 - xr_eg0, d_lb = xr_lb1 - xr_lb0;
-        const int d_nc = (int)(xr_nc1 - xr_nc0), d_nh = (int)(xr_nh1 - xr_nh0);
+        const int d_nc = (int)(xr_nc1 - xr_nc0), d_nh = (int)(xr_nh1 - xr_nh0), d_uc = (int)(xr_uc1 - xr_uc0);
+        const int d_ph = (int)(xr_ph1 - xr_ph0), d_pt = (int)(xr_pt1 - xr_pt0);
         E->xray.passes++;
         E->xray.tokens++;
         E->xray.total_ms += step_ms;
@@ -175,7 +199,9 @@ static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
         bm.n_cold += d_nc;
         bm.n_hot += d_nh;
         bm.lane_bytes += d_lb;
-        E->xray.log_step_jsonl(E->pos - 1, 1, 0, step_ms, 0.0, d_rw, d_ln, head_ms, d_eg, d_nc, d_nh, d_lb);
+        E->xray.log_step_jsonl(E->pos - 1, 1, 0, "plain", step_ms, 0.0, d_rw, d_ln, head_ms, 0.0, d_eg,
+                               d_nc, d_nh, d_uc, d_lb, d_ph, d_pt, nullptr, 0,
+                               E->xray.layer_trace ? ldelta : nullptr);
     }
     if (tm) {
         tm->head += head_ms;
@@ -292,21 +318,134 @@ void set_runahead(Engine* E, int on) { opt_changed(E); E->runahead = on != 0; }
 void xray_reset(Engine* E) {
     cap_wait(E);
     E->xray.reset();
+    E->lane.reset_prof();
     g_f8_mma_calls.store(0, std::memory_order_relaxed);
     E->egr.row_cache.hits.store(0, std::memory_order_relaxed);
     E->egr.row_cache.misses.store(0, std::memory_order_relaxed);
 }
 std::string xray_dump(Engine* E) {
     E->xray.f8_mma_calls.store(g_f8_mma_calls.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    E->xray.l3_cap_bytes = E->lane.l3_cap_bytes();
+    E->xray.pf_cap_hits = E->lane.pf_cap_hits.load(std::memory_order_relaxed);
+    E->xray.stolen1 = E->lane.stolen1.load(std::memory_order_relaxed);
+    E->xray.stolen3 = E->lane.stolen3.load(std::memory_order_relaxed);
+    E->lane.copy_worker_prof(E->xray.n_workers, E->xray.worker_runs,
+                             E->xray.worker_gu_ms, E->xray.worker_dn_ms,
+                             E->xray.worker_busy_ms, E->xray.worker_wait_ms, XrayState::MAX_W);
     return E->xray.dump_json();
 }
 void xray_set_trace(Engine* E, const char* path) {
     E->xray.set_trace(path);
 }
+void xray_set_tier_freeze(Engine* E, int on) {
+    cap_wait(E);
+    E->xray.tier_freeze = (on != 0);
+}
+void xray_log_first_token(Engine* E, const char* tag, const char* drafter, int prompt_len,
+                          int first_tok, double pf_ms, double draft_ms, int first_k) {
+    E->xray.log_first_token_jsonl(tag, drafter, prompt_len, first_tok, pf_ms, draft_ms, first_k);
+}
+void xray_flush_stamps(Engine* E) {
+    for (auto& c : E->cards) { DevGuard dg(c.dev); cudaDeviceSynchronize(); }
+    E->xray.flush_stamps();
+}
+// Isolated forced-R verify pass + 1-token commit (GLM Probe B parity: zero drafter variance for exact OLS fit!)
+int verify_fixed_r(Engine* E, int t, int R) {
+    xcone_flush(E, "verify_fixed_r");
+    R = std::clamp(R, 1, MAXR);
+    kv_reserve(E, E->pos + R + 1);
+    DCHECK(E->pos + R <= E->o.maxctx, "verify_fixed_r context overflow");
+    E->sv_pass = -1;
+    const int s = E->pos;
+    double xr_rw0 = 0, xr_ln0 = 0, xr_eg0 = 0, xr_lb0 = 0;
+    long xr_nc0 = 0, xr_nh0 = 0;
+    if (E->xray.on) {
+        for (int l = 0; l < NL; l++) {
+            xr_rw0 += E->xray.layers[l].route_wait_ms;
+            xr_ln0 += E->xray.layers[l].lane_ms;
+            xr_eg0 += E->xray.layers[l].engram_ms;
+            xr_lb0 += E->xray.layers[l].lane_bytes;
+            xr_nc0 += E->xray.layers[l].n_cold_jobs;
+            xr_nh0 += E->xray.layers[l].n_hot_jobs;
+        }
+    }
+    auto t0 = clk::now();
+    E->toks.push_back(t);
+    // Pad R-1 synthetic verify tokens from recent context (distinct token IDs avoid degenerate duplicate routing!)
+    for (int j = 1; j < R; j++) {
+        int pad_t = (s >= j + 1) ? E->toks[s - j] : ((t + j * 131) % V);
+        E->toks.push_back(std::clamp(pad_t, 0, V - 1));
+    }
+    E->seq++;
+    if (E->o.dyn && !E->xray.tier_freeze) {
+        E->spec_ids.resize(NL);
+        E->spec_defer = true;
+    }
+    forward(E, s, R);
+    E->spec_defer = false;
+    auto t1 = clk::now();
+    int g[MAXR] = {};
+    head_rows(E, 0, R, g, nullptr, nullptr);
+    auto t2 = clk::now();
+    if (E->o.dyn && !E->xray.tier_freeze) spec_commit(E, 1);
+    rollback(E, s + 1);
+    E->dyn_clock += 1;
+    E->pass_clock += 1;
+    E->have_draft = false;
+    const double head_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double pass_ms = ms_since(t0);
+    if (E->xray.stamp == 4 && E->xray.stamp_step < XrayState::STAMP_MAX_STEPS) E->xray.stamp_step++;
+    if (E->xray.on) {
+        double xr_rw1 = 0, xr_ln1 = 0, xr_eg1 = 0, xr_lb1 = 0;
+        long xr_nc1 = 0, xr_nh1 = 0;
+        for (int l = 0; l < NL; l++) {
+            xr_rw1 += E->xray.layers[l].route_wait_ms;
+            xr_ln1 += E->xray.layers[l].lane_ms;
+            xr_eg1 += E->xray.layers[l].engram_ms;
+            xr_lb1 += E->xray.layers[l].lane_bytes;
+            xr_nc1 += E->xray.layers[l].n_cold_jobs;
+            xr_nh1 += E->xray.layers[l].n_hot_jobs;
+        }
+        const double d_rw = xr_rw1 - xr_rw0, d_ln = xr_ln1 - xr_ln0, d_eg = xr_eg1 - xr_eg0, d_lb = xr_lb1 - xr_lb0;
+        const int d_nc = (int)(xr_nc1 - xr_nc0), d_nh = (int)(xr_nh1 - xr_nh0);
+        E->xray.passes++;
+        E->xray.tokens++;
+        E->xray.total_ms += pass_ms;
+        auto& bm = E->xray.by_r[R];
+        bm.calls++;
+        bm.wall_ms += pass_ms;
+        bm.route_wait_ms += d_rw;
+        bm.lane_ms += d_ln;
+        bm.head_ms += head_ms;
+        bm.engram_ms += d_eg;
+        bm.tok_emitted++;
+        bm.n_cold += d_nc;
+        bm.n_hot += d_nh;
+        bm.lane_bytes += d_lb;
+    }
+    return g[0];
+}
 void reload_knobs(Engine* E) {
     E->xray.reload_env();
     const bool new_f8 = !getenv("DSV4_F8_MMA") || atoi(getenv("DSV4_F8_MMA")) != 0;
     if (new_f8 != E_f8_mma) { opt_changed(E); E_f8_mma = new_f8; }
+    if (const char* lm = getenv("DSV4_L3_MB"); lm && *lm) {
+        const int mb = atoi(lm);
+        if (mb == 0) E->lane.set_l3_cap_bytes(0);
+        else if (mb > 0) E->lane.set_l3_cap_bytes((size_t)mb * (size_t)(768 * 1024));
+        E->xray.l3_cap_bytes = E->lane.l3_cap_bytes();
+    } else if (E->xray.l3_mb > 0) {
+        E->lane.set_l3_cap_bytes((size_t)std::max(8, E->xray.l3_mb) * (size_t)(768 * 1024));
+        E->xray.l3_cap_bytes = E->lane.l3_cap_bytes();
+    }
+    if (const char* pf = getenv("DSV4_PREFETCH"); pf && *pf) { opt_changed(E); E->o.prefetch = std::clamp(atoi(pf), 0, 12); }
+    if (const char* pe = getenv("DSV4_PF_EARLY"); pe && *pe) { opt_changed(E); E->o.pf_early = std::clamp(atoi(pe), 0, 12); }
+    if (const char* em = getenv("DSV4_EARLYMR"); em && *em) { opt_changed(E); g_early_mr = (atoi(em) != 0); }
+    if (const char* nb = getenv("DSV4_NOBARTOUCH"); nb && *nb) E->lane.set_bar_touch(atoi(nb) == 0);
+    else E->lane.set_bar_touch(true);
+    if (const char* pp = getenv("DSV4_PPROF"); pp && *pp) g_pprof = atoi(pp);
+    g_swapchk = getenv("DSV4_SWAPCHK") && atoi(getenv("DSV4_SWAPCHK")) != 0;
+    g_dual_ema = seedtier::env_switch(getenv("DSV4_DUAL_EMA"), true);
     if (E->egr.scale_ram.active) {
         const char* esr = getenv("DSV4_EG_SCALE_RAM");
         E->egr.use_scale_ram = !esr || atoi(esr) != 0;
@@ -320,6 +459,8 @@ void reload_knobs(Engine* E) {
 
 void destroy(Engine* E) {
     cap_wait(E);
+    xray_flush_stamps(E);
+    if (E->xray.stamp_host) { cudaFreeHost(E->xray.stamp_host); E->xray.stamp_host = nullptr; }
     lk_stop(E);   // [d14-200-i1-link] totals, the pull thread joined
     for (auto& c : E->cards)   // [dsv4-steer] (review L6)
         if (c.d_stw) { DevGuard dg(c.dev); cudaFree(c.d_stw); c.d_stw = nullptr; }
@@ -329,7 +470,7 @@ void destroy(Engine* E) {
     fut_dump();
     if (E->g_upd + E->g_inst) logf_("step graph: %ld updates, %ld instantiations, %ld captures ahead of a draft, %ld cancelled\n",
                                      E->g_upd, E->g_inst, E->g_ahead, E->g_cancel);
-    if (g_swapchk) logf_("SWAPCHK: %ld checks, %ld mismatches\n", g_chk_n, g_chk_bad);
+    if (g_swapchk || g_chk_n > 0) logf_("SWAPCHK: %ld checks, %ld mismatches\n", g_chk_n, g_chk_bad);
     if (E->swap) logf_("swap tier: %ld swaps (victims without a host copy), %ld host buffers recycled, %zu free homes\n",
                        E->nswap, E->nrecyc, E->hfree.size());
     if (E->gswap) {

@@ -74,7 +74,7 @@ static void mem_guard(Engine* E, bool force) {
             // and stays static in its slot (the lane never reads a resident expert; no admission can evict it)
             const bool res = e >= 0 && (E->dyn_fp4 ? W.h_slot[e] >= 0 : W.h_dslot[e] >= 0);
             const bool cand = e >= 0 && W.pend_e[j] < 0 && W.own[e] && res && W.hx[e];
-            const bool tail = (E->dyn_fp4 && in_tail(E, W.dpool[j])) || in_gtail(E, W.dpool[j]) || vg_in_tail(E, W, W.dpool[j]);
+            const bool tail = (E->dyn_fp4 && (in_tail(E, W.dpool[j]) || in_lzone(E, W.dpool[j]))) || in_gtail(E, W.dpool[j]) || vg_in_tail(E, W, W.dpool[j]);
             if (cand && tail) ntail++;
             if (!cand || tail) { j++; continue; }   // review r19 H1: nor the split pool's borrowable tail
             W.dpool.erase(W.dpool.begin() + j);
@@ -149,14 +149,16 @@ static void vram_guard(Engine* E, bool force) {
         seq_quiesce(E);
         kv_dev_sync(E);   // nothing in flight reads or writes the pool
         int nev = 0, nrel = 0;
-        const size_t got = vg_release(c, NL, want, LZG, kLzLost, [&](int l) { return lz_avail(E, c, l); },
+        const int nzl = E->dyn_fp4 ? 1 : NL;
+        const size_t got = vg_release(c, nzl, want, LZG, kLzLost, [&](int l) { return lz_avail(E, c, l); },
             [&](int l) {
-                if (!lz_evict_slot(E, (int)k, l, c.pnl[l] - 1 - c.lz_n[l])) return false;
+                const int q = E->dyn_fp4 ? ((c.used_slots - (E->borrow ? c.nborrow : 0)) - 1 - c.lz_n[0]) : (c.pnl[l] - 1 - c.lz_n[l]);
+                if (!lz_evict_slot(E, (int)k, l, q)) return false;
                 kv_dev_sync(E);   // the table update ran before the bytes leave the pool
                 return true;
             },
             [&](Card::LzChunk& ch) {
-                if (lzd().unmap((CUdeviceptr)(uintptr_t)c.dpool + ch.off, LZG) != CUDA_SUCCESS) {
+                if (lzd().unmap((CUdeviceptr)(uintptr_t)lz_pool_base(E, c) + ch.off, LZG) != CUDA_SUCCESS) {
                     cudaGetLastError();
                     return false;
                 }

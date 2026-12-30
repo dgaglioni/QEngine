@@ -121,13 +121,10 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         g_fut_buf.insert(g_fut_buf.end(), {3, l, n, E->dyn_clock});
         g_fut_buf.insert(g_fut_buf.end(), cnt.begin(), cnt.end());
     }
-    if (E->dyn_fp4) {   // review r4 M3: the prompt's routing feeds the LFU scores (as a rate over 64 tokens), no admission
+    if (E->dyn_fp4) {   // review r4 M3: the prompt's routing feeds the DualEMA scores (as a rate over 64 tokens)
         const int t = E->dyn_clock;
         for (int e = 0; e < NE; e++)
-            if (cnt[e]) {
-                W.score[e] = W.score[e] * powf(E->o.dyn_decay, (float)(t - W.score_t[e])) + 64.f * cnt[e] / n;
-                W.score_t[e] = t;
-            }
+            if (cnt[e]) dual_score_add(E, W, e, t, 64.f * cnt[e] / n);
     }
     std::vector<int> start(NE + 1, 0), order;
     // R9: the accumulation order (resident experts first, then host ones, ascending) does not depend on where a resident
@@ -363,18 +360,21 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         std::vector<char> pend(NE, 0);
         for (int pe : W.pend_e)
             if (pe >= 0) pend[pe] = 1;
+        const XFmt pf_want = E->dyn_fp4 ? XF_FP4 : pool_fmt(E, W.lid);
         uint8_t* why = E->st_why.data() + (size_t)l * NE;
         for (size_t oi = 0; oi < order.size(); oi++) {
             const int e = order[oi];
-            if (resident(e) || pend[e] || W.hfmt[e] != pool_fmt(E, W.lid) || !W.hx[e]) continue;
+            if (resident(e) || pend[e] || W.hfmt[e] != pf_want || !W.hx[e]) continue;
             if (asg[oi] >= NC) { why[e] = 1; continue; }   // CPU class: no staged bytes
             cand[e] = 1;
             scard[e] = asg[oi];
             why[e] = 4;   // staged, not (yet) chosen
         }
         const std::vector<float> sc = st_scores(E, W);
-        tpairs = seedtier::plan(NE, sth, sc.data(), cand.data(), scard.data(), st_slots(E, W, cnt.data()), E->hostx || g_st_local,
-                                g_st_min, g_st_max);
+        const int st_min = getenv("DSV4_SEEDTIER_MIN") ? g_st_min : (E->dyn_fp4 ? 2 : g_st_min);
+        const int st_max = getenv("DSV4_SEEDTIER_MAX") ? g_st_max : (E->dyn_fp4 ? 12 : g_st_max);
+        tpairs = seedtier::plan(NE, sth, sc.data(), cand.data(), scard.data(), st_slots(E, W, cnt.data()),
+                                E->dyn_fp4 || E->hostx || g_st_local, st_min, st_max);
         for (const auto& p : tpairs) {
             tslot[p.e] = p.j;
             tcard[p.e] = scard[p.e];
@@ -654,12 +654,23 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                     const dim3 g2(D / 16, cdiv(m, 8));
                     if (is_frag) k_fx_fp4_w2<true><<<g2, 128, 0, rs>>>(wb + 2 * MX_MB, nullptr, rhq, m, Yo);
                     else k_fx_fp4_w2<false><<<g2, 128, 0, rs>>>(mv[2].q, (const uint8_t*)mv[2].s, rhq, m, Yo);
+                    bool fr = false;   // P0-1.2 W13 FP4 seed copy (helper fused path)
+                    if (stt && tslot[e] >= 0 && tcard[e] == k && (sg || pfj[oi] >= 0)) {
+                        cudaEvent_t fe[2];
+                        int nf = 0;
+                        if (sg) fe[nf++] = r.st_free[si % NST];
+                        if (pfj[oi] >= 0) fe[nf++] = r.pf_fre[pfj[oi]];
+                        st_copy(E, W, r, rs, tslot[e], wb, "W13 seed tier (helper fp4)", fe, nf, spk.get());
+                        stu[k] = 1;
+                        tcp[e] = 1;
+                        fr = true;
+                    }
                     if (sg) {
-                        DCK(cudaEventRecord(r.st_free[si % NST], rs));
+                        if (!fr) DCK(cudaEventRecord(r.st_free[si % NST], rs));
                         if (si + NST < (int)stg.size()) rcopy(si + NST);
                         si++;
                     }
-                    if (pfj[oi] >= 0) DCK(cudaEventRecord(r.pf_fre[pfj[oi]], rs));
+                    if (pfj[oi] >= 0 && !fr) DCK(cudaEventRecord(r.pf_fre[pfj[oi]], rs));
                     if (xs) pf_rec(E, k, 0, rs, l, PK_XG2, PK_REXP, 0, xsid, xaux);
                     if (E->hostx && !inA)
                         DCK(cudaMemcpyAsync(r.hrows + (size_t)yoff[oi] * D, Yo, (size_t)m * D * 4, cudaMemcpyDeviceToHost, rs));
@@ -1250,7 +1261,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     for (auto& t : rth) t.join();   // [dsv4-pf-mtq]: every remote card's work is enqueued
     rth.clear();
     DCK(cudaSetDevice(c.dev));
-    if (stt && !tpairs.empty()) {   // [d14-200-seedtier] the copies joined into st, then the tables (plan order)
+    if (stt && !tpairs.empty()) {   // [d14-200-seedtier] the copies joined into st (and helper est), then the tables (plan order)
         for (int k = 0; k < NC; k++) {
             if (!stu[k]) continue;
             Card& kc = E->cards[k];
@@ -1258,6 +1269,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 DevGuard dg(kc.dev);
                 if (!kc.ev_stt) DCK(cudaEventCreateWithFlags(&kc.ev_stt, cudaEventDisableTiming));
                 DCK(cudaEventRecord(kc.ev_stt, kc.cpd));
+                if (k != W.card) DCK(cudaStreamWaitEvent(kc.st, kc.ev_stt, 0));
             }
             DCK(cudaStreamWaitEvent(st, kc.ev_stt, 0));
         }
@@ -1283,24 +1295,38 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         for (const auto& p : tpairs) {
             if (!tcp[p.e]) continue;
             const int e = p.e, j = p.j, ve = W.dyn_e[j];
-            if (ve >= 0) {
-                set_pslot(E, W, ve, -1);
-                W.dyn_e[j] = -1;
-                if (why[ve] == 3) why[ve] = 5;   // seeded earlier in this call, evicted again
-                nev++;
+            if (E->dyn_fp4) {
+                if (ve >= 0) {
+                    DCHECK(W.hx[ve] != nullptr, "seedtier zero-D2H: victim L%d e%d has no host copy", W.lid, ve);
+                    set_slot(E, W, ve, -1);
+                    W.inpool[ve] = 0;
+                    W.dyn_e[j] = -1;
+                    if (why[ve] == 3) why[ve] = 5;
+                    nev++;
+                }
+                W.dyn_e[j] = e;
+                set_slot(E, W, e, W.dpool[j]);
+                W.inpool[e] = 1;
+                // Keep W.hx[e] intact (do NOT strip to E->hfree) so future domain shifts remain zero-D2H!
+            } else {
+                if (ve >= 0) {
+                    set_pslot(E, W, ve, -1);
+                    W.dyn_e[j] = -1;
+                    if (why[ve] == 3) why[ve] = 5;   // seeded earlier in this call, evicted again
+                    nev++;
+                }
+                W.dyn_e[j] = e;
+                set_pslot(E, W, e, W.dpool[j]);
             }
-            W.dyn_e[j] = e;
-            set_pslot(E, W, e, W.dpool[j]);
-            // review N4: the chunk's rate over 64 tokens (as W7), never below the decayed score
-            W.score[e] = std::max(W.score[e] * powf(E->o.dyn_decay, (float)(E->dyn_clock - W.score_t[e])), 64.f * cnt[e] / n);
-            W.score_t[e] = E->dyn_clock;
+            // review N4: the chunk's rate over 64 tokens (as W7), never below the decayed DualEMA score
+            dual_score_floor(E, W, e, E->dyn_clock, 64.f * cnt[e] / n);
             why[e] = 3;
             const int oi = ooi[e];
             E->st_n[pfj[oi] >= 0 ? ST_PFX : tcard[e] == W.card ? ST_OWN : ST_HELP]++;
             if (g_st_chk) E->st_done.push_back({l, e});
         }
         E->st_n[ST_EVICT] += nev;
-        E->st_b[0] += (double)expert_bytes(pool_fmt(E, W.lid)) * (double)(tpairs.size() - nmiss);
+        E->st_b[0] += (double)expert_bytes(E->dyn_fp4 ? XF_FP4 : pool_fmt(E, W.lid)) * (double)(tpairs.size() - nmiss);
         if (g_st_log) logf_("seedtier layer %d n %d: %zu seeds copied (%d evictions)\n", l, n, tpairs.size() - nmiss, nev);
     }
     if (xqh && !xq_pull) DCK(cudaStreamWaitEvent(st, c.ev_xqd, 0));   // [dsv4-pf8-xqh] the pushes read opk before anything reuses it

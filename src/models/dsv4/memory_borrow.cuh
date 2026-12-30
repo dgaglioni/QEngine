@@ -443,12 +443,14 @@ static void st_end(Engine* E, int nids) {
             std::vector<char> pend(NE, 0);
             for (int pe : W.pend_e)
                 if (pe >= 0) pend[pe] = 1;
+            const XFmt pf_want = E->dyn_fp4 ? XF_FP4 : pool_fmt(E, W.lid);
             for (int e = 0; e < NE; e++) {
                 cand[e] = h[e] > 0 && W.h_slot[e] < 0 && W.h_dslot[e] < 0 && !pend[e] && (W.bor.empty() || !W.bor[e]) &&
-                          W.hfmt[e] == pool_fmt(E, W.lid) && W.hx[e];
+                          W.hfmt[e] == pf_want && W.hx[e];
             }
             const std::vector<float> sc = st_scores(E, W);
-            const auto pairs = seedtier::plan(NE, h, sc.data(), cand.data(), nullptr, st_slots(E, W, nullptr), false, g_st_min);
+            const int st_min = getenv("DSV4_SEEDTIER_MIN") ? g_st_min : (E->dyn_fp4 ? 2 : g_st_min);
+            const auto pairs = seedtier::plan(NE, h, sc.data(), cand.data(), nullptr, st_slots(E, W, nullptr), false, st_min);
             E->st_n[ST_LEFT] += (long)pairs.size();
             W.st_q.clear();   // (a new prompt's queue replaces the old one)
             int ih = 0;
@@ -470,6 +472,12 @@ static void st_end(Engine* E, int nids) {
             long nchk = 0;
             for (auto [l, e] : E->st_done) {
                 Layer& W = E->L[l];
+                if (E->dyn_fp4) {
+                    if (W.h_slot[e] < 0) continue;
+                    slot_check(E, l, e, W.h_slot[e], "DSV4_SEEDTIER_CHK FP4");
+                    nchk++;
+                    continue;
+                }
                 if (W.h_dslot[e] < 0 || !W.hx[e]) continue;   // evicted again in this call
                 Card& oc = E->cards[W.card];
                 Card& k = pool_card(E, oc, W.h_dslot[e]);

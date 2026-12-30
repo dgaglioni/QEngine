@@ -128,15 +128,35 @@ void CpuLane::set_codebooks(const float* cb3, const float* cb2) {
 }
 
 void CpuLane::start_mapped(const CpuCoreMap& map, int l3_mb_hint) {
-    nt_ = std::max(1, (int)map.lane_cpus.size());
+    nt_ = std::clamp((int)map.lane_cpus.size(), 1, MAX_LANE_T);
     ccx_size_ = std::max(1, map.ccx_width);
     spin_us_ = map.default_spin_us;
+    for (int i = 0; i < MAX_LANE_T; i++) {
+        wdone_[i].v.store(0, std::memory_order_relaxed);
+        l3_peer_mask_[i] = map.l3_peer_mask[i];
+    }
+    // Fallback peer mask when caller synthesized a minimal CpuCoreMap without l3_peer_mask
+    bool any_pm = false;
+    for (int i = 0; i < nt_; i++) any_pm |= (l3_peer_mask_[i] != 0);
+    if (!any_pm && nt_ > 1) {
+        const int cc = std::max(1, ccx_size_);
+        for (int i = 0; i < nt_; i++) {
+            const int c0 = (i / cc) * cc;
+            uint64_t pm = 0;
+            for (int j = c0; j < std::min(nt_, c0 + cc); j++)
+                if (j != i) pm |= (1ULL << j);
+            l3_peer_mask_[i] = pm;
+        }
+    }
+    bar_go_.store(0, std::memory_order_relaxed);
+    done_gen_.store(0, std::memory_order_relaxed);
     const int probed_mb = l3_mb_hint > 0 ? l3_mb_hint : detect_l3_mb(map);
     l3_cap_bytes_ = (size_t)std::max(8, probed_mb) * (size_t)(768 * 1024);  // 75% of real aggregate L3!
     isa_ = cpu_isa();
     scalar_mode_ = cpu_isa_force_scalar() || (isa_ < 0);
     use_fp4_f32_ = getenv("DSV4_CPU_FP32") && atoi(getenv("DSV4_CPU_FP32")) != 0;
     use_fp4_i16_ = !(getenv("DSV4_FP4_I8") && atoi(getenv("DSV4_FP4_I8")) != 0) && !use_fp4_f32_;
+    bar_touch_ = !(getenv("DSV4_NOBARTOUCH") && atoi(getenv("DSV4_NOBARTOUCH")) != 0);
 
     const int MJ = MAXR * TOPK;
     aq4_.resize((size_t)MAXR * D);
@@ -145,6 +165,10 @@ void CpuLane::start_mapped(const CpuCoreMap& map, int l3_mb_hint) {
     as16_.resize((size_t)MAXR * (D / 32));
     hq16_.resize((size_t)MJ * INTER);
     hs16_.resize((size_t)MJ * (INTER / 32));
+    aq16_p_.resize((size_t)MJ * D);
+    as16_p_.resize((size_t)MJ * (D / 32));
+    hq16_p_.resize((size_t)MJ * INTER);
+    hs16_p_.resize((size_t)MJ * (INTER / 32));
     af32e_.resize((size_t)MAXR * (D / 2));
     af32o_.resize((size_t)MAXR * (D / 2));
     hf32e_.resize((size_t)MJ * (INTER / 2));
@@ -267,15 +291,46 @@ void CpuLane::run(int R, const float* xq, int nj, const CpuJob* jobs, float* y) 
         gs_.swap(gs2_);
     }
     pf_bases_.clear();
+    // Precompute shared group-major packed offsets for multi-row MXFP4 (eliminates per-thread pack thrash in steal_loop!)
+    for (int r = 0; r < R_; r++) row_p1_cnt_[r] = 0;
+    const int ng = (int)gs_.size() - 1;
+    int p1_rows = 0, p3_rows = 0;
+    for (int gi = 0; gi < ng; gi++) {
+        const int g0 = gs_[gi], gn = gs_[gi + 1] - g0;
+        grp_p1_off_[gi] = p1_rows;
+        grp_p3_off_[gi] = p3_rows;
+        for (int c0 = 0; c0 < gn; c0 += 8) {
+            const int M = std::min(8, gn - c0);
+            const int bq1 = (p1_rows + c0) * D, bs1 = (p1_rows + c0) * (D / 32);
+            const int bq3 = (p3_rows + c0) * INTER, bs3 = (p3_rows + c0) * (INTER / 32);
+            for (int i = 0; i < M; i++) {
+                const int j = gj_[g0 + c0 + i];
+                job_p1_[j] = PackSlot{bq1, bs1, i, M};
+                job_p3_[j] = PackSlot{bq3, bs3, i, M};
+                if (M >= 2) {
+                    const int r = jobs_[j].row;
+                    if (r >= 0 && r < R_ && row_p1_cnt_[r] < MAXR * TOPK) {
+                        row_p1_slots_[r][row_p1_cnt_[r]++] = PackSlot{bq1, bs1, i, M};
+                    }
+                }
+            }
+        }
+        p1_rows += gn;
+        p3_rows += gn;
+    }
     const uint64_t g = gen_.load(std::memory_order_relaxed) + 1;
-    const uint64_t done_target = (runs_ + 1) * 5ull * (uint64_t)nt_;
     mode_[g & 15] = 0;
     barbase_[g & 15] = runs_ * 5;
     runs_++;
+    if (steal_) {
+        const uint64_t all_bits = (ng > 0) ? (nt_ >= 64 ? ~0ULL : ((1ULL << nt_) - 1ULL)) : 0ULL;
+        st1_mask_.store(all_bits, std::memory_order_relaxed);
+        st3_mask_.store(all_bits, std::memory_order_relaxed);
+    }
     bump_gen(g);
-    // Caller stays unpinned on OS cores and waits for the 5th barrier completion!
+    // Caller stays unpinned on OS cores and waits on single done_gen_ atomic (0 RFO contention!)
     int sp = 0;
-    while (bar_.load(std::memory_order_acquire) < done_target) {
+    while (done_gen_.load(std::memory_order_acquire) < g) {
         if (++sp < 50000) __builtin_ia32_pause();
         else std::this_thread::yield();
     }
@@ -306,11 +361,19 @@ void CpuLane::prefetch_work_scalar(int id, uint64_t g) {
 void CpuLane::work_scalar(int id, uint64_t g) {
     const int nt = nt_;
     uint64_t bn = barbase_[g & 15];
-    auto bar = [&] {
+    auto bar = [&](bool is_last = false) {
         bn++;
-        const uint64_t target = bn * (uint64_t)nt;
-        bar_.fetch_add(1, std::memory_order_acq_rel);
-        while (bar_.load(std::memory_order_acquire) < target) __builtin_ia32_pause();
+        if (id > 0) {
+            wdone_[id].v.store(bn, std::memory_order_release);
+            if (!is_last) {
+                while (bar_go_.load(std::memory_order_acquire) < bn) __builtin_ia32_pause();
+            }
+        } else {
+            for (int w = 1; w < nt; w++)
+                while (wdone_[w].v.load(std::memory_order_acquire) < bn) __builtin_ia32_pause();
+            if (!is_last) bar_go_.store(bn, std::memory_order_release);
+            else done_gen_.store(g, std::memory_order_release);
+        }
     };
     const auto t0 = std::chrono::steady_clock::now();
     // Phase 0: prep even/odd FP32 activations
@@ -398,14 +461,18 @@ void CpuLane::work_scalar(int id, uint64_t g) {
                 for (int c = d0; c < d1; c++) yr[c] += s[c];
             }
     }
-    if (id == 0) {
+    if (id > 0) {
+        bar(true);
+    } else {
+        for (int w = 1; w < nt; w++)
+            while (wdone_[w].v.load(std::memory_order_acquire) < bn + 1) __builtin_ia32_pause();
         const auto t5 = std::chrono::steady_clock::now();
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         last_ms[0] = ms(t0, t1); last_ms[1] = ms(t1, t2); last_ms[2] = ms(t2, t3);
         last_ms[3] = ms(t3, t4); last_ms[4] = ms(t4, t5);
         last_saved = 0.0;
+        done_gen_.store(g, std::memory_order_release);
     }
-    bar();
 }
 
 std::string CpuLane::prof_report(bool reset) {
@@ -434,12 +501,21 @@ std::string CpuLane::prof_report(bool reset) {
     return o;
 }
 
-void CpuLane::copy_worker_prof(int& nw, long& runs, double* busy_ms, double* wait_ms, int max_w) const {
+void CpuLane::reset_prof() {
+    for (auto& p : prof_) p = Prof{};
+    stolen1.store(0, std::memory_order_relaxed);
+    stolen3.store(0, std::memory_order_relaxed);
+    pf_cap_hits.store(0, std::memory_order_relaxed);
+}
+
+void CpuLane::copy_worker_prof(int& nw, long& runs, double* gu_ms, double* dn_ms, double* busy_ms, double* wait_ms, int max_w) const {
     nw = std::min(nt_, max_w);
     runs = prof_.empty() ? 0 : prof_[0].n;
     for (int i = 0; i < nw; i++) {
-        busy_ms[i] = prof_[i].ph[0] + prof_[i].ph[1] + prof_[i].ph[2] + prof_[i].ph[3] + prof_[i].ph[4];
-        wait_ms[i] = prof_[i].wait;
+        if (gu_ms) gu_ms[i] = prof_[i].ph[1];
+        if (dn_ms) dn_ms[i] = prof_[i].ph[3];
+        if (busy_ms) busy_ms[i] = prof_[i].ph[0] + prof_[i].ph[1] + prof_[i].ph[2] + prof_[i].ph[3] + prof_[i].ph[4];
+        if (wait_ms) wait_ms[i] = prof_[i].wait;
     }
 }
 

@@ -181,6 +181,7 @@
         W.h_dslot.assign(NE, -1);
         DCK(cudaMemcpy(W.d_dslot, W.h_dslot.data(), NE * 4, cudaMemcpyHostToDevice));
         W.score.assign(NE, 0.f);
+        W.score_fast.assign(NE, 0.f);
         W.score_t.assign(NE, 0);
         W.miss_t.assign(NE, -1000000);
         W.hx.assign(NE, nullptr);

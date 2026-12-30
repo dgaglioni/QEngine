@@ -201,16 +201,25 @@
                     logf_("exclusive swap: %d free homes per expert size (%zu sizes, %.2f GiB)\n", NH, nsz.size(), hb / 1073741824.0);
                 }
             }
-            // Native FP4 swap tier: resident non-tail experts don't need 3,700 redundant pinned host copies
-            // (line 630 converts them to empty hfree buffers anyway); keeping 256 swap homes (scaled down on tighter RAM)
-            // prevents 4-pass in-flight swap starvation across 40 layers while saving ~60 GiB RAM & ~25 s load!
+            // Native FP4 swap tier + Zero-D2H SeedTier:
+            // Keep swap_home_keep (64-256) pinned buffers as free E->hfree homes for decode dyn_apply swaps,
+            // PLUS up to 1,600 coldest non-tail resident host copies intact when surplus host RAM > 48 GiB so
+            // prefill SeedTier evicts with ZERO concurrent D2H PCIe DMA (prevents AMD EPYC/ESXi full-duplex PCI SERR!).
             const bool trim_swap_homes = E->ckpt_native && E->swap && !m23pool;
             const int swap_home_keep = (budget - need > 48.0 * 1073741824.0) ? 256
                                      : (budget - need > 24.0 * 1073741824.0) ? 128 : 64;
+            const double seed_surplus = budget - need - (double)swap_home_keep * (double)XB - 48.0 * 1073741824.0;
+            const int seed_hx_keep = (trim_swap_homes && g_seedtier && seed_surplus > 0.0)
+                                   ? std::min(1600, std::max(0, (int)(seed_surplus / (double)XB)))
+                                   : 0;
+            const int total_copy_keep = swap_home_keep + seed_hx_keep;
             if (need + opt > budget || trim_swap_homes) {
                 std::sort(optl.begin(), optl.end());
-                int nnt = 0;   // review r13 L1: only non-tail copies can become homes
-                for (auto& pr : optl) nnt += !in_tail(E, E->L[pr.second / NE].h_slot[pr.second % NE]);
+                int nnt = 0;   // review r13 L1: only non-tail, non-lzone copies can become homes
+                for (auto& pr : optl) {
+                    const int gs = E->L[pr.second / NE].h_slot[pr.second % NE];
+                    nnt += (!in_tail(E, gs) && !in_lzone(E, gs));
+                }
                 // review r20 M1: a static M23 / GGUF pool expert must get a slot outside the borrowable tail (the
                 // seeding puts static experts there first): per layer at most as many drops as such slots
                 std::vector<int> nsa(NL, 0), ndl(NL, 0);
@@ -221,8 +230,8 @@
                     if (!trim_swap_homes && need + opt <= budget) break;
                     Layer& W = E->L[pr.second / NE];
                     int e = pr.second % NE;
-                    if (in_tail(E, W.h_slot[e])) continue;   // review r9 H1
-                    if (E->swap && nnt - ndrop <= swap_home_keep) break;   // R13: keep >= swap_home_keep non-tail copies as homes
+                    if (in_tail(E, W.h_slot[e]) || in_lzone(E, W.h_slot[e])) continue;   // review r9 H1 + P0-1.3 lzone keeps host copy
+                    if (E->swap && nnt - ndrop <= total_copy_keep) break;   // R13 + Zero-D2H SeedTier: keep homes + coldest copies
                     if (m23pool) {   // review r16 M1: seeded from the checkpoint, static in its slot, no host copy
                         if (ndl[pr.second / NE] >= nsa[pr.second / NE]) continue;   // review r20 M1
                         ndl[pr.second / NE]++;
@@ -627,20 +636,31 @@
                 nck++;
             }
         if (nck) logf_("WARNING: %d must-resident experts run from host RAM (FP4, CPU lane)\n", nck);
-        if (E->swap) {   // R13: the FP4 copies of resident pool experts become the free homes (no RAM change)
-            int nh = 0, npool = 0;
+        if (E->swap) {   // R13 + Zero-D2H SeedTier: convert hottest swap_home_keep copies to free homes, keep coldest W.hx intact!
+            int nh = 0, npool = 0, nkeep_seed = 0;
+            std::vector<std::tuple<int, int, int>> cands;   // (rank, l, e)
             for (int l = 0; l < NL; l++) {
                 Layer& W = E->L[l];
                 for (size_t j = 0; j < W.dpool.size(); j++) {
                     const int e = W.dyn_e[j];
                     if (e < 0) continue;
                     npool++;
-                    if (!W.hx[e] || W.hfmt[e] != XF_FP4 || in_tail(E, W.dpool[j]) || !is_pinned(W.hx[e])) continue;
+                    if (!W.hx[e] || W.hfmt[e] != XF_FP4 || in_tail(E, W.dpool[j]) || in_lzone(E, W.dpool[j]) || !is_pinned(W.hx[e])) continue;
+                    cands.push_back({W.rank[e], l, e});
+                }
+            }
+            std::sort(cands.begin(), cands.end());   // ascending rank: hottest first -> hfree, coldest stay W.hx for 0-D2H SeedTier
+            const int home_cap = (E->ckpt_native && g_seedtier) ? 256 : (int)cands.size();
+            for (auto& [rk, l, e] : cands) {
+                if (nh < home_cap) {
+                    Layer& W = E->L[l];
                     E->hfree.push_back({(uint8_t*)W.hx[e], !W.own.empty() && W.own[e]});
                     W.hx[e] = nullptr;
                     W.hfmt[e] = -1;
                     if (!W.own.empty()) W.own[e] = 0;
                     nh++;
+                } else {
+                    nkeep_seed++;
                 }
             }
             // a few homes of their own when none came free (the RAM plan kept no non-tail copy): each swap takes one,
@@ -652,8 +672,8 @@
                 E->hfree.push_back({hb, true});
                 nh++;
             }
-            logf_("swap tier: %d pool slots (every slot outside the borrowable tail), %d free host homes (%.2f GiB)\n",
-                  npool, nh, nh * (double)XB / 1073741824.0);
+            logf_("swap tier: %d pool slots (every slot outside the borrowable tail), %d free host homes (%.2f GiB), %d zero-D2H seedable slots\n",
+                  npool, nh, nh * (double)XB / 1073741824.0, nkeep_seed);
         }
         if (E->n_pageable) logf_("WARNING: %d host expert arenas are pageable (pinning failed: low RAM)\n", E->n_pageable);
         logf_("host experts: %.2f GiB in %.1f s\n", tot / 1073741824.0, ms_since(t1) / 1e3);
@@ -765,7 +785,18 @@
         E->hpred2 = (volatile int*)p;
         DCK(cudaHostGetDevicePointer((void**)&E->d_hpred2, p, 0));
         E->prev_ids.assign(NL * TOPK, -1);
+        const bool explicit_nt = (o.cpu_threads > 0) || (getenv("DSV4_CPU_THREADS") && atoi(getenv("DSV4_CPU_THREADS")) > 0);
         E->cpu_map = build_cpu_core_map(o.cpu_threads, 1);
+        if (!(getenv("DSV4_NO_DRAM_SWEEP") && atoi(getenv("DSV4_NO_DRAM_SWEEP")) != 0)) {
+            int best_nt = (int)E->cpu_map.lane_cpus.size();
+            std::string sweep_rep;
+            E->dram_bw_gb_s = probe_dram_bw_sweep(E->cpu_map, &best_nt, &sweep_rep);
+            if (!explicit_nt && best_nt > 0 && best_nt < (int)E->cpu_map.lane_cpus.size()) {
+                trim_lane_cpus(E->cpu_map, best_nt);
+            }
+            logf_("CPU DRAM BW sweep: %s%s\n", sweep_rep.c_str(),
+                  explicit_nt ? " (kept explicit thread count)" : "");
+        }
         E->o.cpu_threads = (int)E->cpu_map.lane_cpus.size();
         E->runahead = false;   // run-ahead decode comes with the enqueue thread (alone ~1 % slower than the synchronous path, R3-3)
         E->enq_thread = getenv("DSV4_NOENQT") == nullptr;   // R9 default (R9-5); DSV4_NOENQT=1: one host thread
@@ -852,6 +883,26 @@
     const char* l3_src = "probed";
     const int l3_mb = detect_l3_mb(E->cpu_map, &l3_src);
     E->lane.start_mapped(E->cpu_map, l3_mb);
+    E->xray.l3_mb = l3_mb;
+    E->xray.l3_src = l3_src;
+    E->xray.l3_cap_bytes = E->lane.l3_cap_bytes();
+    if (E->xray.stamp == 4) {
+        E->xray.stamp_nc = NC;
+        const size_t nvals = (size_t)XrayState::STAMP_MAX_STEPS * (size_t)NC * (size_t)NL * (size_t)XrayState::STAMP_SLOTS;
+        if (cudaHostAlloc((void**)&E->xray.stamp_host, nvals * sizeof(uint64_t), cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+            memset(E->xray.stamp_host, 0, nvals * sizeof(uint64_t));
+            for (int k = 0; k < NC; k++) {
+                DevGuard dg(E->cards[k].dev);
+                DCK(cudaHostGetDevicePointer((void**)&E->xray.stamp_dev[k], E->xray.stamp_host, 0));
+            }
+            logf_("X-Ray DSV4_STAMP=4: allocated barrier-anchored %%globaltimer buffer (%d steps x %d cards x %d layers -> %s)\n",
+                  XrayState::STAMP_MAX_STEPS, NC, NL, E->xray.stamp_dump_path.empty() ? "(no dump path)" : E->xray.stamp_dump_path.c_str());
+        } else {
+            cudaGetLastError();
+            E->xray.stamp_host = nullptr;
+            E->xray.stamp = 0;
+        }
+    }
     logf_("CPU lane: %d dedicated workers (P=%d E=%d sockets=%d L3dom=%d%s L3=%dMB[%s] pfcap=%zuMB ccx=%d os=%zu enq=%zu spin=%dus), %s kernels%s\n",
           E->lane.threads(), E->cpu_map.n_pcores, E->cpu_map.n_ecores, E->cpu_map.n_sockets,
           E->cpu_map.n_l3_domains, E->cpu_map.flattened_l3 ? "(flat-VM)" : "", l3_mb, l3_src,
@@ -939,6 +990,93 @@
     logf_("engine ready in %.1f s\n", ms_since(t0) / 1e3);
     log_mem("at ready");
     mem_guard(E, true);
+    // Opt-in live startup CPU-vs-GPU MXFP4 numerical parity verifier (DSV4_CPU_VERIFY=1|2; 0 cost when off)
+    if (const char* cv_env = getenv("DSV4_CPU_VERIFY"); cv_env && atoi(cv_env) > 0) {
+        const int cv_lvl = atoi(cv_env);
+        if (E->ckpt_native && E->fp4_mma) {
+            const std::vector<int> vlayers = (cv_lvl >= 2) ? std::vector<int>{0, 13, 26, 39} : std::vector<int>{0};
+            const std::vector<int> vrs = (cv_lvl >= 2) ? std::vector<int>{1, 2, 4, 6} : std::vector<int>{1, 4};
+            const size_t xbytes = expert_bytes(XF_FP4);
+            std::vector<uint8_t> h_exp(xbytes);
+            std::vector<float> h_x((size_t)MAXR * D), h_y_cpu((size_t)MAXR * D), h_y_gpu((size_t)MAXR * TOPK * D);
+            int n_pass = 0, n_fail = 0;
+            for (int l : vlayers) {
+                if (l < 0 || l >= NL) continue;
+                Layer& W = E->L[l];
+                // Pick one real resident expert on ANY card (xsplit places hottest experts on non-owner cards first!)
+                // and one non-resident expert for inactive slots.
+                int e_res = -1, e_cold = -1;
+                for (int e = 0; e < NE; e++) {
+                    if (e_res < 0 && W.h_slot[e] >= 0 && W.d_ls[gs_card(W.h_slot[e])] != nullptr) e_res = e;
+                    if (e_cold < 0 && W.h_slot[e] < 0 && W.h_dslot[e] < 0) e_cold = e;
+                }
+                if (e_res < 0 || e_cold < 0) continue;
+                const int k_res = gs_card(W.h_slot[e_res]);
+                const int local_slot = gs_idx(W.h_slot[e_res]);
+                Card& sc = E->cards[k_res];
+                DevGuard dg(sc.dev);
+                // Reconstruct canonical bytes directly from GPU resident FB=544 B slot -> verifies BOTH VRAM layout AND CPU vs GPU math!
+                mxfp4_from_frag_launch(sc.slots + (size_t)local_slot * xbytes, sc.fp4_tmp_h2d, sc.st);
+                DCK(cudaMemcpyAsync(h_exp.data(), sc.fp4_tmp_h2d, xbytes, cudaMemcpyDeviceToHost, sc.st));
+                DCK(cudaStreamSynchronize(sc.st));
+                for (int R : vrs) {
+                    uint64_t seed = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)l << 32) ^ ((uint64_t)e_res << 16) ^ (uint64_t)R;
+                    auto nextf = [&] {
+                        seed ^= seed >> 12; seed ^= seed << 25; seed ^= seed >> 27;
+                        uint32_t u = (uint32_t)((seed * 0x2545F4914F6CDD1DULL) >> 40);
+                        float v = ((float)u / (float)(1u << 24)) * 2.0f - 1.0f;
+                        // Round to BF16 grid so input quantization matches GPU k_mxfp4_f2b exactly
+                        uint32_t bits; memcpy(&bits, &v, 4); bits &= 0xFFFF0000u; memcpy(&v, &bits, 4);
+                        return v * 0.5f;
+                    };
+                    for (int i = 0; i < R * D; i++) h_x[i] = nextf();
+                    std::vector<int> h_ids((size_t)R * TOPK, e_cold);
+                    std::vector<float> h_w((size_t)R * TOPK, 0.f);
+                    std::vector<CpuJob> jobs(R);
+                    for (int r = 0; r < R; r++) {
+                        h_ids[r * TOPK] = e_res;
+                        h_w[r * TOPK] = 0.75f;
+                        jobs[r] = CpuJob{h_exp.data(), (uint8_t)XF_FP4, r, 0.75f};
+                    }
+                    // CPU lane evaluation (exact current ISA: AVX2 / AVX-512 / scalar)
+                    memset(h_y_cpu.data(), 0, (size_t)R * D * 4);
+                    E->lane.set_x16(false);
+                    E->lane.run(R, h_x.data(), R, jobs.data(), h_y_cpu.data());
+                    // GPU MXFP4 MMA evaluation on real loaded resident slot (exact production fused SwiGLU+FP8+W2 kernel)
+                    int* d_ids = (int*)sc.d_rpack;
+                    float* d_w = (float*)(d_ids + MAXR * TOPK);
+                    float* d_xq = d_w + MAXR * TOPK;
+                    DCK(cudaMemcpyAsync(d_ids, h_ids.data(), (size_t)R * TOPK * 4, cudaMemcpyHostToDevice, sc.st));
+                    DCK(cudaMemcpyAsync(d_w, h_w.data(), (size_t)R * TOPK * 4, cudaMemcpyHostToDevice, sc.st));
+                    DCK(cudaMemcpyAsync(d_xq, h_x.data(), (size_t)R * D * 4, cudaMemcpyHostToDevice, sc.st));
+                    mxfp4_decode_w13(sc.d_mx_plan, d_ids, W.d_ls[k_res], d_xq, R, sc.slots, xbytes, sc.d_mx_xb, sc.d_gu, sc.st);
+                    mxfp4_decode_glu_w2(sc.d_mx_plan, sc.d_gu, d_w, d_ids, W.d_ls[k_res], R, sc.slots, xbytes, sc.d_mx_hb, sc.d_yx, sc.st);
+                    DCK(cudaMemcpyAsync(h_y_gpu.data(), sc.d_yx, (size_t)R * TOPK * D * 4, cudaMemcpyDeviceToHost, sc.st));
+                    DCK(cudaStreamSynchronize(sc.st));
+                    double num = 0.0, den = 0.0, max_abs = 0.0;
+                    for (int r = 0; r < R; r++) {
+                        const float* yg = &h_y_gpu[(size_t)(r * TOPK) * D];
+                        const float* yc = &h_y_cpu[(size_t)r * D];
+                        for (int k = 0; k < D; k++) {
+                            double df = (double)yc[k] - (double)yg[k];
+                            num += df * df;
+                            den += (double)yg[k] * (double)yg[k];
+                            max_abs = std::max(max_abs, std::abs(df));
+                        }
+                    }
+                    const double l2_rel = den > 1e-18 ? std::sqrt(num / den) : std::sqrt(num);
+                    const bool ok = std::isfinite(l2_rel) && l2_rel < 5e-3;
+                    if (ok) n_pass++; else n_fail++;
+                    logf_("[verify] layer=L%02d e=%3d card=%d R=%d isa=%s max_abs=%.3e l2_rel=%.3e %s\n",
+                          l, e_res, k_res, R, E->lane.is_scalar() ? "scalar" : cpu_isa_name(E->lane.isa()),
+                          max_abs, l2_rel, ok ? "PASS" : "FAIL");
+                }
+            }
+            logf_("[verify] summary: %d/%d PASS (%d FAIL)\n", n_pass, n_pass + n_fail, n_fail);
+        } else {
+            logf_("[verify] skipped (requires native --ckpt + DSV4_FP4_MMA=1)\n");
+        }
+    }
     {   // [dsv4-vram-headroom] test hook DSV4_TEST_VRAM_LEAVE_MB=MB@card: after the load another "process" (this one)
         // takes that card's VRAM down to MB free, as a desktop that grows after the load (the VRAM guard's regression test)
         const char* tv = getenv("DSV4_TEST_VRAM_LEAVE_MB");   // test: after the load, leave only MB free on @card

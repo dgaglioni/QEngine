@@ -976,16 +976,26 @@ class Dsv4Engine(SteeringMixin):
         (na, ab, src, cnt), (kn, kv, kh, kc), (hp, hc, hn), (pm, pu) = (c.archive_info(), c.kvpool_info(),
                                                                        c.kvhost_info(), c.prefix_info())
         cur = self.turn if self.turn in self.seqs else self.held
+        n_act = len(self.seqs)
+        share = self.pool_tokens // max(1, n_act)
         slots = []
+        off = 0
         for i in range(len(self.slots)):
             s = self.seqs.get(i)
-            slots.append({"off": 0, "cap": self.slots[i], "pos": len(s.ids) + len(s.out) if s else 0, "active": s is not None,
+            pos = (s.fed if s.first is None else len(s.ids) + len(s.out)) if s is not None else 0
+            cap = share if (s is not None or (n_act == 0 and i == 0)) else 0
+            if cap > 0 and off + cap > self.pool_tokens:
+                cap = max(0, self.pool_tokens - off)
+            slots.append({"off": off, "cap": cap, "pos": pos, "active": s is not None,
                           "used": 0, "prio": 1, "paused": bool(s is not None and s.first is not None and i != cur),
                           "vram": False})
+            off += cap
+        nd, db = c.disk_info()
         d = {"held": c.L.dsv4_pos(c.h), "max_ctx": self.max_t,
              "mode": (f"time-sliced, up to {self.a.max_active} in service" if self.sched else "one at a time"),
              "archive": {"entries": na, "bytes": ab, "last_src": src, "saved": cnt[0], "loaded": cnt[1],
-                         "dropped": cnt[2], "skipped": cnt[3], "cap_gib": self.a.archive_gib},
+                         "dropped": cnt[2], "skipped": cnt[3], "cap_gib": self.a.archive_gib,
+                         "disk": nd, "disk_bytes": db},
              "kvpool": {"parked_vram": kn, "vram_mb_card": kv, "host_mb": kh, "in_place": kc[0], "moved": kc[1],
                         "from_host": kc[2], "evicted": kc[3], "dropped": kc[4]},
              "kvhost": {"pinned_mb": hp, "cache_mb": hc, "reused": hn[0], "new_pinned": hn[1], "new_pageable": hn[2]},
@@ -995,10 +1005,10 @@ class Dsv4Engine(SteeringMixin):
         es = c.stats()
         if es is not None:   # DSV4_STATS=1: engine totals since the start
             d["passes"] = dict(zip(("passes", "tokens", "pass_ms", "lane_ms", "route_ms", "host_gb", "lane_gb"), es))
-        nd, db = c.disk_info()
-        return {"pool_tokens": 0, "max_context": self.max_t, "slots": slots, "conversations": [],
+        paused_n = sum(1 for x in slots if x["paused"])
+        return {"pool_tokens": self.pool_tokens, "max_context": self.max_t, "slots": slots, "conversations": [],
                 "archives": {"ram": na, "ram_bytes": ab, "disk": nd, "disk_bytes": db, "pinned_bytes": hp * 1e6, "pinned_used": 0},
-                "events": {"grow": 0, "move": kc[1], "evict": kc[3], "pause": 0, "resume": cnt[1]}, "paused": 0, "dsv4": d}
+                "events": {"grow": 0, "move": kc[1], "evict": kc[3], "pause": 0, "resume": cnt[1]}, "paused": paused_n, "dsv4": d}
 
     # ------------------------------------------------------------------ grammar (structured output, tool_choice, budget)
     def mask_buffer(self, slot):

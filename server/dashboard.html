@@ -306,7 +306,50 @@ function render(s) {
   $("nojobs").style.display = jobs.length + ended.length ? "none" : "block";
 
   // KV pool
-  if (en.pool_tokens) {
+  if (en.dsv4) {
+    const d = en.dsv4, P = en.pool_tokens || d.max_ctx || en.max_context || 0;
+    const actSlots = (en.slots || []).map((x, i) => ({...x, i})).filter(x => x.active || x.pos > 0);
+    const held = d.held || 0;
+    if (P > 0) {
+      if (actSlots.length) {
+        let off = 0;
+        const share = P / actSlots.length;
+        setHtml($("poolbar"), actSlots.map(x => {
+          const cap = share;
+          const pos = x.pos || held;
+          const col = SLOT_COLORS[x.i % SLOT_COLORS.length];
+          const w = 100 * cap / P, l = 100 * off / P;
+          off += cap;
+          return `<div class="seg" title="${t("slot")} ${x.i}: ${fmt(pos)} / ${fmt(P)} tok${x.active ? ` (${t("active")})` : ""}${x.paused ? ` (${t("paused")})` : ""}"
+            style="left:${l}%;width:${w}%;background:${col}55">
+            <div class="fill" style="width:${100 * Math.min(pos, P) / P}%;background:${col}${x.active && !x.paused ? "" : "99"}"></div>
+            <span>${x.i}</span></div>`;
+        }).join(""));
+      } else {
+        const col = SLOT_COLORS[0];
+        setHtml($("poolbar"), `<div class="seg" title="${t("in_use")}: ${fmt(held)} / ${fmt(P)} tok (held)"
+          style="left:0%;width:100%;background:${col}33">
+          <div class="fill" style="width:${100 * Math.min(held, P) / P}%;background:${col}99"></div>
+          <span>${held ? "held" : "0"}</span></div>`);
+      }
+      const inUse = actSlots.length ? actSlots.reduce((s, x) => s + (x.pos || 0), 0) : held;
+      const pct = fmt(100 * Math.min(inUse, P) / P, 1);
+      setHtml($("poollegend"), `<span>${t("pool")} ${big(P)} tok</span><span>${t("in_use")} ${big(inUse)} (${pct} %)</span>`
+        + `<span>${t("max_ctx")} ${big(d.max_ctx || en.max_context)}</span><span>${esc(d.mode || "")}</span>`);
+    }
+    const a = en.archives || {}, da = d.archive || {}, kp = d.kvpool || {}, rf = d.refills || {};
+    const conv = n => `${n} ${T[LANG].conv(n)}`;
+    const capStr = da.cap_gib ? ` / ${fmt(da.cap_gib, 0)} GB` : "";
+    const parts = [
+      `${t("archive")}: ${conv(a.ram ?? da.entries ?? 0)} ${t("in_ram")} (${fmt((a.ram_bytes ?? da.bytes ?? 0) / 2 ** 30, 2)}${capStr}), `
+        + `${conv(a.disk ?? 0)} ${t("on_disk")} (${fmt((a.disk_bytes ?? 0) / 2 ** 30, 2)} GB)`
+        + (da.last_src ? ` · last: ${da.last_src}` : ""),
+      `KV offload: ${kp.parked_vram ?? 0} parked VRAM (${fmt(kp.vram_mb_card ?? 0, 1)} MB/card), `
+        + `host ${fmt(kp.host_mb ?? 0, 0)} MB (moved ${kp.moved ?? 0}, from host ${kp.from_host ?? 0}, evicted ${kp.evicted ?? 0})`,
+    ];
+    if (rf.count) parts.push(`re-prefills: ${rf.count} (${big(rf.tokens)} tok, ${fmt(rf.s, 1)} s)`);
+    setText($("poolnote"), parts.join(" · "));
+  } else if (en.pool_tokens) {
     const P = en.pool_tokens; let used = 0, held = 0;
     setHtml($("poolbar"), en.slots.map((x, i) => {
       if (!x.cap) return ""; used += x.cap; held += x.pos;

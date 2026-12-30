@@ -88,7 +88,9 @@ def dsv4_view(d):
     out.append(Text(f"{_('kontekst')}: {_('trzymany')} {big(d.get('held', 0))} / {big(mc)} · {d.get('mode', '')}", style="grey62"))
     a = d.get("archive")
     if a:
-        out.append(Text(f"{_('archiwum')}: RAM {a['entries']} ({a['bytes'] / 2**30:.1f} / {a.get('cap_gib', 0):.0f} GB) · "
+        disk_s = (f", {_('dysk')} {a['disk']} ({a.get('disk_bytes', 0) / 2**30:.1f} GB)"
+                  if a.get("disk") or a.get("disk_bytes") else "")
+        out.append(Text(f"{_('archiwum')}: RAM {a['entries']} ({a['bytes'] / 2**30:.1f} / {a.get('cap_gib', 0):.0f} GB){disk_s} · "
                         f"{_('zapisane')} {a['saved']}, {_('wczytane')} {a['loaded']}, {_('usunięte')} {a['dropped']}, "
                         f"{_('pominięte')} {a['skipped']} · {_('ostatni start z')} {a.get('last_src') or _('brak')}", style="grey62"))
     k = d.get("kvpool")
@@ -268,7 +270,7 @@ def view(s, width=140, note=None):
                          f"{' ' + str(int(c['idle_s'])) + 's' if c.get('idle_s') is not None else ''}{'*' if c.get('generating') else ''}"
                          for c in (en.get("conversations") or [])[:8]) if en.get("conversations") else "", style="grey50"))
 
-    if not en.get("pool_tokens") and en.get("dsv4"):  # the DSV4 server: no paged slot pool, its archive / K/V pool
+    if en.get("dsv4"):  # the DSV4 server: no paged slot pool, its archive / K/V pool
         pool = dsv4_view(en["dsv4"])
 
     g = []

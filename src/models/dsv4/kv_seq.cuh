@@ -59,6 +59,7 @@ static void snap_finish(Engine* E) {
 }
 int snap_pos(Engine* E) { return E->snap_pos; }
 int engine_pos(Engine* E) { return E->pos; }
+int engine_prefill_done(Engine* E) { return E ? E->pf_live_done.load(std::memory_order_relaxed) : 0; }
 const std::vector<int>& engine_tokens(Engine* E) { return E->toks; }
 int snap_restore(Engine* E) {
     const int P = E->snap_pos;

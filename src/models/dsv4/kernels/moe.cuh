@@ -72,8 +72,8 @@ __global__ void k_moe_glu_q(const float* gu, const float* w, const int* ids, con
 }
 // R10: decode window KV tail in one launch: rms(kv) * w, rope of the last 64 dims at p = pos0 + i, q_fp8 -> bf16 row
 // of the window cache (k_rms with 256 threads, k_rope, k_q_fp8: the same expressions and orders). Block per row.
-__global__ void __launch_bounds__(256) k_kv_tail(const float* kv, int ldkv, const float* w, const float* cosv,
-                                                 const float* sinv, int pos0, bf16* out, int n = 0,
+__global__ void __launch_bounds__(256) k_kv_tail(const float* kv, int ldkv, const float* w, int rkind,
+                                                 int pos0, bf16* out, int n = 0,
                                                  const float* qa = nullptr, const float* qw = nullptr, float* qr = nullptr,
                                                  bf16* qrb = nullptr, int orow = 0, int omask = -1) {
     // [dsv4-rel2-p1] the window row of block i goes to out row (orow + i) & omask (a ring; defaults: row i)
@@ -125,7 +125,8 @@ __global__ void __launch_bounds__(256) k_kv_tail(const float* kv, int ldkv, cons
     if (t < 32) {
         const int p = pos0 + i;
         float* q = y + (HD - RD) + 2 * t;
-        float c = cosv[(size_t)p * 32 + t], sn = sinv[(size_t)p * 32 + t];
+        float c, sn;
+        dsv4_rope_sc(rkind, p, t, c, sn);
         float a = q[0], b = q[1];
         q[0] = a * c - b * sn;
         q[1] = a * sn + b * c;

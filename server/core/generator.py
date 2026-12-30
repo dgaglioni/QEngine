@@ -460,6 +460,8 @@ class Generator:
         from metrics import Metrics
         stats = os.path.expanduser(args.stats_file)
         self.metrics = Metrics(stats, args.served_name)
+        if hasattr(self.engine, "live_prefill_progress"):
+            self.metrics.live_prefill_fn = self.engine.live_prefill_progress
         # main agent thread detection (server/agents.py) and the scheduler's counters, both in /api/stats
         self.agents = Tracker(override=getattr(args, "main_agent_re", None))
         self.sched = {"pauses": 0, "backfills": 0}

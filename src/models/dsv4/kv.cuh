@@ -306,11 +306,7 @@ static void lz_sync_counts(Engine* E) {
             if (c.lzb[si].cap) m = std::min({m, c.lzb[si].mapped / lz_pgb(si), c.lzb[4 + si].mapped / lz_pgb(4 + si)});
         E->kvM[si] = (int)std::min<size_t>(E->kvP[si], m);
     }
-    size_t m = SIZE_MAX;
-    for (auto& c : E->cards)
-        for (int t = 8; t < 12; t++)
-            if (c.lzb[t].cap) m = std::min(m, c.lzb[t].mapped / (32 * 4));
-    E->ropeM = (int)std::min<size_t>(E->o.maxctx, m);
+    E->ropeM = E->o.maxctx;   // OTF FP64 RoPE: always available for full maxctx (0 B VRAM)
 }
 // [kb-dsv4-loanmap] (morning list 40) a driver-level map / unmap failure inside a loan or give-back fails that growth (the
 // request: -2 / CtxNoRoom) instead of aborting; a chunk that can go neither to the buffer nor back to the pool is lost:
@@ -339,27 +335,25 @@ static bool lz_ensure(Engine* E, const int top[4], int rpos) {
         if (top[si] > E->kvM[si]) tp[si] = std::min(E->kvP[si], std::max(top[si], E->kvM[si] + 64)), any = true;
     }
     int rp = E->ropeM;
-    if (rpos > E->ropeM) rp = std::min(E->o.maxctx, std::max(rpos, E->ropeM + 16384)), any = true;
+    if (rpos > E->ropeM) rp = std::min(E->o.maxctx, std::max(rpos, E->ropeM + 16384));   // (OTF RoPE: ropeM == maxctx)
     if (!any) return true;
     // [kb-dsv4-ctxgrow] test hook: DSV4_TEST_LZFAIL=N, every growth past N positions fails as if the VRAM were taken
     static const int test_fail = getenv("DSV4_TEST_LZFAIL") ? atoi(getenv("DSV4_TEST_LZFAIL")) : 0;
-    if (test_fail > 0 && rp > test_fail) {
-        logf_("WARNING context: no VRAM for the K/V of %d positions (DSV4_TEST_LZFAIL): the request fails\n", rp);
+    if (test_fail > 0 && std::max(rp, rpos) > test_fail) {
+        logf_("WARNING context: no VRAM for the K/V of %d positions (DSV4_TEST_LZFAIL): the request fails\n", std::max(rp, rpos));
         return false;
     }
     bool ok = true;
     const auto t0 = clk::now();
     seq_quiesce(E);
     kv_dev_sync(E);   // pending admission copies into the zones are done
-    auto tgt = [&](int j) {
-        return j < 8 ? lz_up((size_t)tp[j & 3] * lz_pgb(j)) : lz_up((size_t)rp * 32 * 4);
-    };
+    auto tgt = [&](int j) { return lz_up((size_t)tp[j & 3] * lz_pgb(j)); };
     int nev = 0, nfresh = 0, nlent = 0;
     const size_t ev0 = E->lz_ev.size();
     for (size_t k = 0; k < E->cards.size(); k++) {   // evict rounds until the zones hold this card's chunks
         Card& c = E->cards[k];
         size_t need = 0;
-        for (int j = 0; j < 12; j++) {
+        for (int j = 0; j < 8; j++) {
             const size_t t = std::min(c.lzb[j].cap, tgt(j));
             if (t > c.lzb[j].mapped) need += (t - c.lzb[j].mapped) / LZG;
         }
@@ -393,7 +387,7 @@ static bool lz_ensure(Engine* E, const int top[4], int rpos) {
     kv_dev_sync(E);   // the table updates ran before the slots' bytes leave the pool
     for (auto& c : E->cards) {
         DevGuard dg(c.dev);
-        for (int j = 0; j < 12; j++) {
+        for (int j = 0; j < 8; j++) {
             Card::LzBuf& b = c.lzb[j];
             const size_t t = std::min(b.cap, tgt(j)), m0 = b.mapped;
             while (b.mapped < t) {
@@ -445,13 +439,8 @@ static bool lz_ensure(Engine* E, const int top[4], int rpos) {
                 }
                 b.mapped += LZG;
             }
-            if (j < 8 && b.mapped > m0 && (lz_zero() & 1))   // review rel7 M1: lent chunks hold expert bytes
+            if (b.mapped > m0 && (lz_zero() & 1))   // review rel7 M1: lent chunks hold expert bytes
                 DCK(cudaMemset((void*)(uintptr_t)(b.va + m0), 0, b.mapped - m0));
-            if (j >= 8 && b.mapped > m0) {   // the rope values of the new positions
-                const size_t hb = std::min(b.mapped, E->lz_rope[j - 8].size() * 4);
-                if (hb > m0)
-                    DCK(cudaMemcpy((void*)(uintptr_t)(b.va + m0), (const uint8_t*)E->lz_rope[j - 8].data() + m0, hb - m0, cudaMemcpyHostToDevice));
-            }
         }
     }
     lz_sync_counts(E);
@@ -616,7 +605,7 @@ static void lz_shrink(Engine* E, bool force, bool restore) {
     }
     E->lz_cnt[1]++;
     logf_("context: buffers back to the base (%d positions): %d chunks returned to the pool, %zu experts back%s (%.1f ms)\n",
-          E->ropeB, nret, nback, E->lz_seed ? " (seeds)" : restore ? "" : " (in a request: the restore waits for an idle tick)",
+          2 * (E->kvB[0] - (E->kvP[0] - E->kvcap[0])) * KVPG, nret, nback, E->lz_seed ? " (seeds)" : restore ? "" : " (in a request: the restore waits for an idle tick)",
           ms_since(t0));
 }
 // [dsv4-rel8-giveback] the experts evicted for a loan (lz_ev) back into their slots, from their exact host copies: only
@@ -720,6 +709,8 @@ static size_t lz_seed_fill(Engine* E, const std::vector<std::pair<int, int>>& fr
     return back.size();
 }
 int engine_max_ctx(Engine* E) { return E->o.maxctx; }
+double engine_yarn_factor(Engine* E) { return E ? E->yarn_factor : 16.0; }
+float engine_yarn_mscale(Engine* E) { return E ? E->yarn_mscale : 1.0f; }
 void set_lz_seed(Engine* E, bool on) { E->lz_seed = on; }
 // the held (active) run lies above the base context, so a give-back must wait for it to leave (park); hold = also only
 // once DSV4_CTX_HOLD_S passed since the last long step (rel8 open item, dsv4_rel_review re-review M1 long-after-longer)

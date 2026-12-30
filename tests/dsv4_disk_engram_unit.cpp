@@ -241,6 +241,22 @@ int main() {
     }
     rm_dir_files(edir);
     printf("PASS 7: EgWeightRam parallel pread + bit-exact lookup verified for 256B FP8 and 210B Q6_K\n");
-    printf("ALL DSV4 P2 DISK CACHE & ENGRAM RAM UNIT TESTS PASSED (7/7)\n");
+
+    // PASS 8: YaRN RoPE scaling fingerprint isolation (1M native vs 2M/4M YaRN vs mscale)
+    {
+        const std::string ydir = "/tmp/fake_dsv4_yarn_fp_dir";
+        const std::string fp_def = dsv4_disk::checkpoint_fingerprint(ydir, 129280, 40, true, 1);
+        const std::string fp_1m = dsv4_disk::checkpoint_fingerprint(ydir, 129280, 40, true, 1, 16.0, 1.0f);
+        const std::string fp_2m = dsv4_disk::checkpoint_fingerprint(ydir, 129280, 40, true, 1, 32.0, 1.0f);
+        const std::string fp_4m = dsv4_disk::checkpoint_fingerprint(ydir, 129280, 40, true, 1, 64.0, 1.0f);
+        const std::string fp_4m_ms = dsv4_disk::checkpoint_fingerprint(ydir, 129280, 40, true, 1, 64.0, 1.15f);
+        assert(fp_def == fp_1m);            // native 1M preserves exact legacy fingerprint
+        assert(fp_1m != fp_2m);
+        assert(fp_2m != fp_4m);
+        assert(fp_4m != fp_4m_ms);
+        assert(fp_4m.find(":yf64.000:ym1.0000") != std::string::npos);
+    }
+    printf("PASS 8: YaRN fingerprint isolation verified (1M native == legacy, 2M/4M/mscale isolated)\n");
+    printf("ALL DSV4 P2 DISK CACHE & ENGRAM RAM UNIT TESTS PASSED (8/8)\n");
     return 0;
 }

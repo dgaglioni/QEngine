@@ -54,6 +54,7 @@ struct H {
     bool disk_eager_all = false;  // --disk-eager / DSV4_DISK_EAGER=1: async persist after every turn >= min_tokens
     int part_computed = 0;        // newly computed tokens across dsv4_prefill_part calls of the current turn
     int last_computed = 0;        // newly computed tokens in the most recent completed turn
+    std::atomic<int> pf_live_active{0}, pf_live_reused{0}, pf_live_base{0};   // lock-free live prefill progress
     size_t arch_bytes = 0;
     double arch_cap_gib = 32;   // --archive-gib (0 = off)
     size_t park_failed = 0;     // [dsv4-rel9] review M1: a give-back park that did not fit, tried once per held length
@@ -430,7 +431,8 @@ void* dsv4_create(const char* args) {
     if (!disk_dir.empty() && disk_gb > 0.0) {
         auto dk = std::make_unique<dsv4_disk::DiskCache>();
         const std::string& mdir = !h->o.gguf_model.empty() ? h->o.gguf_model : h->o.ckpt;
-        const std::string fp = dsv4_disk::checkpoint_fingerprint(mdir, V, NL, E_kvpk, h->o.dspark);
+        const std::string fp = dsv4_disk::checkpoint_fingerprint(
+            mdir, V, NL, E_kvpk, h->o.dspark, engine_yarn_factor(h->e), engine_yarn_mscale(h->e));
         if (dk->open_dir(disk_dir, fp, disk_gb, disk_reserve_gb, disk_min_toks, h->o.maxctx)) {
             h->disk = std::move(dk);
         }
@@ -666,9 +668,18 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     }
     h->next = -1;
     const int k_reused = k;   // (reported: the shared part fed here is not reused)
+    struct PfLiveGuard {
+        H* h;
+        ~PfLiveGuard() { h->pf_live_active.store(0, std::memory_order_release); }
+    };
+    h->pf_live_reused.store(k_reused, std::memory_order_relaxed);
+    h->pf_live_base.store(part ? h->part_computed : 0, std::memory_order_relaxed);
+    h->pf_live_active.store(1, std::memory_order_release);
+    PfLiveGuard pf_live_guard{h};
     if (shared_seen && k < hint) {   // [dsv4-rel6-xprefix] the shared part on its own (its prefill ends there: every layer valid)
         std::vector<int> pre(ids + k, ids + hint);
         (void)prefill(h->e, pre);
+        h->pf_live_base.fetch_add((int)pre.size(), std::memory_order_relaxed);
         h->toks.insert(h->toks.end(), pre.begin(), pre.end());
         h->next = -1;
         k = hint;
@@ -925,6 +936,13 @@ int dsv4_set_next(void* p, int t) {
     return 1;
 }
 int dsv4_pos(void* p) { return (int)((H*)p)->toks.size(); }
+// Lock-free real-time prefill progress for /api/stats (returns >=0 computed tokens during prefill, -1 when idle)
+int dsv4_prefill_progress(void* p, int* reused_out) {
+    H* h = (H*)p;
+    if (!h || !h->e || !h->pf_live_active.load(std::memory_order_acquire)) return -1;
+    if (reused_out) *reused_out = h->pf_live_reused.load(std::memory_order_relaxed);
+    return h->pf_live_base.load(std::memory_order_relaxed) + engine_prefill_done(h->e);
+}
 // [dsv4-rel9] the held run lies above the base context: into the archive so the loan can go back (exact restore on the
 // conversation's next turn). Archive off / a save that did not fit: tried once per held length, nothing logged again
 // (review M1). A hold the C API already dropped (failed trim) is released in the engine.

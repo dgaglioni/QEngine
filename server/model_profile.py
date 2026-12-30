@@ -68,9 +68,9 @@ FAMILIES = {
         renderer="dsv4",          # dsv4_chat.encode instead of a jinja template
         prefill_chunk=16384,      # 16K prefill pass eliminates 10K chunk-boundary cliff & cuts 90K from 9->6 chunks (auto-halves on <20GB)
         # [dsv4-rel8-ctxdef] without --max-ctx: 1,048,576 (1M native trained context) via lazy FP4 VMM on P2P rigs
-        # (maps only 32K base upfront = +70 more expert slots than static 262K; lends up to 1.43 GB/card on demand),
-        # falling back cleanly to 262,144 static on non-P2P rigs or DSV4_NOCTXLAZY=1.
-        max_ctx="auto", max_ctx_lazy=1048576, max_ctx_static=262144, max_ctx_hard=1048576,
+        # (maps only 32K base upfront; OTF FP64 RoPE = 0 B VRAM), falling back cleanly to 262,144 static on non-P2P rigs.
+        # Opt-in --max-ctx up to 4,194,304 (4M) activates dynamic YaRN RoPE scaling above native 1M.
+        max_ctx="auto", max_ctx_lazy=1048576, max_ctx_static=262144, max_ctx_hard=4194304,
         disk_cache_gb=128.0,
         prefill_turns="slices",   # a prompt chunk, then one 16-pass slice per decoding request (dsv4_app's turns)
         stats_file="~/.cache/qengine/stats-dsv4.json",

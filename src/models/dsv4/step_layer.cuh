@@ -306,13 +306,12 @@ static const bool E_xcone_off = getenv("DSV4_NOXCONE") != nullptr;
 static int xcone_need() { return cone_rows(CAND_SRC + 1, 1 << 30) + WIN + 64; }
 // rows [d, m) of card c's per-row prefill state to [0, m - d) (stream order, blocks of d rows: no overlap)
 static void cone_shift(Engine* E, Card& c, int d, int m) {
-    const size_t ldc = E->o.maxctx / CAND_BS + 1;
     for (int r0 = d; r0 < m; r0 += d) {
         const int k = std::min(d, m - r0);
         DCK(cudaMemcpyAsync(c.h + (size_t)(r0 - d) * HC * D, c.h + (size_t)r0 * HC * D, (size_t)k * HC * D * 4, cudaMemcpyDeviceToDevice, c.st));
         DCK(cudaMemcpyAsync(c.pre + (size_t)(r0 - d) * HC, c.pre + (size_t)r0 * HC, (size_t)k * HC * 4, cudaMemcpyDeviceToDevice, c.st));
         DCK(cudaMemcpyAsync(c.sel + (size_t)(r0 - d) * ITOPK, c.sel + (size_t)r0 * ITOPK, (size_t)k * ITOPK * 4, cudaMemcpyDeviceToDevice, c.st));
-        DCK(cudaMemcpyAsync(c.cand + (size_t)(r0 - d) * ldc, c.cand + (size_t)r0 * ldc, (size_t)k * ldc, cudaMemcpyDeviceToDevice, c.st));
+        DCK(cudaMemcpyAsync(c.cand + (size_t)(r0 - d) * CAND_K, c.cand + (size_t)r0 * CAND_K, (size_t)k * CAND_K * sizeof(int), cudaMemcpyDeviceToDevice, c.st));
     }
     for (auto& k : E->cards) k.sel_tag = -1;   // the helpers' copies of sel hold the old row layout
 }
@@ -333,7 +332,7 @@ static void layer_kv(Engine* E, int l, int s, int n) {
     float* kv = c.ao;   // temporary [n][512], as attention()'s prefill path
     linq(c, W.wkv, c.x, D, n, kv, HD, 0, nullptr);
     rms(st, kv, HD, W.kv_norm, kv, HD, n, HD);
-    rope(st, kv, HD, n, 1, HD, c.cosv[kind], c.sinv[kind], s, 1, 0);
+    rope(st, kv, HD, n, 1, HD, kind, s, 1, 0);
     q_fp8(st, kv, HD, n, HD, nullptr, 0, kv_pf(W) + (size_t)s * HD, HD);
     if (W.ratio && is_kv_src(l)) compressor(E, c, W, l, s, n);
 }
@@ -487,8 +486,7 @@ static void forward(Engine* E, int s, int n) {
             DCK(cudaMemcpyPeerAsync(c.h, c.dev, p.h, p.dev, (size_t)m * HC * D * 4, c.st));
             DCK(cudaMemcpyPeerAsync(c.pre, c.dev, p.pre, p.dev, (size_t)m * HC * 4, c.st));
             DCK(cudaMemcpyPeerAsync(c.sel, c.dev, p.sel, p.dev, (size_t)m * ITOPK * 4, c.st));
-            size_t ldc = E->o.maxctx / CAND_BS + 1;
-            DCK(cudaMemcpyPeerAsync(c.cand, c.dev, p.cand, p.dev, (size_t)m * ldc, c.st));
+            DCK(cudaMemcpyPeerAsync(c.cand, c.dev, p.cand, p.dev, (size_t)m * CAND_K * sizeof(int), c.st));
             // the previous card's stream must not reuse its buffers before the copies finished
             DCK(cudaEventRecord(c.ev, c.st));
             DCK(cudaStreamWaitEvent(p.st, c.ev, 0));

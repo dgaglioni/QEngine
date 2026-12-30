@@ -55,6 +55,7 @@ class Metrics:
         self.step_ms = collections.deque(maxlen=200)
         self._energy = {}
         self._busy_since = None
+        self.live_prefill_fn = None   # optional lock-free () -> (done_toks, reused_toks) | None for live prefill tok/s
         threading.Thread(target=self._loop, daemon=True).start()
 
     # ------------------------------------------------------------ events (scheduler thread)
@@ -96,12 +97,14 @@ class Metrics:
             s["cache_src"][src] = s["cache_src"].get(src, 0) + 1
             self.records["longest_context"] = max(self.records["longest_context"], len(job.ids))
             self.srec["longest_context"] = max(self.srec["longest_context"], len(job.ids))
-            # spread the prefilled tokens over the seconds it took (history chart)
-            t0, t1 = int(j["t_p"]), int(now)
-            n = t1 - t0 + 1
-            for b in list(self.hist) + [self.cur]:
-                if t0 <= b["t"] <= t1:
-                    b["pre"] += comp / n
+            # spread any remaining un-charted prefilled tokens over the seconds since the last live update (history chart)
+            charted = j.get("_live_charted", 0)
+            rem = max(comp - charted, 0)
+            if rem > 0:
+                t0, t1 = int(j.get("_live_t", j["t_p"])), int(now)
+                bs = [b for b in list(self.hist) + [self.cur] if t0 <= b["t"] <= t1] or [self.cur]
+                for b in bs:
+                    b["pre"] += rem / len(bs)
 
     def step(self, jobs, counts, dt):
         """One decode step of the given jobs (counts: tokens each got)."""
@@ -204,7 +207,32 @@ class Metrics:
                         power += p
                 except Exception:
                     pass
+            live_pf = None
+            fn = self.live_prefill_fn
+            if fn is not None:
+                try:
+                    live_pf = fn()
+                except Exception:
+                    live_pf = None
             with self.lock:
+                if live_pf is not None:
+                    done, reused = live_pf
+                    for j in self.jobs.values():
+                        if j["state"] == "prefill":
+                            j["cached"] = reused
+                            if done > 0:
+                                j["prefill_tok"] = done
+                                j["prefill_tps"] = done / max(now - j["t_p"], 1e-6)
+                                prev = j.get("_live_charted", 0)
+                                delta = max(done - prev, 0)
+                                if delta > 0:
+                                    t0, t1 = int(j.get("_live_t", j["t_p"])), int(now)
+                                    bs = [b for b in list(self.hist) + [self.cur] if t0 <= b["t"] <= t1] or [self.cur]
+                                    for b in bs:
+                                        b["pre"] += delta / len(bs)
+                                    j["_live_charted"] = done
+                                    j["_live_t"] = now
+                            break
                 self.gpus = gpus
                 c = self.cur
                 c["power"] = power
@@ -240,7 +268,7 @@ class Metrics:
             x["tps"] = x["gen"] / max(now - x["t_d"], 1e-6)  # average since decode start
             win = min(10, max(now - x["t_d"], 1e-6))
             x["tps_now"] = sum(c for t, c in ev if t >= now - win) / win  # last 10 s
-        for k in ("t_q", "t_p", "t_d"):
+        for k in ("t_q", "t_p", "t_d", "_live_charted", "_live_t"):
             x.pop(k, None)
         return x
 

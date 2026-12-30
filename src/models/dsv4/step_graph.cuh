@@ -16,9 +16,8 @@ static void enq_layer(Engine* E, int l, int s, int n, int* selk) {
     if (l == c.l0 && W.card > 0 && tl_cap) {   // per-card graphs: the hand-off as LL12 words (no cross-card event)
         Card& p = E->cards[W.card - 1];
         const unsigned tag = (E->xseq * 64u + (unsigned)l) * 8u + 6u;
-        const int ldc = E->o.maxctx / CAND_BS + 1;
         XSeg g1p = xseg({{p.h, HC * D, HC * D, 0, -1}, {p.pre, HC, HC, 0, -1}, {p.sel, ITOPK, ITOPK, 0, -1}});
-        XSeg g2p = xseg({{p.cand, (ldc + 3) / 4, (ldc + 3) / 4, 0, -1}});
+        XSeg g2p = xseg({{p.cand, CAND_K, CAND_K, 0, -1}});
         {
             DevGuard dg(p.dev);
             xlog(p, "before the hand-off push", tag);
@@ -26,7 +25,7 @@ static void enq_layer(Engine* E, int l, int s, int n, int* selk) {
             xpush(p, g2p, 1, c.rxc, nullptr, tag);
         }
         xpull2(c, xseg({{c.h, HC * D, HC * D, 0, -1}, {c.pre, HC, HC, 0, -1}, {c.sel, ITOPK, ITOPK, 0, -1}}), c.rxh,
-               xseg({{c.cand, (ldc + 3) / 4, (ldc + 3) / 4, 0, -1}}), c.rxc, 1, tag);
+               xseg({{c.cand, CAND_K, CAND_K, 0, -1}}), c.rxc, 1, tag);
         xlog(c, "hand-off pull", tag);
         layer_fwd(E, l, s, n, selk);
         return;

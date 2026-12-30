@@ -38,7 +38,7 @@ __global__ void __launch_bounds__(256, 1) k_attn_tc(const float* q, int pos0, co
         mrow[t] = -INFINITY;
         lrow[t] = 0.f;
     }
-    const float scale = 0.044194173824159216f;
+    const float scale = 0.044194173824159216f * c_rope.mscale[ckv ? 1 : 0];
     const int mt = w & 3, kh = w >> 2, dh = w >> 2;
     const int r0 = 16 * mt + (lane >> 2);                       // fragment rows r0, r0 + 8
     float acc[32][4];
@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(256, 1) k_attn_tc2(const float* q, int pos0, c
         mrow[t] = -INFINITY;
         lrow[t] = 0.f;
     }
-    const float scale = 0.044194173824159216f;
+    const float scale = 0.044194173824159216f * c_rope.mscale[ckv ? 1 : 0];
     const int mt = w & 3, kh = w >> 2, dh = w >> 2;
     const int r0 = 16 * mt + (lane >> 2);                       // fragment rows r0, r0 + 8
     float acc[32][4];
@@ -428,7 +428,7 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc3(const float* q, int pos0, c
         mrow[t] = -INFINITY;
         lrow[t] = 0.f;
     }
-    const float scale = 0.044194173824159216f;
+    const float scale = 0.044194173824159216f * c_rope.mscale[ckv ? 1 : 0];
     const bool sw = w < 2 * MT;                                 // S warps
     const int mt = w % MT, kh = w / MT;                         // S role (kh valid for sw)
     const int r0 = 16 * mt + (lane >> 2);                       // fragment rows r0, r0 + 8 (both roles: mt = w % MT)
@@ -645,7 +645,7 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc5(const float* q, int pos0, c
     }
     if (sg)
         for (int k = t; k < nsel; k += 256) Ss[k] = sg[k];
-    const float scale = 0.044194173824159216f;
+    const float scale = 0.044194173824159216f * c_rope.mscale[ckv ? 1 : 0];
     // S role (w < NN): heads 8 w + 2 qd + c (c = e & 1), keys g + 8 (e >> 1); running statistics per head column
     float mrun[2] = {-INFINITY, -INFINITY}, lrun[2] = {0.f, 0.f};
     const __half* qb = Qs + (8 * w + (lane & 7)) * QS2 + 8 * ((lane >> 3) & 1) + 16 * (lane >> 4);   // B = Q^T, x4 = 2 k-steps
@@ -809,7 +809,7 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc5(const float* q, int pos0, c
 
 // combine split partials: block per (query, head), 256 threads (2 dims each)
 __global__ void k_attn_comb(const float* part, int nsplit, const float* sink, float* o, int h0 = 0, int pos0 = 0,
-                            const float* rcos = nullptr, const float* rsin = nullptr, bf16* oq = nullptr) {
+                            int rkind = -1, bf16* oq = nullptr) {
     int i = blockIdx.x, hh = blockIdx.y + h0, t = threadIdx.x;
     const float* pp = part + ((size_t)i * NH + hh) * nsplit * (HD + 2);
     float m = -INFINITY;
@@ -825,9 +825,11 @@ __global__ void k_attn_comb(const float* part, int nsplit, const float* sink, fl
     float den = l + expf(sink[hh] - m);
     float* op = o + ((size_t)i * NH + hh) * HD + 2 * t;
     float a = a0 / den, b = a1 / den;
-    if (rcos && 2 * t >= HD - RD) {   // R10: inverse rope (k_rope, inverse = 1)
+    if (rkind >= 0 && 2 * t >= HD - RD) {   // R10: inverse rope (k_rope, inverse = 1)
         const int jj = t - (HD - RD) / 2, p = pos0 + i;
-        const float c = rcos[(size_t)p * 32 + jj], sn = -rsin[(size_t)p * 32 + jj];
+        float c, sn;
+        dsv4_rope_sc(rkind, p, jj, c, sn);
+        sn = -sn;
         const float a2 = a * c - b * sn, b2 = a * sn + b * c;
         a = a2;
         b = b2;

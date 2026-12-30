@@ -334,13 +334,10 @@
                     bool use_vmm = lz_fp4_zones(E, c, ns);
                     if (!use_vmm) {
                         bool okf = true;
-                        size_t base0[12];
-                        for (int j = 0; j < 12; j++) base0[j] = c.lzb[j].base;
+                        size_t base0[8];
+                        for (int j = 0; j < 8; j++) base0[j] = c.lzb[j].base;
                         for (auto& b : c.lzb) okf = okf && lz_buf_full(c, b);
                         if (!okf) lz_cap_ctx(E, c, base0, keep);
-                        for (int t = 8; t < 12; t++)
-                            DCK(cudaMemcpy((void*)(uintptr_t)c.lzb[t].va, E->lz_rope[t - 8].data(),
-                                           std::min(c.lzb[t].cap, (size_t)o.maxctx * 32 * 4), cudaMemcpyHostToDevice));
                         logf_("card %d: FP4 slots too few for loan zone: context buffers mapped in full (%d positions)\n",
                               c.dev, E->ctx_cap ? E->ctx_cap : o.maxctx);
                         lz_sync_base(E);
@@ -620,13 +617,10 @@
                     c.ndyn = sidx;
                     if (E->lz && lzt == 0 && !lz_zones(E, c, off)) {   // [dsv4-ctx-lazy] no room to lend: this card maps it all now
                         bool ok = true;
-                        size_t base0[12];
-                        for (int j = 0; j < 12; j++) base0[j] = c.lzb[j].base;
+                        size_t base0[8];
+                        for (int j = 0; j < 8; j++) base0[j] = c.lzb[j].base;
                         for (auto& b : c.lzb) ok = ok && lz_buf_full(c, b);
                         if (!ok) lz_cap_ctx(E, c, base0, kp);   // [dsv4-rel8-ctxcap] cap the context, never abort (rel7 L6)
-                        for (int t = 8; t < 12; t++)
-                            DCK(cudaMemcpy((void*)(uintptr_t)c.lzb[t].va, E->lz_rope[t - 8].data(), std::min(c.lzb[t].cap, (size_t)o.maxctx * 32 * 4),
-                                           cudaMemcpyHostToDevice));
                         logf_("card %d: pool too small for loan zones: the context buffers are mapped in full (%d positions)\n", c.dev,
                               E->ctx_cap ? E->ctx_cap : o.maxctx);   // review rel8 L5
                         lz_sync_base(E);   // review rel7 M2

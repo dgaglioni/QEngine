@@ -45,13 +45,40 @@ __global__ void k_cand_blocks(const float* score, int lds, int nb, int T, int po
     int last = max((vis - 1) / CAND_BS, 0);
     bs[t] = b == last ? INFINITY : m;
 }
-// mask positions outside the selected candidate blocks: cand [nb][nbk] (1 = selected)
-__global__ void k_cand_mask(float* score, int lds, int nb, int T, const uint8_t* cand, int nbk) {
-    size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+// mask positions outside the selected candidate blocks: cand [nb][CAND_K] compact int32 block IDs
+// Small-context fast path (nbk <= CAND_K = 2048): 256-byte shared bitset, 1 CTA per query row.
+__global__ void k_cand_mask_ids_small(float* score, int lds, int nb, int T, const int* cand, int ldc) {
+    __shared__ uint32_t bits[64];
+    const int i = blockIdx.x, t = threadIdx.x;
+    if (i >= nb) return;
+    if (t < 64) bits[t] = 0u;
+    __syncthreads();
+    const int* ci = cand + (size_t)i * ldc;
+    for (int j = t; j < ldc; j += blockDim.x) {
+        const int b = ci[j];
+        if (b >= 0 && b < 2048) atomicOr(&bits[b >> 5], 1u << (b & 31));
+    }
+    __syncthreads();
+    float* si = score + (size_t)i * lds;
+    for (int j = t; j < T; j += blockDim.x) {
+        const int b = j / CAND_BS;
+        if (b >= 2048 || !((bits[b >> 5] >> (b & 31)) & 1u)) si[j] = -INFINITY;
+    }
+}
+// Debug fallback (DSV4_NOIDXC=1 with nbk > CAND_K): scatter compact int32 block IDs into 1-bit/block bitset then mask
+__global__ void k_cand_bitset_fill(const int* cand, int ldc, int nb, uint32_t* bits, int ldb_u32, int nbk) {
+    const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (size_t)nb * ldc) return;
+    const int i = (int)(t / ldc), j = (int)(t % ldc);
+    const int b = cand[(size_t)i * ldc + j];
+    if (b >= 0 && b < nbk) atomicOr(&bits[(size_t)i * ldb_u32 + (b >> 5)], 1u << (b & 31));
+}
+__global__ void k_cand_mask_bits(float* score, int lds, int nb, int T, const uint32_t* bits, int ldb_u32, int nbk) {
+    const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= (size_t)nb * T) return;
-    int i = (int)(t / T), j = (int)(t % T);
-    int b = j / CAND_BS;
-    if (b >= nbk || !cand[(size_t)i * nbk + b]) score[(size_t)i * lds + j] = -INFINITY;
+    const int i = (int)(t / T), j = (int)(t % T);
+    const int b = j / CAND_BS;
+    if (b >= nbk || !((bits[(size_t)i * ldb_u32 + (b >> 5)] >> (b & 31)) & 1u)) score[(size_t)i * lds + j] = -INFINITY;
 }
 
 // top-k per row (deterministic): one block of 1024 threads per row; keys = order-preserving uint of the float;
@@ -67,9 +94,10 @@ __device__ __forceinline__ uint32_t fkey(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 // [dsv4-ctx1-cand] bmap (out mode): entry j of row i stands for key bmap[i][j / CAND_BS] * CAND_BS + j % CAND_BS (compact
-// candidates; row stride T / CAND_BS)
+// candidates; row stride T / CAND_BS). idx_order=true writes selected indices in strict ascending index order
+// (bit-identical to mask + k_cand_list).
 __global__ void __launch_bounds__(1024) k_topk(const float* sc, int lds, int T, int k, int* out, int ldo,
-                                               uint8_t* mask, int ldm, const int* bmap = nullptr) {
+                                               uint8_t* mask, int ldm, const int* bmap = nullptr, bool idx_order = false) {
     __shared__ unsigned hist[256];
     __shared__ uint32_t pref_s, need_s;
     __shared__ int cnt_s[1024];
@@ -173,6 +201,39 @@ __global__ void __launch_bounds__(1024) k_topk(const float* sc, int lds, int T, 
         return;
     }
     int* oi = out + (size_t)blockIdx.x * ldo;
+    if (idx_order) {
+        // Strict ascending index order (bit-identical to uint8 mask + k_cand_list)
+        int ntake = 0, e0 = base_eq[t];
+        if (kk > 0)
+            for (int j = j0; j < j1; j++) {
+                uint32_t u = fkey(s[j]);
+                if (u > thr) ntake++;
+                else if (u == thr) {
+                    if (e0 < need_eq) ntake++;
+                    e0++;
+                }
+            }
+        cnt_s[t] = ntake;
+        __syncthreads();
+        for (int o = 1; o < 1024; o <<= 1) {
+            int v = t >= o ? cnt_s[t - o] : 0;
+            __syncthreads();
+            cnt_s[t] += v;
+            __syncthreads();
+        }
+        int p = cnt_s[t] - ntake, e = base_eq[t];
+        for (int j = j0; j < j1 && kk > 0; j++) {
+            uint32_t u = fkey(s[j]);
+            const int jo = bmap ? bmap[(size_t)blockIdx.x * (T / CAND_BS) + j / CAND_BS] * CAND_BS + j % CAND_BS : j;
+            if (u > thr) oi[p++] = jo;
+            else if (u == thr) {
+                if (e < need_eq) oi[p++] = jo;
+                e++;
+            }
+        }
+        for (int j = kk + t; j < k; j += 1024) oi[j] = -1;
+        return;
+    }
     // order in the output: all "> thr" in index order, then the taken "== thr" in index order
     int g = base_gt[t], e = base_eq[t];
     for (int j = j0; j < j1 && kk > 0; j++) {

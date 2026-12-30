@@ -14,7 +14,7 @@ import dsv4_engine as de
 def test_profile_and_ignored_settings():
     assert mp.has_disk_cache("dsv4"), "DSV4 must be enabled in _DISK_FAM"
     assert "dsv4" in mp.FLAGS["engram_ram"].on, "DSV4 must support --engram-ram"
-    assert mp.FAMILIES["dsv4"]["max_ctx_hard"] == 1048576
+    assert mp.FAMILIES["dsv4"]["max_ctx_hard"] == 4194304
 
     given = {
         "disk_cache": "/tmp/dsv4_dc",
@@ -66,7 +66,7 @@ def test_max_ctx_hard_clamp():
     d = mp.FAMILIES["dsv4"]
     assert d["max_ctx_lazy"] == 1048576
     assert d["max_ctx_static"] == 262144
-    assert d["max_ctx_hard"] == 1048576
+    assert d["max_ctx_hard"] == 4194304
     assert d["disk_cache_gb"] == 128.0
     # Verify core/args.py source contains DSV4_DISK_CACHE handling
     src = open(os.path.join(ROOT, "server", "core", "args.py")).read()

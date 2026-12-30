@@ -1,8 +1,7 @@
 // DSV4 engine: create(), part: per card: streams, cuBLAS, rope tables, caches, workspaces; context reservation. Lines 205-559 of load.cuh before the split.
 // A piece of the body of create() in load.cuh, included inside the function in a fixed order; not a standalone
 // header: it uses create()'s locals (E, o, st, pk, NC, XB, lb, t0, ldtl, can_peer, p2p_fail, hot_conv, ...).
-    // ---- per card: streams, cuBLAS, rope tables, caches, workspaces, weights
-    std::vector<float> cs, sn;
+    // ---- per card: streams, cuBLAS, on-the-fly FP64 RoPE, caches, workspaces, weights
     // [dsv4-rel4-p2] the compressed K/V pool: one sequence's capacity in pages per source + the --kv-pool-mib share
     // (sources 1 : 1 : 1 : 2, in bytes: review rel4 L5), the same on every card (one page map); review rel4 M3: the extra
     // never exceeds the smallest free VRAM over the cards - 8 GiB (the experts need it), with a warning
@@ -79,7 +78,7 @@
                     mf = std::min(mf, fr);
                 }
                 auto need = [&] {
-                    size_t b = (size_t)4 * o.maxctx * 32 * 4;   // rope cos / sin of both kinds
+                    size_t b = 0;   // OTF FP64 RoPE uses 0 B VRAM
                     for (int s = 0; s < 4; s++) b += (size_t)E->kvP[s] * pgb;
                     return b;
                 };
@@ -100,7 +99,7 @@
             const int bc = lz_base_ctx();
             for (int s = 0; s < 4; s++)
                 E->kvB[s] = std::min(E->kvP[s], ((s == 3 ? bc : bc / 2 + 1) + KVPG - 1) / KVPG + (E->kvP[s] - E->kvcap[s]));
-            E->ropeB = bc;
+            E->ropeB = E->ropeM = o.maxctx;   // OTF FP64 RoPE (0 B VRAM)
             for (int k = 0; k < NC; k++) {   // VMM access: the card itself and every peer that reaches it directly
                 Card& c = E->cards[k];
                 c.lz_acc.clear();
@@ -158,24 +157,14 @@
             if (tw) cudaFree(tw);
             if (ty) cudaFree(ty);
         }
-        for (int kind = 0; kind < 2; kind++) {
-            if (E->lz) {   // [dsv4-ctx-lazy] the host tables stay for the growth; the cards map the base positions
-                if (E->lz_rope[2 * kind].empty()) rope_tables(o.maxctx, kind, E->lz_rope[2 * kind], E->lz_rope[2 * kind + 1]);
-                for (int t = 0; t < 2; t++) {
-                    Card::LzBuf& b = c.lzb[8 + 2 * kind + t];
-                    lz_buf_init(c, b, (size_t)o.maxctx * 32 * 4, (size_t)E->ropeB * 32 * 4);
-                    DCK(cudaMemcpy((void*)(uintptr_t)b.va, E->lz_rope[2 * kind + t].data(), std::min(b.mapped, (size_t)o.maxctx * 32 * 4),
-                                   cudaMemcpyHostToDevice));
-                }
-                c.cosv[kind] = (float*)(uintptr_t)c.lzb[8 + 2 * kind].va;
-                c.sinv[kind] = (float*)(uintptr_t)c.lzb[9 + 2 * kind].va;
-                continue;
-            }
-            rope_tables(o.maxctx, kind, cs, sn);
-            c.cosv[kind] = (float*)dmalloc(cs.size() * 4);
-            c.sinv[kind] = (float*)dmalloc(sn.size() * 4);
-            DCK(cudaMemcpy(c.cosv[kind], cs.data(), cs.size() * 4, cudaMemcpyHostToDevice));
-            DCK(cudaMemcpy(c.sinv[kind], sn.data(), sn.size() * 4, cudaMemcpyHostToDevice));
+        E->rope_cfg = dsv4_build_rope_cfg(o.maxctx, &E->yarn_factor, &E->yarn_mscale);
+        DCK(cudaMemcpyToSymbol(c_rope, &E->rope_cfg, sizeof(Dsv4RopeCfg)));
+        if (k == 0) {
+            if (E->yarn_factor != 16.0 || E->yarn_mscale != 1.0f || o.maxctx > 1048576)
+                logf_("RoPE: on-the-fly FP64 + YaRN factor=%.2f (extra=%.2fx over 1M), attn_mscale=%.4f (0 B VRAM; ctx %d)\n",
+                      E->yarn_factor, E->yarn_factor / 16.0, E->yarn_mscale, o.maxctx);
+            else
+                logf_("RoPE: on-the-fly FP64 native YaRN x16 (0 B VRAM; ctx %d)\n", o.maxctx);
         }
         for (int s = 0; s < 4; s++) {
             g_mtag = 2;
@@ -206,15 +195,13 @@
             for (int s = 0; s < 4; s++)
                 E->kvB[s] = E->kvM[s] = std::min<int>(E->kvP[s], (int)std::min(c.lzb[s].mapped / kv_page_b(),
                                                                                 c.lzb[4 + s].mapped / ik_page_b()));
-            size_t rm = SIZE_MAX;
-            for (int t = 8; t < 12; t++) rm = std::min(rm, c.lzb[t].cap ? c.lzb[t].mapped / (32 * 4) : SIZE_MAX);
-            E->ropeB = E->ropeM = (int)std::min<size_t>(o.maxctx, rm);
+            E->ropeB = E->ropeM = o.maxctx;
             if (k == 0) {
                 size_t lm = 0;
                 for (auto& b : c.lzb) lm += b.cap - b.mapped;
-                logf_("context reservation: lazy, K/V and rope tables mapped for %d of %d positions; up to %.0f MB per card "
+                logf_("context reservation: lazy, K/V mapped for %d of %d positions (RoPE OTF FP64); up to %.0f MB per card "
                       "come from the expert pool when a longer context arrives (DSV4_NOCTXLAZY=1: static)\n",
-                      std::min(E->ropeB, 2 * (E->kvB[0] - (E->kvP[0] - E->kvcap[0])) * KVPG), o.maxctx, lm / 1e6);
+                      2 * (E->kvB[0] - (E->kvP[0] - E->kvcap[0])) * KVPG, o.maxctx, lm / 1e6);
             }
         }
         const size_t C = o.chunk;
@@ -238,7 +225,7 @@
         c.xb = (bf16*)dmalloc(XBR * 2);   // review M2: wo_a input; R8: + decode xq1
         c.xb_n = XBR;
         c.sel = (int*)dmalloc(CB * ITOPK * 4);
-        c.cand = (uint8_t*)dmalloc(CB * (size_t)(o.maxctx / CAND_BS + 1));
+        c.cand = (int*)dmalloc(CB * (size_t)CAND_K * sizeof(int));
         c.ids = (int*)dmalloc(C * TOPK * 4);
         c.rows = (int*)dmalloc(C * TOPK * 4);
         c.rw = (float*)dmalloc(C * TOPK * 4);
@@ -275,6 +262,8 @@
         if (E->has_images()) c.d_img = (uint8_t*)dmalloc((size_t)std::max(o.chunk, MAXR));   // [dsv4-images]
         DCK(cudaEventCreateWithFlags(&c.ev_eg, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_eg1, cudaEventDisableTiming));
+        DCK(cudaEventCreateWithFlags(&c.ev_idx0, cudaEventDisableTiming));
+        DCK(cudaEventCreateWithFlags(&c.ev_idx1, cudaEventDisableTiming));
         DCK(cudaEventCreate(&c.tp0));
         DCK(cudaEventCreate(&c.tp1));
         // (review pf3 L5: pfx_bound mirrors these layouts: change both together)
@@ -319,10 +308,10 @@
             xzero(E, c.rx3, (size_t)NC * MAXR * x3w_of(NC) * 16);
             c.d_ysl = (float*)dmalloc((size_t)MAXR * wob_max(NC) * 4);   // [dsv4-nc2] was MAXR * 1728 * 4
             c.rxh = (uint4*)xalloc(E, (size_t)7008 * 16);   // (20480 + 4 + 512 + 2) / 3 words
-            c.rxc = (uint4*)xalloc(E, (size_t)((o.maxctx / CAND_BS + 1 + 3) / 4 + 3) / 3 * 16 + 64);
+            c.rxc = (uint4*)xalloc(E, ((size_t)CAND_K + 3) / 3 * 16 + 64);
             c.rxx = (uint4*)xalloc(E, (size_t)((D + 2) / 3) * 16);
             xzero(E, c.rxh, (size_t)7008 * 16);
-            xzero(E, c.rxc, (size_t)((o.maxctx / CAND_BS + 1 + 3) / 4 + 3) / 3 * 16 + 64);
+            xzero(E, c.rxc, ((size_t)CAND_K + 3) / 3 * 16 + 64);
             xzero(E, c.rxx, (size_t)((D + 2) / 3) * 16);
             if (E->xsplit || E->psplit) {
                 const size_t w4 = (size_t)MAXR * ((D + 2 * TOPK + 2) / 3), w5 = (size_t)NC * MAXR * TOPK;

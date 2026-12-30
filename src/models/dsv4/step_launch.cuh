@@ -32,12 +32,12 @@ static const auto KR_idx_score = E_kvpk ? k_idx_score<true> : k_idx_score<false>
 static const auto KR_idx_sr_all = E_kvpk ? k_idx_sr<false, true> : k_idx_sr<false, false>;
 static const auto KR_idx_sr_cand = E_kvpk ? k_idx_sr<true, true> : k_idx_sr<true, false>;
 static const auto KR_idx_pf = E_kvpk ? k_idx_pf<true> : k_idx_pf<false>;
+static const auto KR_idx_pf_cand = E_kvpk ? k_idx_pf_cand<true> : k_idx_pf_cand<false>;
 static void rms(cudaStream_t s, const float* x, int ldx, const float* w, float* y, int ldy, int n, int K) {
     if (n > 0) k_rms<<<n, 256, 0, s>>>(x, ldx, w, y, ldy, K);
 }
-static void rope(cudaStream_t s, float* x, int ldx, int n, int nh, int hd, const float* c, const float* sn, int pos0,
-                 int pstride, int inv) {
-    if (n > 0) k_rope<<<n, 256, 0, s>>>(x, ldx, n, nh, hd, c, sn, pos0, pstride, inv);
+static void rope(cudaStream_t s, float* x, int ldx, int n, int nh, int hd, int rkind, int pos0, int pstride, int inv) {
+    if (n > 0) k_rope<<<n, 256, 0, s>>>(x, ldx, n, nh, hd, rkind, pos0, pstride, inv);
 }
 // [dsv4-pf3-lazy] debug DSV4_BLASLOG=1: cuBLAS calls whose host enqueue took > 5 ms (lazy kernel loads), logged
 static const bool g_blaslog = getenv("DSV4_BLASLOG") != nullptr;
@@ -529,7 +529,7 @@ static void xring_dump(const Engine* E) {
         }
         one(k, "X4", c.rx4, (size_t)(D + 2 * TOPK + 2) / 3);   // (the first row)
         one(k, "hand-off", c.rxh, 7008);
-        one(k, "hand-off candidates", c.rxc, (size_t)((E->o.maxctx / CAND_BS + 1 + 3) / 4 + 2) / 3);
+        one(k, "hand-off candidates", c.rxc, (size_t)(CAND_K + 2) / 3);
         one(k, "head", c.rxx, (size_t)(D + 2) / 3);
     }
 }

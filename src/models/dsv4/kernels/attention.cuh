@@ -26,7 +26,7 @@ template <bool PK>
 __global__ void __launch_bounds__(256) k_attn_o(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                               const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                               int nsplit, float* part, int ratio, int kend, int wlen, int hg0 = 0,
-                                              int kmask = -1, const float* rcos = nullptr, const float* rsin = nullptr,
+                                              int kmask = -1, int rkind = -1,
                                               bf16* oq = nullptr) {
     // R10 (rcos != null): q rope on load and the inverse rope on the output (nsplit == 1), the same expressions as
     // k_rope (bit-identical); the caller drops its two k_rope launches
@@ -57,15 +57,16 @@ __global__ void __launch_bounds__(256) k_attn_o(const float* q, int pos0, const 
         const float* qr = q + ((size_t)i * NH + hg * AT_HG) * HD;
         const int dd = k % HD;
         float v = qr[k];
-        if (rcos && dd >= HD - RD) {
+        if (rkind >= 0 && dd >= HD - RD) {
             const int jj = (dd - (HD - RD)) >> 1, k0 = k & ~1;
-            const float c = rcos[(size_t)p * 32 + jj], sn = rsin[(size_t)p * 32 + jj];
+            float c, sn;
+            dsv4_rope_sc(rkind, p, jj, c, sn);
             const float a = qr[k0], b = qr[k0 + 1];
             v = (dd & 1) ? a * sn + b * c : a * c - b * sn;
         }
         qs[k / HD][dd] = v;
     }
-    const float scale = 0.044194173824159216f;   // 512^-0.5
+    const float scale = 0.044194173824159216f * c_rope.mscale[ratio > 0 ? 1 : 0];   // 512^-0.5 * YaRN mscale
     float m_run = -INFINITY, l_run = 0.f;        // per head (warp's head) kept by lane 0 logic; all lanes same
     float acc[AT_HG][2];
 #pragma unroll
@@ -145,9 +146,11 @@ __global__ void __launch_bounds__(256) k_attn_o(const float* q, int pos0, const 
             float den = ls[h] + expf(sink[hh] - ms[h]);
             float* op = o + ((size_t)i * NH + hh) * HD + 2 * t;
             float a = acc[h][0] / den, b = acc[h][1] / den;
-            if (rcos && 2 * t >= HD - RD) {   // inverse rope (k_rope, inverse = 1)
+            if (rkind >= 0 && 2 * t >= HD - RD) {   // inverse rope (k_rope, inverse = 1)
                 const int jj = t - (HD - RD) / 2;
-                const float c = rcos[(size_t)p * 32 + jj], sn = -rsin[(size_t)p * 32 + jj];
+                float c, sn;
+                dsv4_rope_sc(rkind, p, jj, c, sn);
+                sn = -sn;
                 const float a2 = a * c - b * sn, b2 = a * sn + b * c;
                 a = a2;
                 b = b2;
@@ -176,7 +179,7 @@ template <bool PK>
 __global__ void __launch_bounds__(256) k_attn(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                               const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                               int nsplit, float* part, int ratio, int kend, int wlen, int hg0 = 0,
-                                              int kmask = -1, const float* rcos = nullptr, const float* rsin = nullptr,
+                                              int kmask = -1, int rkind = -1,
                                               bf16* oq = nullptr) {
     // R10 (rcos != null): q rope on load and the inverse rope on the output (nsplit == 1), the same expressions as
     // k_rope (bit-identical); the caller drops its two k_rope launches
@@ -207,15 +210,16 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, int pos0, const bf
         const float* qr = q + ((size_t)i * NH + hg * AT_HG) * HD;
         const int dd = k % HD;
         float v = qr[k];
-        if (rcos && dd >= HD - RD) {
+        if (rkind >= 0 && dd >= HD - RD) {
             const int jj = (dd - (HD - RD)) >> 1, k0 = k & ~1;
-            const float c = rcos[(size_t)p * 32 + jj], sn = rsin[(size_t)p * 32 + jj];
+            float c, sn;
+            dsv4_rope_sc(rkind, p, jj, c, sn);
             const float a = qr[k0], b = qr[k0 + 1];
             v = (dd & 1) ? a * sn + b * c : a * c - b * sn;
         }
         qs[k / HD][dd] = v;
     }
-    const float scale = 0.044194173824159216f;   // 512^-0.5
+    const float scale = 0.044194173824159216f * c_rope.mscale[ratio > 0 ? 1 : 0];   // 512^-0.5 * YaRN mscale
     float m_run = -INFINITY, l_run = 0.f;        // per head (warp's head) kept by lane 0 logic; all lanes same
     float acc[AT_HG][2];
 #pragma unroll
@@ -302,9 +306,11 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, int pos0, const bf
             float den = ls[h] + expf(sink[hh] - ms[h]);
             float* op = o + ((size_t)i * NH + hh) * HD + 2 * t;
             float a = acc[h][0] / den, b = acc[h][1] / den;
-            if (rcos && 2 * t >= HD - RD) {   // inverse rope (k_rope, inverse = 1)
+            if (rkind >= 0 && 2 * t >= HD - RD) {   // inverse rope (k_rope, inverse = 1)
                 const int jj = t - (HD - RD) / 2;
-                const float c = rcos[(size_t)p * 32 + jj], sn = -rsin[(size_t)p * 32 + jj];
+                float c, sn;
+                dsv4_rope_sc(rkind, p, jj, c, sn);
+                sn = -sn;
                 const float a2 = a * c - b * sn, b2 = a * sn + b * c;
                 a = a2;
                 b = b2;
@@ -335,7 +341,7 @@ template <bool PK>
 __global__ void __launch_bounds__(256, 2) k_attn_s(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                               const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                               int nsplit, float* part, int ratio, int kend, int wlen, int hg0 = 0,
-                                              int kmask = -1, const float* rcos = nullptr, const float* rsin = nullptr,
+                                              int kmask = -1, int rkind = -1,
                                               bf16* oq = nullptr) {
     // R10 (rcos != null): q rope on load and the inverse rope on the output (nsplit == 1), the same expressions as
     // k_rope (bit-identical); the caller drops its two k_rope launches
@@ -363,7 +369,7 @@ __global__ void __launch_bounds__(256, 2) k_attn_s(const float* q, int pos0, con
     const int nsp = nsplit == 1 ? 1 : min(nsplit, max(1, min(32, ntile)));
     const int t0 = sp < nsp ? (int)((long long)ntile * sp / nsp) : 0;
     const int t1 = sp < nsp ? (int)((long long)ntile * (sp + 1) / nsp) : 0;
-    const float scale = 0.044194173824159216f;   // 512^-0.5
+    const float scale = 0.044194173824159216f * c_rope.mscale[ratio > 0 ? 1 : 0];   // 512^-0.5 * YaRN mscale
     float m_run = -INFINITY, l_run = 0.f;        // per head (warp's head) kept by lane 0 logic; all lanes same
     float acc[AT_HG][2];
 #pragma unroll
@@ -375,9 +381,10 @@ __global__ void __launch_bounds__(256, 2) k_attn_s(const float* q, int pos0, con
             const float* qr = q + ((size_t)i * NH + hg * AT_HG) * HD;
             const int dd = k % HD;
             float v = qr[k];
-            if (rcos && dd >= HD - RD) {
+            if (rkind >= 0 && dd >= HD - RD) {
                 const int jj = (dd - (HD - RD)) >> 1, k0 = k & ~1;
-                const float c = rcos[(size_t)p * 32 + jj], sn = rsin[(size_t)p * 32 + jj];
+                float c, sn;
+                dsv4_rope_sc(rkind, p, jj, c, sn);
                 const float a = qr[k0], b = qr[k0 + 1];
                 v = (dd & 1) ? a * sn + b * c : a * c - b * sn;
             }
@@ -465,9 +472,11 @@ __global__ void __launch_bounds__(256, 2) k_attn_s(const float* q, int pos0, con
             float den = ls[h] + expf(sink[hh] - ms[h]);
             float* op = o + ((size_t)i * NH + hh) * HD + 2 * t;
             float a = acc[h][0] / den, b = acc[h][1] / den;
-            if (rcos && 2 * t >= HD - RD) {   // inverse rope (k_rope, inverse = 1)
+            if (rkind >= 0 && 2 * t >= HD - RD) {   // inverse rope (k_rope, inverse = 1)
                 const int jj = t - (HD - RD) / 2;
-                const float c = rcos[(size_t)p * 32 + jj], sn = -rsin[(size_t)p * 32 + jj];
+                float c, sn;
+                dsv4_rope_sc(rkind, p, jj, c, sn);
+                sn = -sn;
                 const float a2 = a * c - b * sn, b2 = a * sn + b * c;
                 a = a2;
                 b = b2;

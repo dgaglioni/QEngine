@@ -22,7 +22,7 @@ static void draft_window(Engine* E) {
             float* kv = c.ao;
             linq(c, W.wkv, c.d_mx, D, m, kv, HD);
             rms(st, kv, HD, W.kv_norm, kv, HD, m, HD);
-            rope(st, kv, HD, m, 1, HD, c.cosv[0], c.sinv[0], p, 1, 0);
+            rope(st, kv, HD, m, 1, HD, 0, p, 1, 0);
             q_fp8(st, kv, HD, m, HD, nullptr, 0, W.kvw, HD, p, W.kmask);
         }
     }

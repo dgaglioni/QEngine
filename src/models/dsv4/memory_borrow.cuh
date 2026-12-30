@@ -99,7 +99,7 @@ static bool borrow_ws(Engine* E, bool on, int C = 0) {
             c.xb = (bf16*)take(std::max({Cs * 8192, std::min<size_t>(Cs, 512) * 32768, (size_t)MAXR * (32768 + D)}) * 2);
             c.xb_n = std::max({Cs * 8192, std::min<size_t>(Cs, 512) * 32768, (size_t)MAXR * (32768 + D)});
             c.sel = (int*)take(Cs * ITOPK * 4);
-            c.cand = take(Cs * (size_t)(E->o.maxctx / CAND_BS + 1));
+            c.cand = (int*)take(Cs * (size_t)CAND_K * sizeof(int));
             c.deq = (bf16*)take(c.deq_elems * 2);
             c.w13 = (bf16*)take((size_t)2 * INTER * D * 2);
             c.w2 = (bf16*)take((size_t)D * INTER * 2);
@@ -174,8 +174,9 @@ static void ws_carve(Card& c, uint8_t* p, size_t C, int maxctx, size_t arena) {
     c.qr = (float*)take(C * QLR * 4);
     c.xb = (bf16*)take(std::max({C * 8192, std::min<size_t>(C, 512) * 32768, (size_t)MAXR * (32768 + D)}) * 2);
     c.xb_n = std::max({C * 8192, std::min<size_t>(C, 512) * 32768, (size_t)MAXR * (32768 + D)});
+    (void)maxctx;
     c.sel = (int*)take(C * ITOPK * 4);
-    c.cand = take(C * (size_t)(maxctx / CAND_BS + 1));
+    c.cand = (int*)take(C * (size_t)CAND_K * sizeof(int));
     c.deq = (bf16*)take(c.deq_elems * 2);
     c.w13 = (bf16*)take((size_t)2 * INTER * D * 2);
     c.w2 = (bf16*)take((size_t)D * INTER * 2);

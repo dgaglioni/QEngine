@@ -16,6 +16,7 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
     vram_guard(E, true);   // [dsv4-vram-headroom] after the context growth: the prefill's lazy allocations need free VRAM
     int out = -1;
     E->dump_step = -1;
+    E->pf_live_done.store(0, std::memory_order_relaxed);
     // [dsv4-pf-pprof]: prefill profile (opt-in), chunked prompts only (a short prompt runs on the decode path)
     if (g_pprof > 0 && (int)ids.size() > E->o.small_prefill && E->o.dump.empty()) pf_begin(E, (int)ids.size());
     auto pf_t0 = clk::now();
@@ -84,6 +85,7 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
             if (pf_on()) g_pf.fwd += ms_since(tf);
             E->cone_min = std::max(E->cone_min, E->pos + n);   // review ctx1 L2: layers 21-39 hold none of these rows
             E->pos += n;
+            E->pf_live_done.store((int)(s0 + n), std::memory_order_relaxed);
             E->xpend_until = E->pos + xcone_need();   // [dsv4-xcall] review M1
             continue;
         }
@@ -113,6 +115,7 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
             pf_rec(E, (int)E->cards.size() - 1, 0, cl.st, -1, PK_TAIL);
         }
         E->pos += n;
+        E->pf_live_done.store((int)(s0 + n), std::memory_order_relaxed);
         if (n > MAXR) ring_sync(E);
         if (pf_on()) g_pf.ring += ms_since(tf);
         static const bool pfh = getenv("DSV4_PFHASH") != nullptr;   // [dsv4-pf] exactness check: prompt-end state hash

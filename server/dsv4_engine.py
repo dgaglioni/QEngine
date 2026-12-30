@@ -94,6 +94,10 @@ class CLib:
         if self.has_abort:
             L.dsv4_set_abort.restype = None
             L.dsv4_set_abort.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.has_pf_prog = hasattr(L, "dsv4_prefill_progress")   # lock-free real-time prefill progress
+        if self.has_pf_prog:
+            L.dsv4_prefill_progress.restype = ctypes.c_int
+            L.dsv4_prefill_progress.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
         self.has_follow = hasattr(L, "dsv4_prefill_follow")   # [dsv4-xcall]
         if self.has_follow:
             L.dsv4_prefill_follow.restype = None
@@ -705,6 +709,15 @@ class Dsv4Engine(SteeringMixin):
     def prefill_pos(self, slot):
         s = self.seqs.get(slot)
         return -1 if s is None or s.first is not None else s.fed
+
+    def live_prefill_progress(self):
+        """Lock-free (done_tokens, reused_tokens) of the active C++ prefill call, or None when idle."""
+        c = self.c
+        if not getattr(c, "has_pf_prog", False) or not c.h:
+            return None
+        reused = ctypes.c_int(0)
+        done = int(c.L.dsv4_prefill_progress(c.h, ctypes.byref(reused)))
+        return (done, int(reused.value)) if done >= 0 else None
 
     def num_prefills(self):
         return sum(1 for s in self.seqs.values() if s.first is None)

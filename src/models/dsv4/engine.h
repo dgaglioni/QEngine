@@ -345,6 +345,7 @@ void set_prefill_abort(Engine* E, const int* flag);
 void snap_mark(Engine* E, int P);
 int snap_pos(Engine* E);
 int engine_pos(Engine* E);   // [dsv4-xcall] positions the engine holds (a CtxNoRoom inside a pending-part re-prefill leaves none)
+int engine_prefill_done(Engine* E);   // lock-free live newly-computed tokens in active prefill() call
 const std::vector<int>& engine_tokens(Engine* E);   // [srv-disconnect] the tokens of those positions
 int snap_restore(Engine* E);
 // [dsv4-srv-stop] keep the first L positions after a reply that ended inside a pass; 1 = done (exact), 0 = not
@@ -387,6 +388,8 @@ void set_lz_seed(Engine* E, bool on);
 bool lz_held_above(Engine* E, bool hold);
 // [dsv4-rel8-ctxcap] the served context (below --ctx when the load had to cap it)
 int engine_max_ctx(Engine* E);
+double engine_yarn_factor(Engine* E);
+float engine_yarn_mscale(Engine* E);
 // R24 [dsv4-r24-laneprof]: the CPU lane's per-worker timing line (DSV4_LANEPROF=1), empty otherwise
 std::string lane_prof(Engine* E, bool reset);
 void set_dump_step(Engine* E, int s);

@@ -200,13 +200,12 @@ struct Card {
         float *h = nullptr, *x = nullptr, *ao = nullptr, *qr = nullptr;
         bf16 *xb = nullptr, *deq = nullptr, *w13 = nullptr, *w2 = nullptr;
         int* sel = nullptr;
-        uint8_t* cand = nullptr;
+        int* cand = nullptr;
         uint8_t* stage[NST] = {};
         size_t xb_n = 0;   // [dsv4-pf8-xqh]
     } dws;
     int nborrow = 0;
     bool big = true;
-    float *cosv[2] = {}, *sinv[2] = {};
     SrcCache src[4];
     float *tail_kv[4] = {}, *tail_sc[4] = {};    // ratio-2 compressor tail row (source owner card)
     float *sv_kv[4] = {}, *sv_sc[4] = {};        // DSpark: compressor input rows of the last verify pass (rollback)
@@ -227,7 +226,7 @@ struct Card {
     bf16* xbs = nullptr;                         // R18 (review r17 L6): linq scratch of the side stream [MAXR][8192]
     float* f32s = nullptr;                       // R18: same, fp32 [MAXR][8192]
     int *sel = nullptr;                          // [chunk][512]
-    uint8_t* cand = nullptr;                     // [chunk][nbk_max]
+    int *cand = nullptr;                         // [chunk][CAND_K] (compact int32 block IDs, constant size up to 4M+)
     int *ids = nullptr, *rows = nullptr;
     float *rw = nullptr, *rwt = nullptr;
     float* f32tmp = nullptr;                     // decode / small temporaries [MAXR][32768]
@@ -252,14 +251,14 @@ struct Card {
     // [dsv4-ctx-lazy] lazy context reservation (VMM): buffers whose size follows --max-ctx (compressed K/V + index keys
     // of the 4 sources, the rope tables) are address space for the full window, mapped only for the base context at
     // load; growth maps 2 MB chunks lent by the expert pool (loan zones: the last slots of each layer's pool region,
-    // outside the prefill borrow tail). lzb: 0-3 ckv, 4-7 ik, 8-11 rope (cos 0, sin 0, cos 1, sin 1)
+    // outside the prefill borrow tail). lzb: 0-3 ckv, 4-7 ik (RoPE is computed on-the-fly in FP64 = 0 B VRAM!)
     struct LzBuf {
         unsigned long long va = 0;       // CUdeviceptr
         size_t cap = 0, base = 0, mapped = 0;   // reserved / mapped at load / mapped now (bytes, 2 MB multiples)
         unsigned long long hbase = 0;    // the base's own handle
         std::vector<int> ch;             // lent chunks mapped after the base, in order
         std::vector<unsigned long long> fresh;   // own handles mapped after the base (no zone could lend)
-    } lzb[12];
+    } lzb[8];
     struct LzChunk { size_t off; unsigned long long h; int user = -1; };   // a zone chunk: dpool offset, handle, buffer or -1
     std::vector<LzChunk> lzc;
     int lz_nmax[NL] = {};                // loan zone per layer: its last lz_nmax slots (0: no zone)
@@ -327,6 +326,7 @@ struct Card {
     cudaEvent_t tp0 = nullptr, tp1 = nullptr;
     cudaEvent_t ev_eg1 = nullptr;                // [dsv4-dec5-egz] decode: last read of layer 14's mapped staging
     cudaEvent_t ev_eg = nullptr;                 // last copy out of the pinned Engram staging    // timing (GPU attention half per decode layer)
+    cudaEvent_t ev_idx0 = nullptr, ev_idx1 = nullptr;   // 4M multi-GPU query-sharded prefill indexer fork/join events
     // decode host-mapped exchange
     char* d_rpack = nullptr;  // decode routing pack: ids [MAXR*6] | w [MAXR*6] | xq [MAXR][5120] (one D2H)
     char* h_rpack = nullptr;
@@ -904,6 +904,7 @@ public:
     // xcone_need(); 0 = complete): a held state with pos < xpend_until is pending (saved in the seq blob)
     int xpend_until = 0;
     int fwd_rows = 0, cone_min = 0;
+    std::atomic<int> pf_live_done{0};   // live newly-computed tokens in active prefill() call (lock-free telemetry)
     bool mh39_done = false;            // [dsv4-pf17-cone39] layer 39's DSpark capture taken before its K/V-only pass
     std::vector<int> pfx_card, pfx_j;
     size_t pfx_xb = 0;
@@ -1123,10 +1124,12 @@ public:
     // parked sequences keep their runs (a switch back activates them in place, or moves them on the device) until the
     // active one grows into them, then they go to host RAM (or are dropped under memory pressure)
     int kvP[4] = {}, kvcap[4] = {}, ab[4] = {}, ares[4] = {};
-    // [dsv4-ctx-lazy] (Card::lzb): pages / rope positions mapped on every card now (kvM, ropeM) and at load (kvB, ropeB)
+    // [dsv4-ctx-lazy] (Card::lzb): pages mapped on every card now (kvM) and at load (kvB); RoPE is OTF FP64 (0 B VRAM)
     bool lz = false;
     int kvM[4] = {}, kvB[4] = {}, ropeM = 0, ropeB = 0;
-    std::vector<float> lz_rope[4];       // host rope tables for the full window (cos 0, sin 0, cos 1, sin 1)
+    Dsv4RopeCfg rope_cfg{};
+    double yarn_factor = 16.0;
+    float yarn_mscale = 1.0f;
     std::vector<std::tuple<int, int, int>> lz_ev;   // (layer, global slot, expert) evicted for the loan
     std::vector<std::tuple<int, int, int>> lz_ev_lent;   // lz_ev entries of slots a give-back kept lent (review L9)
     clk::time_point lz_t_long{};         // the last time the active sequence held pages above the base

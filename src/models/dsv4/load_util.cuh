@@ -42,14 +42,25 @@ static double kv_bytes(const Options& o, bool main) {
     return (double)(2 * 256 + (main ? o.chunk + 128 : 0)) * HD * 2;   // ring + snapshot ring (+ scratch)
 }
 static void kv_alloc(Engine* E, Layer& W, bool main);
-// [dsv4-rel2-p1b] the indexer's score workspace tiled over the keys: S holds 64 query rows x 32 heads x IDX_TK keys
-// (tiles of IDX_TK; a context whose sources hold <= IDX_TK rows runs one tile = the old calls); DSV4_NOIDXTILE=1 = S
-// over all maxctx keys
+// [dsv4-rel2-p1b] the indexer's score workspace tiled over keys & adaptive query batch QB (QFN3.8 pattern):
+// keeps sc + bs capped at ~320 MB even at 4M context (QB=64 @ <=1M, 32 @ <=2M, 16 @ <=4M; DSV4_IDX_SCRATCH_MB overrides).
 static const bool g_idxtile = getenv("DSV4_NOIDXTILE") == nullptr;
 constexpr int IDX_TK = 32768;
 static int idx_tk(int maxctx) { return g_idxtile ? std::min(maxctx, IDX_TK) : maxctx; }
+static int idx_qb(int maxctx) {
+    static const size_t cap_mb = getenv("DSV4_IDX_SCRATCH_MB") ? (size_t)std::max(128, atoi(getenv("DSV4_IDX_SCRATCH_MB"))) : 320;
+    const size_t nbk = (size_t)maxctx / CAND_BS + 1;
+    const size_t per_q = (size_t)maxctx * 4 + nbk * 4;
+    int qb = 64;
+    while (qb > 8 && (size_t)qb * per_q > cap_mb * 1048576ULL) qb >>= 1;
+    return qb;
+}
 static size_t idx_ws(int maxctx) {
-    return (size_t)64 * 32 * idx_tk(maxctx) * 4 + (size_t)64 * maxctx * 4 * 2 + (size_t)64 * 4096 * 6;
+    const int qb = idx_qb(maxctx);
+    const size_t nbk = (size_t)maxctx / CAND_BS + 1;
+    const size_t s_rows = E_kvpk ? (size_t)MAXR : (size_t)qb;   // packed KV always uses fused k_idx_pf / k_idx_pf_cand (no S in prefill)
+    return s_rows * 32 * (size_t)idx_tk(maxctx) * 4 + (size_t)qb * (size_t)maxctx * 4 + (size_t)qb * nbk * 4 +
+           (size_t)qb * 4096 * 6 + 4096;
 }
 // [dsv4-lazyload] every kernel of this library onto every card now; else the driver loads each at its first launch, in the middle of a pass (capi.cpp). Only our own:
 // CUDA_MODULE_LOADING=EAGER would load all of PyTorch's too
@@ -186,30 +197,45 @@ static F8 up_f8_cat(SafeTensors& st, const std::string& na, const std::string& n
     return f;
 }
 
-// rope tables as dsv4_model.rope_table: kind 0 = theta 10000 plain, kind 1 = 160000 + YaRN (x16 from 64K)
-static void rope_tables(int maxpos, int kind, std::vector<float>& cs, std::vector<float>& sn) {
+// Build on-the-fly FP64 RoPE + dynamic YaRN config (0 B VRAM):
+// kind 0 = theta 10000 plain (window 256); kind 1 = theta 160000 + YaRN (native rfac=16 for <=1M, scales past 1M).
+static Dsv4RopeCfg dsv4_build_rope_cfg(int maxctx, double* out_rfac = nullptr, float* out_mscale = nullptr) {
+    Dsv4RopeCfg cfg{};
+    cfg.mscale[0] = 1.0f;
+    cfg.mscale[1] = 1.0f;
     const int dim = RD;
-    double base = kind ? 160000.0 : 10000.0;
-    float fr[32];
-    for (int j = 0; j < 32; j++) fr[j] = 1.f / powf((float)base, (float)(2 * j) / (float)dim);
-    if (kind) {
-        const double orig = 65536, rfac = 16, bfast = 32, bslow = 1;
-        auto corr = [&](double rot) { return dim * log(orig / (rot * 2 * M_PI)) / (2 * log(base)); };
-        int low = std::max((int)floor(corr(bfast)), 0), high = std::min((int)ceil(corr(bslow)), dim - 1);
-        for (int j = 0; j < 32; j++) {
-            float ramp = std::min(std::max(((float)j - (float)low) / std::max((float)(high - low), 1e-3f), 0.f), 1.f);
-            float smooth = 1.f - ramp;
-            fr[j] = fr[j] / (float)rfac * (1.f - smooth) + fr[j] * smooth;
+    // kind 0: plain window RoPE (theta 10000, exact FP64 inverse frequencies)
+    for (int j = 0; j < 32; j++) cfg.inv[0][j] = 1.0 / pow(10000.0, (double)(2 * j) / (double)dim);
+
+    // kind 1: global CSA2 + indexer RoPE (theta 160000, trained YaRN x16 from orig=65536 -> 1M)
+    double rfac = (maxctx > 1048576) ? 16.0 * ((double)maxctx / 1048576.0) : 16.0;
+    if (const char* ev = getenv("DSV4_YARN"); ev && *ev) {
+        double v = atof(ev);
+        rfac = (v > 0.0) ? v : 16.0;   // DSV4_YARN=0 forces native x16 (raw extrapolation A/B)
+    }
+    const double base = 160000.0, orig = 65536.0, bfast = 32.0, bslow = 1.0;
+    auto corr = [&](double rot) { return dim * log(orig / (rot * 2.0 * M_PI)) / (2.0 * log(base)); };
+    int low = std::max((int)floor(corr(bfast)), 0), high = std::min((int)ceil(corr(bslow)), dim - 1);
+    for (int j = 0; j < 32; j++) {
+        double f0 = 1.0 / pow(base, (double)(2 * j) / (double)dim);
+        double ramp = std::min(std::max(((double)j - (double)low) / std::max((double)(high - low), 1e-3), 0.0), 1.0);
+        double smooth = 1.0 - ramp;
+        cfg.inv[1][j] = (f0 / rfac) * (1.0 - smooth) + f0 * smooth;
+    }
+    if (const char* mv = getenv("DSV4_YARN_MSCALE"); mv && *mv) {
+        if (strcmp(mv, "auto") == 0) {
+            if (rfac > 16.0) {
+                double ms = 0.1 * log(rfac / 16.0) + 1.0;
+                cfg.mscale[1] = (float)(ms * ms);   // applied directly to Q*K attention logit scale (leaves V/o unscaled)
+            }
+        } else {
+            float v = (float)atof(mv);
+            if (v > 0.0f) cfg.mscale[1] = v;
         }
     }
-    cs.resize((size_t)maxpos * 32);
-    sn.resize((size_t)maxpos * 32);
-    for (int p = 0; p < maxpos; p++)
-        for (int j = 0; j < 32; j++) {
-            float a = (float)p * fr[j];
-            cs[(size_t)p * 32 + j] = (float)cos((double)a);
-            sn[(size_t)p * 32 + j] = (float)sin((double)a);
-        }
+    if (out_rfac) *out_rfac = rfac;
+    if (out_mscale) *out_mscale = cfg.mscale[1];
+    return cfg;
 }
 
 static void read_into(const std::string& path, void* dst, size_t bytes) {
@@ -460,8 +486,8 @@ static bool lz_buf_full(Card& c, Card::LzBuf& b) {
 // for the expert pool; at least the base context, always mapped), the K/V page counts and every card's buffer caps
 // follow, and this card maps that in full. maxctx itself drops at the end of create() (ctx_cap); a warning says so.
 // base: the buffers' bases before the failed full mapping
-static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
-    for (int j = 0; j < 12; j++) {   // undo: everything above the old base (all of it own fresh handles at load)
+static void lz_cap_ctx(Engine* E, Card& c, const size_t base[8], size_t keep) {
+    for (int j = 0; j < 8; j++) {   // undo: everything above the old base (all of it own fresh handles at load)
         Card::LzBuf& b = c.lzb[j];
         while (b.mapped > base[j] && !b.ch.empty()) {
             const int x = b.ch.back();
@@ -480,22 +506,22 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
     const size_t room = fr > keep ? (fr - keep) / 4 * 3 : 0;
     const size_t pk = kv_page_b(), pi = ik_page_b();
     auto pages = [&](int si, int m) { return ((si == 3 ? m : m / 2 + 1) + KVPG - 1) / KVPG + (E->kvP[si] - E->kvcap[si]); };
-    auto caps = [&](int m, size_t cap[12]) {
+    auto caps = [&](int m, size_t cap[8]) {
         for (int si = 0; si < 4; si++) cap[si] = lz_up((size_t)pages(si, m) * pk), cap[4 + si] = lz_up((size_t)pages(si, m) * pi);
-        for (int t = 8; t < 12; t++) cap[t] = lz_up((size_t)m * 32 * 4);
     };
     auto cost = [&](int m) {
-        size_t cap[12], t = 0;
+        size_t cap[8], t = 0;
         caps(m, cap);
-        for (int j = 0; j < 12; j++) t += cap[j] > c.lzb[j].base ? std::min(cap[j], c.lzb[j].cap) - std::min(c.lzb[j].base, cap[j]) : 0;
+        for (int j = 0; j < 8; j++) t += cap[j] > c.lzb[j].base ? std::min(cap[j], c.lzb[j].cap) - std::min(c.lzb[j].base, cap[j]) : 0;
         return t;
     };
+    const int base_pos = std::max(lz_base_ctx(), 2 * (E->kvB[0] - (E->kvP[0] - E->kvcap[0])) * KVPG);
     const int m0 = E->ctx_cap ? E->ctx_cap : E->o.maxctx;
     int m = m0 / 4096 * 4096;
-    while (m > E->ropeB && cost(m) > room) m -= 4096;
-    if (m <= E->ropeB) m = E->ropeB;
+    while (m > base_pos && cost(m) > room) m -= 4096;
+    if (m <= base_pos) m = base_pos;
     for (int tr = 0; tr < 2; tr++) {
-        size_t cap[12];
+        size_t cap[8];
         caps(m, cap);
         for (int si = 0; si < 4; si++) {
             const int extra = E->kvP[si] - E->kvcap[si];
@@ -507,7 +533,7 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
         E->ropeM = std::min(E->ropeM, m);
         for (auto& cc : E->cards) {   // every card's growth stops at the capped window
             size_t over = 0;
-            for (int j = 0; j < 12; j++) {
+            for (int j = 0; j < 8; j++) {
                 over += cc.lzb[j].mapped > cap[j] ? cc.lzb[j].mapped - cap[j] : 0;
                 cc.lzb[j].cap = std::max(cc.lzb[j].base, std::min(cc.lzb[j].cap, cap[j]));
             }
@@ -519,10 +545,10 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
         bool ok = true;
         for (auto& b : c.lzb) ok = ok && lz_buf_full(c, b);
         if (ok) break;
-        DCHECK(tr == 0 && m > E->ropeB, "card %d: no VRAM even for the base context buffers (%d positions)", c.dev, E->ropeB);
-        size_t b2[12];
-        for (int j = 0; j < 12; j++) b2[j] = base[j];
-        for (int j = 0; j < 12; j++) {   // undo again; the base context only
+        DCHECK(tr == 0 && m > base_pos, "card %d: no VRAM even for the base context buffers (%d positions)", c.dev, base_pos);
+        size_t b2[8];
+        for (int j = 0; j < 8; j++) b2[j] = base[j];
+        for (int j = 0; j < 8; j++) {   // undo again; the base context only
             Card::LzBuf& b = c.lzb[j];
             while (b.mapped > b2[j] && !b.ch.empty()) {
                 const int x = b.ch.back();
@@ -536,7 +562,7 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
             b.fresh.clear();
             b.base = b.mapped;
         }
-        m = E->ropeB;
+        m = base_pos;
     }
     logf_("WARNING card %d: no VRAM to map the context buffers for %d positions (no loan zones): the context is capped to %d "
           "positions (%.1f GB free; a smaller --max-ctx or more free VRAM gives the requested one)\n", c.dev, m0, m, fr / 1e9);
@@ -552,11 +578,7 @@ static void lz_sync_base(Engine* E) {
         E->kvB[si] = (int)std::min<size_t>(E->kvP[si], b);
         E->kvM[si] = (int)std::min<size_t>(E->kvP[si], m);
     }
-    size_t b = SIZE_MAX, m = SIZE_MAX;
-    for (auto& c : E->cards)
-        for (int t = 8; t < 12; t++) b = std::min(b, c.lzb[t].base / (32 * 4)), m = std::min(m, c.lzb[t].mapped / (32 * 4));
-    E->ropeB = (int)std::min<size_t>(E->o.maxctx, b);
-    E->ropeM = (int)std::min<size_t>(E->o.maxctx, m);
+    E->ropeB = E->ropeM = E->o.maxctx;
 }
 // the loan zones of card c for a pool of off bytes with its layer layout (ploff / pnl): layers whose region ends below
 // the prefill borrow tail, the last nmax slots each, nmax so that the zones hold every buffer's growth (lz_nmax)
@@ -720,7 +742,7 @@ static bool lz_fp4_zones(Engine* E, Card& c, int ns) {
     if (usable < 32) return false;
     const size_t need = lmax + lmax / 8 + 2 * LZG;
     const int z = (int)((need + XB - 1) / XB) + 1;
-    if (z > usable / 2) return false;
+    if (z > usable * 3 / 4) return false;   // allows up to 4M VMM KV (3.73 GB) on Card 3 while keeping >=25% permanent slots
     const size_t lo = lz_up((size_t)(usable - z) * XB);
     const size_t hi = lz_dn((size_t)usable * XB);
     if (hi <= lo || hi - lo < lmax) return false;
@@ -1124,7 +1146,7 @@ static size_t borrow_need(size_t C, int maxctx, bool arena = true) {
     const size_t XB = expert_bytes(XF_FP4);
     return al(C * HC * D * 4) + 2 * al(C * D * 4) + al(C * QLR * 4) +
            al(std::max({C * 8192, std::min<size_t>(C, 512) * 32768, (size_t)MAXR * (32768 + D)}) * 2) + al(C * ITOPK * 4) +
-           al(C * (size_t)(maxctx / CAND_BS + 1)) + al(g_deq_elems * 2) + al((size_t)2 * INTER * D * 2) +
+           al(C * (size_t)CAND_K * sizeof(int)) + al(g_deq_elems * 2) + al((size_t)2 * INTER * D * 2) +
            al((size_t)D * INTER * 2) + NST * al(XB) + (arena ? pfxa_need(C) : 0);
 }
 // FP4 bytes of expert (l, e) from the mapped checkpoint into dst (device), slot layout w1 w3 w2 (weight, scale each)
@@ -1395,8 +1417,9 @@ static const uint8_t* stage_src(const Engine* E, Card& c, const Layer& W, int e,
 }
 // the layer hand-off p -> c (h, pre, sel, cand of n rows) on c.st
 static void hand_off(Engine* E, Card& c, Card& p, int n) {
-    const size_t ldc = E->o.maxctx / CAND_BS + 1;
-    const size_t b0 = (size_t)n * HC * D * 4, b1 = (size_t)n * HC * 4, b2 = (size_t)n * ITOPK * 4, b3 = (size_t)n * ldc;
+    (void)E;
+    const size_t b0 = (size_t)n * HC * D * 4, b1 = (size_t)n * HC * 4, b2 = (size_t)n * ITOPK * 4;
+    const size_t b3 = (size_t)n * CAND_K * sizeof(int);
     DCK(cudaMemcpyAsync(c.h, p.h, b0, cudaMemcpyDefault, c.st));
     DCK(cudaMemcpyAsync(c.pre, p.pre, b1, cudaMemcpyDefault, c.st));
     DCK(cudaMemcpyAsync(c.sel, p.sel, b2, cudaMemcpyDefault, c.st));

@@ -167,16 +167,30 @@ __global__ void k_rms(const float* x, int ldx, const float* w, float* y, int ldy
     float* yr = y + (size_t)blockIdx.x * ldy;
     for (int k = threadIdx.x; k < K; k += blockDim.x) yr[k] = xr[k] * r * w[k];
 }
-// rope on the last 64 dims of each head: x [n][nh][hd] (row stride ldx per token), positions pos0 + i or pos[i]
-// (pos != nullptr); tables cos/sin [maxpos][32]; inverse = conjugate
-__global__ void k_rope(float* x, int ldx, int n, int nh, int hd, const float* cosv, const float* sinv, int pos0,
-                       int pstride, int inverse) {
+// On-the-fly FP64 RoPE + dynamic YaRN (0 B VRAM; kind 0 = window theta=10000, kind 1 = global theta=160000 + YaRN)
+struct Dsv4RopeCfg {
+    double inv[2][32];
+    float mscale[2];
+};
+__constant__ Dsv4RopeCfg c_rope;
+
+__device__ __forceinline__ void dsv4_rope_sc(int kind, int pos, int j, float& c, float& s) {
+    double sd, cd;
+    sincos((double)pos * c_rope.inv[kind][j], &sd, &cd);
+    c = (float)cd;
+    s = (float)sd;
+}
+
+// rope on the last 64 dims of each head: x [n][nh][hd] (row stride ldx per token), positions pos0 + i * pstride;
+// inverse = conjugate
+__global__ void k_rope(float* x, int ldx, int n, int nh, int hd, int rkind, int pos0, int pstride, int inverse) {
     int i = blockIdx.x;
     int p = pos0 + i * pstride;
     for (int t = threadIdx.x; t < nh * 32; t += blockDim.x) {
         int h = t >> 5, j = t & 31;
         float* q = x + (size_t)i * ldx + (size_t)h * hd + (hd - RD) + 2 * j;
-        float c = cosv[(size_t)p * 32 + j], s = sinv[(size_t)p * 32 + j];
+        float c, s;
+        dsv4_rope_sc(rkind, p, j, c, s);
         if (inverse) s = -s;
         float a = q[0], b = q[1];
         q[0] = a * c - b * s;

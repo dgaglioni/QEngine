@@ -239,8 +239,9 @@ inline bool read_blob_verified(const std::string& path, const Meta& m, std::vect
 }
 
 // Compute a topology-independent fingerprint for a DSV4 native (--ckpt) or GGUF (--gguf) model dir.
-// Encodes vocab, NL, kv_packed, and dspark so blobs with incompatible KV/DSpark layout never collide.
-inline std::string checkpoint_fingerprint(const std::string& model_dir, int vocab, int nl, bool kv_packed, int dspark) {
+// Encodes vocab, NL, kv_packed, dspark, and any non-native YaRN RoPE scaling (>1M) so incompatible KV blobs never collide.
+inline std::string checkpoint_fingerprint(const std::string& model_dir, int vocab, int nl, bool kv_packed, int dspark,
+                                          double yarn_factor = 16.0, float yarn_mscale = 1.0f) {
     uint64_t idx_hash = 0;
     uint64_t idx_size = 0;
     const std::string idx_path = model_dir + "/model.safetensors.index.json";
@@ -284,10 +285,16 @@ inline std::string checkpoint_fingerprint(const std::string& model_dir, int voca
         }
     }
     if (idx_hash == 0) idx_hash = hash_bytes(model_dir.data(), model_dir.size());
-    char buf[192];
-    snprintf(buf, sizeof buf, "dsv4seq1:v%d:nl%d:kvpk%d:ds%d:idx%llu:%016llx",
-             vocab, nl, kv_packed ? 1 : 0, dspark ? 1 : 0,
-             (unsigned long long)idx_size, (unsigned long long)idx_hash);
+    char buf[224];
+    if (std::abs(yarn_factor - 16.0) > 1e-3 || std::abs(yarn_mscale - 1.0f) > 1e-4f) {
+        snprintf(buf, sizeof buf, "dsv4seq1:v%d:nl%d:kvpk%d:ds%d:idx%llu:%016llx:yf%.3f:ym%.4f",
+                 vocab, nl, kv_packed ? 1 : 0, dspark ? 1 : 0,
+                 (unsigned long long)idx_size, (unsigned long long)idx_hash, yarn_factor, yarn_mscale);
+    } else {
+        snprintf(buf, sizeof buf, "dsv4seq1:v%d:nl%d:kvpk%d:ds%d:idx%llu:%016llx",
+                 vocab, nl, kv_packed ? 1 : 0, dspark ? 1 : 0,
+                 (unsigned long long)idx_size, (unsigned long long)idx_hash);
+    }
     return std::string(buf);
 }
 

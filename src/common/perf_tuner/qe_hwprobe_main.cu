@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
             std::string tok;
             while (std::getline(ss, tok, ',')) if (!tok.empty()) opt.gpu_ids.push_back(atoi(tok.c_str()));
         } else if (a == "-h" || a == "--help") {
-            printf("QEngine Performance Tunner — Level 1 Hardware Profiler (schema %s)\n"
+            printf("QEngine Performance Tuner — Level 1 Hardware Profiler (schema %s)\n"
                    "Usage: qe_hwprobe [--recalibrate] [--cpu-only] [--show] [--cache-dir DIR] [--storage-dir DIR] [--devices 0,1,...]\n",
                    qe_pt::HW_PROFILE_SCHEMA);
             return 0;

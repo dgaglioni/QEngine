@@ -1,5 +1,5 @@
 #pragma once
-// QEngine Performance Tunner — Level 2 Live CUDA + CPU Micro-Benchmark Tuner for DeepSeek-V4.1-Flash-1214
+// QEngine Performance Tuner — Level 2 Live CUDA + CPU Micro-Benchmark Tuner for DeepSeek-V4.1-Flash-1214
 // Included inside engine.cu (already inside namespace dsv4) right before load.cuh.
 //
 // Runs on first boot (or when L1 Hardware Profile / model / build / NC / P2P / max_ctx changes, or on

@@ -1141,7 +1141,7 @@ int dsv4_stats(void* p, double* out7) {
     for (int i = 0; i < 7; i++) out7[i] = v[i];
     return 1;
 }
-// DSV4.1 X-Ray Diagnostics & live knob reload (used by tools/dsv4/dsv4_xray_diag.py)
+// DSV4.1 optional diagnostics & live knob reload hooks
 void dsv4_xray_reset(void* p) {
     H* h = (H*)p;
     if (!h || !h->e) return;

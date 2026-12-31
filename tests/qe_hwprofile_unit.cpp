@@ -1,4 +1,4 @@
-// Zero-GPU Unit Test for QEngine Performance Tunner Level 1: Hardware Profiler (qe-hwprofile-1)
+// Zero-GPU Unit Test for QEngine Performance Tuner Level 1: Hardware Profiler (qe-hwprofile-1)
 // Verifies: live CPU + Storage probing, cache hit (<1ms), JSON round-trip, and EVERY invalidation diff notice
 // (P2P flip, GPU power cap change, clock lock change, PCIe downtrain, driver update, GPU count, CPU affinity, NUMA, storage).
 #include "../src/common/perf_tuner/hw_profile.h"

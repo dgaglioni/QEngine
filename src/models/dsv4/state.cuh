@@ -1253,8 +1253,8 @@ public:
     double pcie_live_gbs[MAXCARDS] = {}; // Wave 3b: live EMA-calibrated prefill H2D PCIe BW per card (GB/s)
     bool pcie_bal_active = false;       // true when asymmetric PCIe H2D >= 1.20x detected
     XrayState xray;            // X-Ray diagnostic telemetry & adaptive DSpark optimizer
-    qe_pt::HwProfile hw_profile; // Performance Tunner Level 1: Hardware Profile (shared across all QEngine models)
-    ModelWisdom wisdom;          // Performance Tunner Level 2: Model Wisdom (MW_DSV4.1_1214)
+    qe_pt::HwProfile hw_profile; // Performance Tuner Level 1: Hardware Profile (shared across all QEngine models)
+    ModelWisdom wisdom;          // Performance Tuner Level 2: Model Wisdom (MW_DSV4.1_1214)
     bool m23conv = false;   // R16: host copies converted from the checkpoint at load (pack.json "convert": "m23")
     XFmt pfmt = XF_CB3;   // R16: format of the non-FP4 dynamic pool (cb3, or M23 for a Maya-budget pack)
     GgState* gg = nullptr;   // R16 [dsv4-gguf-iq]: --gguf-experts (expert bytes from Maya-S's GGUF), else null

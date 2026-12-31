@@ -638,7 +638,7 @@ Engine* create(const Options& opt) {
         if (!why.empty()) throw CardsRefused("DSV4_NC=" + std::to_string(NC) + " refused: " + why);
         logf_("%d cards (DSV4_NC): exchange test passed between all %d pairs (%s, %.0f ms)\n", NC, NC * (NC - 1) / 2,
               peer ? (host ? "peer access and host memory" : "peer access") : "host memory", ms_since(tx));
-        // Performance Tunner (Level 1 Hardware Profile + Level 2 Model Wisdom MW_DSV4.1_1214)
+        // Performance Tuner (Level 1 Hardware Profile + Level 2 Model Wisdom MW_DSV4.1_1214)
         const bool pt_off = o.perf_tuner_off || (getenv("QE_PERF_TUNER") && atoi(getenv("QE_PERF_TUNER")) == 0);
         const bool pt_recal_hw = o.recalibrate_hw || (getenv("QE_RECALIBRATE") && atoi(getenv("QE_RECALIBRATE")) != 0) ||
                                  (getenv("QE_RECALIBRATE_HW") && atoi(getenv("QE_RECALIBRATE_HW")) != 0);

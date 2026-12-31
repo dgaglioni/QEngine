@@ -1,6 +1,6 @@
 #pragma once
-// QEngine Performance Tunner — Level 1: Hardware Profiler (Common for ALL QEngine Models)
-// Schema: "qe-hwprofile-1" (dgaglioni/llm-standards: Performance_Tunner/Hardware_Profiler/README.md)
+// QEngine Performance Tuner — Level 1: Hardware Profiler (Common for ALL QEngine Models)
+// Schema: "qe-hwprofile-1" (QEngine Performance Tuner Level 1 Hardware Profile)
 //
 // Design guarantees:
 //   - Zero -lcuda, zero -lnuma, zero libnvidia-ml link dependencies (dlopen NVML + pure Linux sysfs/syscalls).

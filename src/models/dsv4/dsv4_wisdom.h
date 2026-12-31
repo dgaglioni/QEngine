@@ -1,6 +1,6 @@
 #pragma once
-// QEngine Performance Tunner — Level 2: Model Wisdom for DeepSeek-V4.1-Flash-1214 (MW_DSV4.1_1214)
-// Schema: "qe-wisdom-dsv4-1" (dgaglioni/llm-standards: Performance_Tunner/Model_Wisdom/MW_DSV4.1_1214/README.md)
+// QEngine Performance Tuner — Level 2: Model Wisdom for DeepSeek-V4.1-Flash-1214 (MW_DSV4.1_1214)
+// Schema: "qe-wisdom-dsv4-1" (QEngine Performance Tuner Level 2 Model Wisdom)
 //
 // Pure C++17 (zero CUDA runtime dependency in this header — compiles with both g++ and nvcc so zero-GPU
 // multi-rig unit tests can validate every derivation formula across 9+ rig archetypes).

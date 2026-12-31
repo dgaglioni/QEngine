@@ -284,7 +284,7 @@ struct Options {
                                  // layer); peers get x / ids / weights and push their choice rows back (LL12); bit-identical
     int engram_ram = 0;          // P2-3.2: 0 = NVMe io_uring + EgScaleRam + EgRowCache (default); 1 = preload full Engram
                                  // weight tables into host RAM if MemAvailable leaves >= 24 GiB headroom (0 B swap)
-    // Performance Tunner (L1 Hardware Profile + L2 Model Wisdom MW_DSV4.1_1214) controls & explicit CLI override trackers
+    // Performance Tuner (L1 Hardware Profile + L2 Model Wisdom MW_DSV4.1_1214) controls & explicit CLI override trackers
     bool recalibrate_hw = false;
     bool recalibrate_model = false;
     bool perf_tuner_off = false;

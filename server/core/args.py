@@ -518,15 +518,15 @@ def parse_args(argv=None):
                          "task on such a turn. Never for streams, greedy (temperature 0) or seeded requests, "
                          "structured output or client stop sequences (0 = off); env QE_EMPTY_RETRY")
     ap.add_argument("--recalibrate", action="store_true",
-                    help="Performance Tunner: force re-run of both Level 1 Hardware Profile and Level 2 Model Wisdom")
+                    help="Performance Tuner: force re-run of both Level 1 Hardware Profile and Level 2 Model Wisdom")
     ap.add_argument("--recalibrate-hw", action="store_true",
-                    help="Performance Tunner: force re-run of Level 1 Hardware Profile (cascades to Level 2 Model Wisdom)")
+                    help="Performance Tuner: force re-run of Level 1 Hardware Profile (cascades to Level 2 Model Wisdom)")
     ap.add_argument("--recalibrate-model", action="store_true",
-                    help="Performance Tunner: reuse cached Level 1 Hardware Profile and re-run Level 2 Model Wisdom")
+                    help="Performance Tuner: reuse cached Level 1 Hardware Profile and re-run Level 2 Model Wisdom")
     ap.add_argument("--no-perf-tuner", action="store_true",
-                    help="Performance Tunner: disable L1/L2 cache and run raw engine defaults (env QE_PERF_TUNER=0)")
+                    help="Performance Tuner: disable L1/L2 cache and run raw engine defaults (env QE_PERF_TUNER=0)")
     ap.add_argument("--perf-cache-dir", default=env_str("QE_PERF_CACHE_DIR", ""),
-                    help="Performance Tunner cache directory (default: <cache-dir>/perf_tuner or ~/.cache/qengine/perf_tuner)")
+                    help="Performance Tuner cache directory (default: <cache-dir>/perf_tuner or ~/.cache/qengine/perf_tuner)")
     ap.add_argument("--loop-guard-tokens", type=int, default=600,
                     help="end a reply whose last N+ tokens are one short fragment repeated (0 = off)")
     ap.add_argument("--presence-penalty", type=float, default=env_float("QE_PRESENCE_PENALTY", None),

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Large-KV-Tester-DSV4.1 — Zero-Leakage, Virgin-Needle Long-Context Integrity & Prefill Suite (1M -> 4M+).
+DSV4 Long-Context 4M Suite — Zero-Leakage, Virgin-Needle Long-Context Integrity & Prefill Suite (1M -> 4M+).
 
 Key anti-leakage & strict evaluation guarantees (fixing every flaw of naive multi-turn needle tests):
   1. ZERO MUTUAL-INFORMATION MULTI-TURN EXTENSION: Appends each new haystack segment + virgin quiz
@@ -451,7 +451,7 @@ def run_self_test() -> int:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Large-KV-Tester-DSV4.1: Zero-Leakage Virgin-Needle Long-Context Suite")
+    ap = argparse.ArgumentParser(description="DSV4 Long-Context 4M Suite: Zero-Leakage Virgin-Needle Long-Context Suite")
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     ap.add_argument("--metrics", default="http://127.0.0.1:9393")
     ap.add_argument("--start-k", type=int, default=1024, help="Starting checkpoint in K tokens (1024 = 1.00M)")
@@ -472,7 +472,7 @@ def main():
     m0 = models["data"][0]
     model_id = m0["id"]
     max_model_len = int(m0.get("max_model_len", 0))
-    print(f"Large-KV-Tester-DSV4.1 | model={model_id} max_model_len={max_model_len:,} seed={args.seed} thinking={args.thinking}", flush=True)
+    print(f"DSV4 Long-Context 4M Suite | model={model_id} max_model_len={max_model_len:,} seed={args.seed} thinking={args.thinking}", flush=True)
 
     nf = NeedleFactory(args.seed)
     # Calibration probe (separate short request, never enters haystack)
@@ -660,7 +660,7 @@ def main():
         depth_rates[dk] = f"{ok_cnt}/{len(results)}"
 
     md_lines = [
-        f"# Large-KV-Tester-DSV4.1 Report (`{args.start_k/1024:.2f}M → {args.end_k/1024:.2f}M` every `{args.step_k}K`, Zero-Leakage Virgin Needles)",
+        f"# DSV4 Long-Context 4M Suite Report (`{args.start_k/1024:.2f}M → {args.end_k/1024:.2f}M` every `{args.step_k}K`, Zero-Leakage Virgin Needles)",
         "",
         f"- **Model:** `{model_id}` (`max_model_len={max_model_len:,}`)",
         f"- **Mode:** `zero-leakage prefix reuse` | `6 virgin needles/checkpoint` | `thinking={args.thinking}` | `seed={args.seed}`",

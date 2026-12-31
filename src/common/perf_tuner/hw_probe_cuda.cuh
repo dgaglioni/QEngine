@@ -1,5 +1,5 @@
 #pragma once
-// QEngine Performance Tunner — Level 1 CUDA GPU & Interconnect Probes (Common for ALL QEngine Models)
+// QEngine Performance Tuner — Level 1 CUDA GPU & Interconnect Probes (Common for ALL QEngine Models)
 // Measures HBM read/write/copy, L2 read, BF16/FP16/INT8 Tensor Core throughput, kernel/graph launch latency,
 // idle + DDR-loaded simultaneous H2D & D2H PCIe (strictly separate phases — zero full-duplex PCI SERR risk!),
 // full N x N P2P data-integrity + DMA / SM-push / SM-pull / ping-pong latency, and loaded P2P vs Host decode ring.

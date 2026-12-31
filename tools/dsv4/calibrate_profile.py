@@ -6,7 +6,7 @@ mathematics & physics, structured JSON/OpenAPI/tool-calling schemas, systems/net
 plus live multi-topic autoregressive generation) through libqdsv4.so with DSV4_SAVE_PROFILE
 to record authentic [40 x 384] router selection counts in standard `dsv4-profile 1` format.
 
-The calibration texts are completely independent of benchmark suites (club-3090, dsv4_xray_diag)
+The calibration texts are completely independent of external benchmark suites (club-3090, etc.)
 so the resulting profile captures genuine general-purpose checkpoint routing affinities and
 heavy-tailed cross-layer traffic shares without benchmark overfitting.
 """

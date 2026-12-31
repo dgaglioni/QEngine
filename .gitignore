@@ -1,7 +1,7 @@
 # build output
 build/
-build_hy4/
-build_mistral5_flash/
+build_*/
+.cache_*/
 *.so
 *.o
 *.a

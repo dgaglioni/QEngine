@@ -3,6 +3,7 @@
 // (P2P flip, GPU power cap change, clock lock change, PCIe downtrain, driver update, GPU count, CPU affinity, NUMA, storage).
 #include "../src/common/perf_tuner/hw_profile.h"
 
+#undef NDEBUG
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>

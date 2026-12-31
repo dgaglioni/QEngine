@@ -1,3 +1,92 @@
+# `dgaglioni/QEngine` — Multi-GPU HPC Fork of QEngine
+
+> **HPC-focused fork of [`bpx03/QEngine`](https://github.com/bpx03/QEngine)** engineered for multi-GPU Linux workstations and servers with **4× RTX 3090 (96 GB VRAM) or larger**, targeting **unquantized (native MXFP4/FP8/BF16) or INT6–INT8 quantized models** for peak throughput and numerical accuracy on **NVIDIA Ampere (`sm_86` / `sm_80`)**, while remaining portable and compatible across **Ada (`sm_89`)**, **Hopper (`sm_90`)**, and **Blackwell (`sm_120` + forward PTX)**.
+>
+> Upstream `bpx03/QEngine`'s original README is preserved intact below the divider (`---`).
+
+## Highlights & Improvements Over Upstream QEngine
+
+1. **Two-Layer Performance Tunner (`Perf-Tuner`: Level 1 Hardware Profile + Level 2 Model Wisdom):** Replaces hardcoded single-rig parameters across the engine with persistent two-layer calibration (`src/common/perf_tuner/`, standalone `qe_hwprobe`, and `src/models/dsv4/dsv4_wisdom*`). Level 1 profiles pure CPU/L3/DRAM/HBM/TC/PCIe/P2P/NVMe physics once (`~3.5 s`, `< 1 ms` cached reload via SHA-256 fingerprint); Level 2 runs model-exact GPU+CPU micro-benchmarks (`~0.4 s`, `< 1 ms` cached) to tune all 28+ hardware-dependent parameters. Dynamically respects active GPU power/clock caps, detects P2P/hardware/cap/context changes with itemized notices, and exposes `--recalibrate`, `--recalibrate-hw`, `--recalibrate-model`, `--no-perf-tuner`, and `--perf-cache-dir`.
+2. **Zero-Bloat, Compile-Strippable X-Ray v2.1 Diagnostics (`tools/dsv4/dsv4_xray_diag.py`):** Isolated host/GPU telemetry headers (`xray_dsv4.h` + `xray_dsv4_gpu.cuh`) behind single-line `UNLIKELY` guards (`0.00%` production overhead when off; `-DQE_DSV4_XRAY_BUILD=OFF` strips every hook to `0 B`). Ships Probes `A–I`: hardware roofline floor-gap ledger, Belady optimal MoE cache oracle, calibrated `%globaltimer` X2/X5 rank skew, `DSV4_XRAY_BEH=1` target-logit Shannon entropy + 40-layer residual RMS/NaN sentinel, Perfetto trace export, and offline `--diff` regression gates.
+3. **Native Lossless Checkpoint Backend (`--ckpt`) & Persistent MXFP4 / FP8 Tensor-Core Kernels:** Direct zero-page-cache safetensors loader for native **DeepSeek-V4.1-Flash-1214** (`MXFP4` + `FP8 E4M3 32×32 UE8M0` + `BF16` + native FP8 Engram + `DSpark` + `bias_vl`) alongside full `--gguf` compatibility. Features `FB=544 B` persistent 4-warp work-stealing MXFP4 MMA (`k_mxfp4_w13_mma`/`w2_mma`), direct-L1 BF16 split-K FP8 dense MMA (`k_f8_mma2`), occupancy-checked split-K `mHC` boundary fusion (`k_hc_fused_r6`), and coalesced 16B-aligned `k_deq_fp4_frag` + `k_fx_fp4`.
+4. **Up-to-`4M` Dynamic YaRN Context (`1M` P2P Default), Native FP4 Lazy CUDA VMM & Tiered NVMe KV Cache:** `0 B`-VRAM on-the-fly FP64 RoPE (`dsv4_rope_sc`), compact `int32` candidate buffers, persistent `.dsv4k` NVMe disk KV cache (`128 GB` default, `--disk-cache`, `--disk-replies-mb`), and a zero-leakage virgin-needle `1M → 4M` integrity harness (`tests/test_dsv4_longctx_4m.py`, verified `13/13 PASS` up to `4.187M` tokens).
+5. **Static Parameterized Multi-`R` Decode Graphs (`MRGraph`) & DSpark Drafter Graphs (`DGraph`):** Reusable parameterized per-card CUDA graphs (`R=1..8`, both greedy and sampled, with immediate stale-generation purge and dynamically sized `max_mrg`), paired with 3-stage `DGraph` and host prompt-lookup N-gram speculative drafting.
+6. **Lossless 15-Bit `INT16 vpmaddwd` AVX2/AVX-512/Scalar CPU Lane & Flat-VM L3 Auto-Detection:** Exact OCP MXFP4 (`e ∈ 0..254`) host decoding with vectorized AVX2 SwiGLU, cache-line-padded sense-reversing barriers, L3-local-first work stealing, persistent pinned per-thread-median L3 knee probing (detects true multi-CCD L3 even on flattened KVM/ESXi VMs), gate/up-first speculative L3 prefetch (`DSV4_EARLYMR=1`), and barrier-wait `W2` pre-touch.
+7. **Dual SM-Posted P2P & Write-Through Host-RAM Collectives with Integrity Rollback:** Automatic `N×N` P2P data-integrity verification (`xcheck_cards`) with clean mid-way rollback to `E->hostx` non-P2P collectives, zero-VRAM double-buffered SM-posted FP32 `hsred` prefill combine (`DSV4_HSRED_PUSH=1`), async non-P2P prefill staging (`+71.7%` non-P2P 4K prefill), and loaded P2P-vs-Host decode ring auto-selection.
+8. **Shared Warp-Bitonic Top-K / 4-GPU Sharded Sampling & Async Python Feed (`QE_ASYNC_FEED=1`):** Register warp-bitonic `topk_fast_kernel` in shared `src/common/kernels/sample.cu` (`~20 µs` on `V/4`), parallel sharded head top-k/argmax gathering `1–3 KB` instead of `0.8–2.3 MB` of logits, GIL-free prompt tokenization (`QE_PROMPT_THREAD=1`), and overlapped single-stream SSE/detokenization.
+9. **2D Key-Split & Multi-GPU Equal-Area Long-Context Prefill Indexer + Live `prefill tok/s` Telemetry:** Eliminates `> 1.5M` context prefill collapse (`14.07×` single-GPU `k_idx_pf`, `5.41×` faster at `2.25M` across 4 GPUs) with lock-free real-time `prefill tok/s` and full KV pool / offload rendering on `:9393`.
+10. **Multi-Rig Portability, Zero-Swap Tiering & Zero-VRAM-Tax Multimodal Vision:** 5-arch (`sm_80;86;89;90;120` + forward PTX) zero-`-lcuda` / zero-`-lnuma` build with runtime CPUID dispatch, pure `SYS_mbind` NUMA striping, Intel P/E isolation (`tp_lane_shared → spin_us=0`), `RLIMIT_MEMLOCK` & `MemAvailable` zero-swap guards (`DSV4_ZERO_SWAP=1`, zero-D2H prefill seeding preventing EPYC `PCI SERR`), opt-in `--engram-ram 1`, and CPU-default / lazy on-demand CUDA DeepSeek Vision (`QE_VISION_ONDEMAND=1`, `0 MiB` permanent VRAM tax).
+
+## Quick Start — DeepSeek-V4.1-Flash (Native Lossless `--ckpt`)
+
+> *Quick Start currently covers **DeepSeek-V4.1-Flash-1214**; sister model ports are being promoted sequentially onto this fork.*
+
+### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`)
+
+Native `deepseek-ai/DeepSeek-V4.1-Flash-1214` is **476 GB** on disk (`268.95 GiB` MXFP4 routed experts + `183.11 GiB` native FP8 Engram weights + `5.72 GiB` Engram FP8 scales + `~11 GiB` dense/attention/head/vision/DSpark weights).
+
+| Engram Mode | Flag | Minimum Host RAM | Recommended Host RAM (Zero-Swap) | Storage & Behavior |
+| :--- | :--- | :---: | :---: | :--- |
+| **Engram on NVMe (Default)** | `--engram-ram 0` | **`256 GiB`** | **`320–384 GiB`** | Fast NVMe required (`O_DIRECT` + `io_uring`, `5.72 GiB` FP8 scales preloaded in RAM). `256 GiB` runs in swap-tier mode (`~201 GiB` cold experts); `320–384 GiB` keeps all `268.95 GiB` MXFP4 host copies + `~17 GiB` hot-row `EgRowCache` in RAM (`0 B` swap, zero D2H traffic). |
+| **Engram in Host RAM (Opt-In)** | `--engram-ram 1` | **`448–512 GiB`** | **`512–768 GiB`** | Preloads the full **`183.11 GiB`** FP8 Engram tables into host RAM (`0` NVMe IOPS during inference), enforced behind a strict **`24 GiB` `MemAvailable` guard** (auto-falls back to NVMe + `EgRowCache` with `0 B` swap if RAM is insufficient). |
+
+- **GPUs:** 4× 24 GB NVIDIA GPUs (96 GB VRAM total; also supports 2–3 GPUs with more CPU offload). PCIe P2P recommended; non-P2P automatically falls back to write-through host-memory collectives.
+- **CPU & OS:** Linux x86-64 (AVX2 minimum; AVX-512 supported; scalar fallback included), NVIDIA driver supporting CUDA 13.1+, and Docker with `--security-opt seccomp=unconfined --ulimit memlock=-1 --init` (required for `io_uring` and pinned host arenas).
+
+### 1. Download Native Weights
+
+```bash
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --local-dir /path/to/models/DeepSeek-V4.1-Flash-1214
+```
+
+### 2. Build from Source (or Docker Image)
+
+```bash
+# Multi-arch build (default: Ampere sm_80/86, Ada sm_89, Hopper sm_90, Blackwell sm_120 + PTX)
+cmake -S . -B build_dsv4 -DCMAKE_BUILD_TYPE=Release \
+  -DQE_DSV4_CUDA_ARCHS="80;86;89;90;120"
+cmake --build build_dsv4 --target qdsv4 dsv4_run qe_hwprobe -j"$(nproc)"
+
+# Optional: compile out all X-Ray telemetry hooks (0 B footprint)
+cmake -S . -B build_dsv4 -DCMAKE_BUILD_TYPE=Release -DQE_DSV4_XRAY_BUILD=OFF \
+  -DQE_DSV4_CUDA_ARCHS="80;86;89;90;120"
+cmake --build build_dsv4 --target qdsv4 dsv4_run qe_hwprobe -j"$(nproc)"
+```
+
+Or build the Docker image directly:
+
+```bash
+docker build -t qengine-hpc .                       # full multi-arch (80;86;89;90;120 + PTX for DSV4)
+docker build -t qengine-hpc --build-arg CUDA_ARCHS=86 --build-arg DSV4_CUDA_ARCHS=86 .  # faster RTX 3090-only build
+```
+
+### 3. Run the OpenAI + Metrics Server
+
+```bash
+# Example: 4x 24 GB GPUs, 2M context (dynamic YaRN), 128 GB NVMe KV disk cache, Engram on NVMe (default)
+# Add --engram-ram 1 on >= 512 GiB RAM hosts to pin full FP8 Engram tables in RAM (0 NVMe IOPS).
+docker run -d --name qengine-dsv4 --restart unless-stopped \
+  --gpus all --ipc=host --security-opt seccomp=unconfined --ulimit memlock=-1 --init \
+  -p 8080:8080 -p 9393:9393 \
+  -v /path/to/models:/models:ro \
+  -v /path/to/qengine-cache:/cache \
+  qengine-hpc \
+  python3 server/app.py \
+    --host 0.0.0.0 --port 8080 --metrics-host 0.0.0.0 --metrics-port 9393 \
+    --devices 0,1,2,3 \
+    --model /models/DeepSeek-V4.1-Flash-1214 \
+    --cache-dir /cache \
+    --disk-cache /cache/kv_disk --disk-cache-gb 128 --disk-replies-mb 64 \
+    --max-ctx 2M --engram-ram 0 \
+    --vision 1 --vision-device cpu
+```
+
+- **First boot:** Runs Level 1 Hardware Profile (`~3.5 s`) + Level 2 Model Wisdom (`~0.4 s`) automatically and caches both under `/cache/perf_tuner/`; every subsequent boot reloads in **`< 1 ms`**. Pass `--recalibrate` (`--recalibrate-hw` / `--recalibrate-model`) to force re-tuning at any time.
+- **Endpoints:** OpenAI API at `http://localhost:8080/v1` (`/health`), live metrics & web dashboard at `http://localhost:9393/` (`/metrics`, `/api/stats`).
+
+---
+
 # QEngine
 
 ![QEngine: local AI on RTX 3000, 4000 and 5000 series cards](docs/img/qengine.jpg)

@@ -9,6 +9,7 @@
 //   7. Intel Core i9-14900K (8P/16T + 16E -> OS on E-cores, enq on P-SMT, lane on 8P)
 //   8. Live host topology + probe_l3_mb() sanity check
 
+#undef NDEBUG
 #include <cassert>
 #include <cstdio>
 #include <set>

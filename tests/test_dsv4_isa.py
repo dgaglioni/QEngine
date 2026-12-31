@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Portable ISA Audit Gate for DSV4 host baseline objects & binaries.
 
-Verifies (per /opt/standards/generalization/generalizations.md §1):
+Verifies (QEngine multi-rig portability standard):
 - Baseline host objects (tier_lane.cpp.o, capi.cpp.o, main.cpp.o, dsv4_topo_unit) contain ZERO
   AVX / AVX2 / AVX-512 / FMA / F16C instructions outside explicitly target-attributed AVX2/AVX-512 functions.
 - Multi-arch GPU SASS+PTX check via cuobjdump when available.

@@ -2,6 +2,7 @@
 // Tests cache-line-isolated wdone_[64] barriers, bitmask-gated same-L3 work stealing,
 // nt=1/8/24/27 bit-exactness, steal=0 vs steal=1 bit-exactness, AVX2 vs scalar parity,
 // and real CpuLane throughput & barrier-wait profiling across nt=24 vs nt=27!
+#undef NDEBUG
 #include <algorithm>
 #include <cassert>
 #include <chrono>

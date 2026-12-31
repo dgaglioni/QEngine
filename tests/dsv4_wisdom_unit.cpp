@@ -2,6 +2,7 @@
 // Validates JSON round-trip, WisdomKey cascade diffs, and complete parameter derivation across 9 diverse rig archetypes!
 #include "../src/models/dsv4/dsv4_wisdom.h"
 
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <cstdio>

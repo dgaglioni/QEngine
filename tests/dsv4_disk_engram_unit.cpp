@@ -1,4 +1,5 @@
 // Synthetic CPU unit tests for Phase P2-3.1 (dsv4_disk::DiskCache) and P2-3.2 (dsv4::EgWeightRam).
+#undef NDEBUG
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>

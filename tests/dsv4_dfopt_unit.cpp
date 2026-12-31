@@ -9,6 +9,7 @@
 namespace dsv4 {
 static constexpr int NL = 40;
 static constexpr int MAXR = 8;
+static constexpr int TOPK = 6;
 }
 #include "src/models/dsv4/xray_dsv4.h"
 

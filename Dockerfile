@@ -19,6 +19,7 @@ FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS build
 # 86 = RTX 3000 series (tuned on the 3090), 89 = RTX 4000 series (not tested by us, not tuned), 120 = RTX 5000 series
 # (community-tested, not tuned). A source build without -DCMAKE_CUDA_ARCHITECTURES builds for the GPUs of its machine, plus sm_86.
 ARG CUDA_ARCHS="86;89;120"
+ARG DSV4_CUDA_ARCHS="80;86;89;90;120"
 ARG CPU_TUNE=generic
 # the build's git hash for the start-up log (the build context has no .git): --build-arg REVISION=$(git rev-parse HEAD)
 ARG REVISION=unknown
@@ -56,6 +57,7 @@ COPY src ./src
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     ccache -z \
     && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
+      "-DQE_DSV4_CUDA_ARCHS=${DSV4_CUDA_ARCHS}" \
       "-DQE_CPU_TUNE=${CPU_TUNE}" \
       "-DQE_GIT_HASH=${REVISION}" -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
     && T="qengine qflash flash_run qflash_q35" \
@@ -75,14 +77,14 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/hy4out \
          && cp /src/build_hy4/libqhy4.so /src/build_hy4/hy4_run /src/hy4out/; \
        fi \
     && ccache -s
-# DeepSeek-V4.1-Flash engine (libqdsv4.so, distro GCC 13, sm_86 code whatever CUDA_ARCHS says): built when the source
-# tree has it; the library lands in /src/dsv4out (empty otherwise) so the runtime stage can copy the directory either
-# way. Trees with src/models/dsv4/CMakeLists.txt: the CMake target qdsv4 in the build dir above (its own flags);
+# DeepSeek-V4.1-Flash engine (libqdsv4.so + qe_hwprobe, multi-arch CUDA_ARCHS + PTX): built when the source
+# tree has it; the binaries land in /src/dsv4out (empty otherwise) so the runtime stage can copy the directory either
+# way. Trees with src/models/dsv4/CMakeLists.txt: the CMake targets qdsv4 & qe_hwprobe in the build dir above;
 # older trees: their build.sh
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/dsv4out \
     && B=src/models/dsv4/build.sh && if [ ! -f $B ]; then B=src/dsv4/build.sh; fi \
     && if [ -f src/models/dsv4/CMakeLists.txt ]; then \
-         cmake --build build --target qdsv4 && cp /src/build/libqdsv4.so /src/dsv4out/; \
+         cmake --build build --target qdsv4 qe_hwprobe && cp /src/build/libqdsv4.so /src/build/qe_hwprobe /src/dsv4out/; \
        elif [ -f $B ]; then \
          PATH=/opt/ccache/bin:$PATH CU=/usr/local/cuda CXX=g++ OUT=/src/build_dsv4 bash $B \
          && cp /src/build_dsv4/libqdsv4.so /src/dsv4out/; \

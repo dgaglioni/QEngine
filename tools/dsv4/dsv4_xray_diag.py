@@ -65,9 +65,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_REPO_CANDIDATES = [
     Path(os.environ["QENGINE_DIR"]) if os.environ.get("QENGINE_DIR") else None,
     SCRIPT_DIR.parents[1] if len(SCRIPT_DIR.parents) >= 2 and (SCRIPT_DIR.parents[1] / "src" / "models" / "dsv4").is_dir() else None,
+    Path.cwd(),
     Path("/src"),
     Path("/app"),
-    Path("/opt/qengine_dsv4.1_1214"),
     Path("/opt/qengine"),
 ]
 
@@ -105,7 +105,7 @@ def discover_lib_and_profile(qengine_arg: str, lib_arg: str, profile_arg: str, c
             if lib_path is not None:
                 break
     if lib_path is None:
-        lib_path = (roots[0] if roots else Path("/opt/qengine_dsv4.1_1214")) / "build_dsv4" / "libqdsv4.so"
+        lib_path = (roots[0] if roots else Path.cwd()) / "build_dsv4" / "libqdsv4.so"
 
     prof_path: Optional[Path] = Path(profile_arg) if profile_arg else None
     if prof_path is None:

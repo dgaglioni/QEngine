@@ -138,7 +138,8 @@ __global__ void __launch_bounds__(384) k_route_pub(const float* logits, const fl
                                                    float* xq_h, int* counter, volatile int* flag, int seq,
                                                    const int* slot, float margin, const int* dslot, float dropw,
                                                    int x16 = 0, const int* early = nullptr, int* edls = nullptr,
-                                                   volatile int* edec = nullptr) {
+                                                   volatile int* edec = nullptr, const int* p_seq = nullptr,
+                                                   const bf16* xqs = nullptr) {
     __shared__ float s_cv[NE], s_sv[NE];
     __shared__ unsigned long long s_w[12 * TOPK], s_top[TOPK], s_res[TOPK];
     if ((int)blockIdx.x < n) {
@@ -195,6 +196,19 @@ __global__ void __launch_bounds__(384) k_route_pub(const float* logits, const fl
                 if (w_h) ((volatile float*)w_h)[i * TOPK + k] = wk[k];
             }
         }
+    } else if (xqs && x16 && !xq_d && xq_h) {
+        // Wave 4G: c.d_xqs already holds bit-exact FP8-rounded BF16 from k_hc_fused(_r4) -> direct 16 B PCIe copy
+        // (skips FP32 c.x reads, q_fp8 math, dead xq_d writes, and cuts 4-5 __threadfence_system() per layer!).
+        const int nqb = (int)gridDim.x - n;
+        const size_t n4 = (size_t)n * (D / 8);
+        const uint4* src4 = reinterpret_cast<const uint4*>(xqs);
+        uint4* dst4 = reinterpret_cast<uint4*>(xq_h);
+        const size_t stride4 = (size_t)nqb * 384;
+        for (size_t i = (size_t)((int)blockIdx.x - n) * 384 + threadIdx.x; i < n4; i += stride4) {
+            const uint4 v = src4[i];
+            asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                         ::"l"(dst4 + i), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+        }
     } else {
         // [dsv4-dec2-rpq] the q_fp8 blocks loop over the 32-value groups (grid-stride over the q blocks): fewer blocks,
         // so fewer system fences below (86 of them cost 10 us quiet, ~54 us while the CPU streams DRAM)
@@ -206,14 +220,25 @@ __global__ void __launch_bounds__(384) k_route_pub(const float* logits, const fl
             float sc = pow2ceil_f(am * (1.f / 448.f));
             float y = e4m3_rne(fminf(fmaxf(v / sc, -448.f), 448.f)) * sc;
             xq_d[(size_t)r * D + b * 32 + lane] = y;
-            if (xq_h) {   // R20 [dsv4-r20-xh16]: x16 = bf16 to the host (exact for e4m3 x 2^k), half the mapped bytes
-                if (x16) ((volatile unsigned short*)xq_h)[(size_t)r * D + b * 32 + lane] = (unsigned short)(__float_as_uint(y) >> 16);
-                else ((volatile float*)xq_h)[(size_t)r * D + b * 32 + lane] = y;
+            if (xq_h) {   // R20 [dsv4-r20-xh16] + Wave 4A: vectorized 16-byte coalesced PCIe stores (8x fewer PCIe writes!)
+                if (x16) {
+                    const uint32_t h0 = __float_as_uint(y) >> 16;
+                    const uint32_t h1 = __shfl_down_sync(0xffffffffu, h0, 1);
+                    const uint32_t p0 = (h0 & 0xFFFFu) | (h1 << 16);
+                    const uint32_t p1 = __shfl_down_sync(0xffffffffu, p0, 2);
+                    const uint32_t p2 = __shfl_down_sync(0xffffffffu, p0, 4);
+                    const uint32_t p3 = __shfl_down_sync(0xffffffffu, p0, 6);
+                    if ((lane & 7) == 0) {
+                        uint4* dst4 = reinterpret_cast<uint4*>(reinterpret_cast<uint16_t*>(xq_h) + (size_t)r * D + b * 32 + lane);
+                        asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(dst4), "r"(p0), "r"(p1), "r"(p2), "r"(p3) : "memory");
+                    }
+                } else ((volatile float*)xq_h)[(size_t)r * D + b * 32 + lane] = y;
             }
         }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
+        const int sq = p_seq ? *p_seq : seq;
         __threadfence_system();
         if (atomicAdd(counter, 1) == (int)gridDim.x - 1) {
             *counter = 0;
@@ -221,16 +246,16 @@ __global__ void __launch_bounds__(384) k_route_pub(const float* logits, const fl
                 // table, read by the MoE kernels after this one in stream order); the decision goes to the host with the flag
                 const volatile int* ev = early;
                 int took = 0;
-                if (ev[2] == seq) {
+                if (ev[2] == sq) {
                     __threadfence();
                     edls[ev[0]] = ev[1];
                     took = 1;
                 }
                 edec[1] = took;
-                edec[0] = seq;
+                edec[0] = sq;
+                __threadfence_system();
             }
-            __threadfence_system();
-            *flag = seq;
+            *flag = sq;
             __threadfence_system();
         }
     }
@@ -239,8 +264,10 @@ __global__ void __launch_bounds__(384) k_route_pub(const float* logits, const fl
 // [dsv4-dec2-rpq]: at most RPQ_B q_fp8 blocks (DSV4_NORPQ=1: one per 12 groups, as before; same values either way)
 constexpr int RPQ_B = 6;
 static const bool g_rpq_off = getenv("DSV4_NORPQ") != nullptr;
-inline unsigned route_pub_grid(int n, bool xq) {
+inline unsigned route_pub_grid(int n, bool xq, bool fast_xqs = false) {
+    if (!xq) return (unsigned)n;
+    if (fast_xqs && !g_rpq_off) return (unsigned)(n + (n <= 2 ? 1 : 2));
     const int qb = (n * (D / 32) + 11) / 12;
-    return (unsigned)(n + (xq ? (g_rpq_off ? qb : std::min(qb, RPQ_B)) : 0));
+    return (unsigned)(n + (g_rpq_off ? qb : std::min(qb, RPQ_B)));
 }
 

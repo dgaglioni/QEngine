@@ -49,10 +49,28 @@
                     have_share = true;
                 }
             }
+            bool have_prob = have_share;
             if (!have_share) {
-                logf_("warning: no %s/usage.json: expert placement balanced by rank (tools/dsv4/dsv4_usage.py writes it)\n", o.packed.c_str());
-                for (int l = 0; l < NL; l++)
-                    for (int e = 0; e < NE; e++) share[l][e] = 1.f / (50.f + (float)E->L[l].rank[e]);
+                bool used_prof = false;
+                if ((int)E->use_cnt.size() == NL) {
+                    for (int l = 0; l < NL; l++) {
+                        double sl = 0.0;
+                        if ((int)E->use_cnt[l].size() == NE)
+                            for (int e = 0; e < NE; e++) sl += std::max(0.0, E->use_cnt[l][e]);
+                        if (sl > 0.0) {
+                            used_prof = true;
+                            for (int e = 0; e < NE; e++) share[l][e] = (float)(std::max(0.0, E->use_cnt[l][e]) / sl);
+                        } else {
+                            for (int e = 0; e < NE; e++) share[l][e] = 1.f / (50.f + (float)E->L[l].rank[e]);
+                        }
+                    }
+                }
+                have_prob = used_prof;
+                if (!used_prof) {
+                    logf_("warning: no %s/usage.json: expert placement balanced by rank (tools/dsv4/dsv4_usage.py writes it)\n", o.packed.c_str());
+                    for (int l = 0; l < NL; l++)
+                        for (int e = 0; e < NE; e++) share[l][e] = 1.f / (50.f + (float)E->L[l].rank[e]);
+                }
             }
             std::vector<int> cap(NC);
             for (int k = 0; k < NC; k++) {
@@ -70,8 +88,27 @@
                     cand.push_back({E->L[l].rank[e], l * NE + e});
                     must += E->L[l].hfmt[e] < 0;
                 }
-            std::sort(cand.begin(), cand.end());
             int nsum = std::accumulate(cap.begin(), cap.end(), 0);
+            static const bool use_globslots = getenv("DSV4_GLOBSLOTS") && atoi(getenv("DSV4_GLOBSLOTS")) != 0;
+            if (have_prob && use_globslots) {
+                // Wave 4I: Global traffic-probability VRAM slot allocation (with 1.35x L00 weight since L00 has no
+                // early L3 prefetch -> 99.9 vs 145 GB/s cold cost), guaranteeing >= min_l dynamic pool slots per layer!
+                const int min_l = std::min(32, nsum / (NL * 2));
+                std::sort(cand.begin(), cand.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                    const int la = a.second / NE, ea = a.second % NE;
+                    const int lb = b.second / NE, eb = b.second % NE;
+                    const bool ma = E->L[la].hfmt[ea] < 0, mb = E->L[lb].hfmt[eb] < 0;
+                    if (ma != mb) return ma;
+                    const bool fa = a.first < min_l, fb = b.first < min_l;
+                    if (fa != fb) return fa;
+                    const float wa = share[la][ea] * (la == 0 ? 1.35f : (la == 1 ? 1.15f : 1.0f));
+                    const float wb = share[lb][eb] * (lb == 0 ? 1.35f : (lb == 1 ? 1.15f : 1.0f));
+                    if (wa != wb) return wa > wb;
+                    return a < b;
+                });
+            } else {
+                std::sort(cand.begin(), cand.end());
+            }
             int ns = std::min<int>(nsum, (int)cand.size());
             std::vector<int> pin_card(NL * NE, -1);   // R11: card of each resident expert from --placement-in
             if (!o.placement_in.empty()) {   // review M3: the exact resident set of an earlier run
@@ -112,7 +149,13 @@
                 logf_("WARNING: only %d slots for %d experts without a host copy: %d of them will run from host RAM\n", nsum,
                       must, must - nsum);
             std::vector<std::vector<float>> load(NL, std::vector<float>(NC, 0.f));
-            for (int l = 0; l < NL; l++) load[l][E->L[l].card] = 1.88f / TOPK;   // shared expert (35 MB FP8) on the owner
+            // Wave 4G: shared expert is 1.88x one routed expert ONCE per pass (independent of R), whereas DSpark R=2..6
+            // verify hits ~10-16 unique experts/layer. Starting owner at 1.88/TOPK (0.313) starved owner to 0 hot experts!
+            // 1.88/14 (0.134) gives owner ~10% of routed load (zero X4/X5 P2P) and balances all cards for R=2..6.
+            const float sh_load = getenv("DSV4_OWNER_SH_LOAD")
+                                      ? std::max(0.f, strtof(getenv("DSV4_OWNER_SH_LOAD"), nullptr))
+                                      : (1.88f / 14.0f);
+            for (int l = 0; l < NL; l++) load[l][E->L[l].card] = sh_load;
             // P1-2.3 DSV4_PCIE_BAL=1 (default ON): only engage on genuine hardware link asymmetry (max/min >= 1.80x,
             // e.g. x16 + x4 or Gen4 + Gen3; avoids starving shared-NBIO Gen4 x16 cards or double-stacking per Pitfall #3).
             std::vector<float> pcie_scale(NC, 1.0f);
@@ -780,7 +823,7 @@
                         W.dpool.push_back(W.h_slot[e]);
                         W.dyn_e.push_back(e);
                         W.inpool[e] = 1;
-                        W.score[e] = 3.f;   // review r4 M3: the converter's hot set is not churned at the start
+                        W.score[e] = 3.f;   // review r4 M3: protects profile hot set from early DDR4-stealing churn
                         if (!W.score_fast.empty()) W.score_fast[e] = 3.f;
                         np[gs_card(W.h_slot[e])]++;
                     }

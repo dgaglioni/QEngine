@@ -27,7 +27,9 @@ constexpr int MX_FB = 544;
 constexpr int MX_PLAN_P = MAXR * TOPK;  // 48
 
 struct Mxfp4Plan {
-    int nu, pad[3];
+    int nu;
+    unsigned int ctr13, ctr2;
+    int pad;
     int slot[MX_PLAN_P];         // local VRAM slot of unique resident expert u (-1 past nu)
     int8_t up[MX_PLAN_P][MAXR];  // pair index (r * TOPK + k) of token row r routed to u, or -1
 };
@@ -221,13 +223,15 @@ __global__ void __launch_bounds__(256) k_mxfp4_plan(const int* __restrict__ ids,
     for (int i = tid; i <= NE; i += 256) first[i] = MX_PLAN_P;
     for (int i = tid; i < MX_PLAN_P * (MAXR / 4); i += 256)
         reinterpret_cast<int*>(&P->up[0][0])[i] = -1;
-    // Convert xq -> xb in parallel with shared init
-    for (int i = tid; i < n4; i += 256) {
-        const float4 v = reinterpret_cast<const float4*>(xq)[i];
-        const bf162 a = __floats2bfloat162_rn(v.x, v.y);
-        const bf162 b = __floats2bfloat162_rn(v.z, v.w);
-        reinterpret_cast<uint2*>(xb)[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&a),
-                                                     *reinterpret_cast<const uint32_t*>(&b));
+    // Convert xq -> xb in parallel with shared init (Wave 4F: skip when xq == nullptr because xb is already BF16!)
+    if (xq && xb) {
+        for (int i = tid; i < n4; i += 256) {
+            const float4 v = reinterpret_cast<const float4*>(xq)[i];
+            const bf162 a = __floats2bfloat162_rn(v.x, v.y);
+            const bf162 b = __floats2bfloat162_rn(v.z, v.w);
+            reinterpret_cast<uint2*>(xb)[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&a),
+                                                         *reinterpret_cast<const uint32_t*>(&b));
+        }
     }
     int ex = NE, sl = -1;
     if (tid < n) {
@@ -253,80 +257,102 @@ __global__ void __launch_bounds__(256) k_mxfp4_plan(const int* __restrict__ ids,
             nu += __popc(b);
         }
         for (int u = nu + tid; u < MX_PLAN_P; u += 32) P->slot[u] = -1;
-        if (tid == 0) P->nu = nu;
+        if (tid == 0) {
+            P->nu = nu;
+            P->ctr13 = 0u;
+            P->ctr2 = 0u;
+        }
     }
     __syncthreads();
     if (sl >= 0) P->up[su[first[ex]]][tid / TOPK] = (int8_t)tid;
 }
 
-// Phase 1: Gate + Up (w1 & w3) for all R <= 8 rows in ONE pass per unique resident expert!
-// Grid: dim3(2 * (INTER / 16), R * TOPK), block: 128 (4 warps split D/64 = 80 chunks -> 20 chunks/warp in 5x4 batches).
-// Writes gu[(size_t)p * 2 * INTER + row] (exact drop-in for k_moe_gemv5(..., 0, ...)).
-__global__ void __launch_bounds__(128) k_mxfp4_w13_mma(const Mxfp4Plan* __restrict__ P,
-                                                       const bf16* __restrict__ xb,
-                                                       const uint8_t* __restrict__ slots,
-                                                       size_t xbytes, int R, float* __restrict__ gu) {
-    const int u = blockIdx.y, slot = P->slot[u];
-    if (slot < 0) return;
+// Phase 1: 4-Warp High-Occupancy Work-Stealing Gate + Up (w1 & w3) for all R <= 8 rows in ONE pass per unique resident expert!
+// Block: 128 (4 warps split D/64 = 80 chunks -> 20 chunks/warp in 5x4 exact batches; max 8 CTAs/SM occupancy on Ampere!).
+// Grid: bounded persistent grid (<= 8 * SM_count) with atomic tile work-stealing -> ZERO empty-CTA launch bloat AND ZERO
+// modulo tail-wave imbalance for ANY nu (1..36)!
+__global__ void __launch_bounds__(128, 4) k_mxfp4_w13_mma(Mxfp4Plan* __restrict__ P,
+                                                          const bf16* __restrict__ xb,
+                                                          const uint8_t* __restrict__ slots,
+                                                          size_t xbytes, int R, float* __restrict__ gu) {
+    const int nu = P->nu;
+    if (nu <= 0) return;
     constexpr size_t MB = (size_t)INTER * (D / 2 + D / 32);
-    constexpr int NT = INTER / 16;  // 144
-    constexpr int NCK = D / 64;     // 80
-    const int bx = blockIdx.x;
-    const int mat = bx >= NT ? 1 : 0;
-    const int t = mat ? (bx - NT) : bx;
+    constexpr int NT = INTER / 16;   // 144
+    constexpr int N2 = 2 * NT;       // 288
+    constexpr int NCK = D / 64;      // 80 (20 chunks/warp x 4 warps = 80 exact)
+    const int total = nu * N2;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
-    const uint8_t* tb = slots + (size_t)slot * xbytes + (size_t)mat * MB + (size_t)t * NCK * MX_FB;
     const bool ok = g < R;
     const bf16* xg = xb + (size_t)(ok ? g : 0) * D + 2 * tq;
-    float c[4] = {0.f, 0.f, 0.f, 0.f};
-    // 5 batches of 4 chunks per warp (20 chunks/warp x 4 warps = 80 chunks = D=5120) -> zero register spills!
+    __shared__ float red[4][32][4];
+    __shared__ int s_idx;
+    while (true) {
+        if (threadIdx.x == 0) s_idx = (int)atomicAdd(&P->ctr13, 1u);
+        __syncthreads();
+        const int idx = s_idx;
+        if (idx >= total) return;
+        const int u = idx / N2;
+        const int bx = idx - u * N2;
+        const int slot = P->slot[u];
+        if (slot < 0) continue;
+        const int mat = bx >= NT ? 1 : 0;
+        const int t = mat ? (bx - NT) : bx;
+        const uint8_t* tb = slots + (size_t)slot * xbytes + (size_t)mat * MB + (size_t)t * NCK * MX_FB;
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int b0 = 0; b0 < NCK; b0 += 16) {
-        uint4 wv[4];
-        uint32_t sw[4];
+        for (int b0 = 0; b0 < NCK; b0 += 16) {
+            uint4 wv[4];
+            uint32_t sw[4];
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            const uint8_t* bp = tb + (size_t)(b0 + warp + 4 * i) * MX_FB;
-            wv[i] = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
-            sw[i] = __ldg(reinterpret_cast<const uint32_t*>(bp + 512) + g);
+            for (int i = 0; i < 4; i++) {
+                const uint8_t* bp = tb + (size_t)(b0 + warp + 4 * i) * MX_FB;
+                wv[i] = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
+                sw[i] = __ldg(reinterpret_cast<const uint32_t*>(bp + 512) + g);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                mx_chunk_mma(c, wv[i], sw[i], xg + (b0 + warp + 4 * i) * 64, ok);
         }
 #pragma unroll
-        for (int i = 0; i < 4; i++)
-            mx_chunk_mma(c, wv[i], sw[i], xg + (b0 + warp + 4 * i) * 64, ok);
-    }
-    __shared__ float red[4][32][4];
+        for (int q = 0; q < 4; q++) red[warp][lane][q] = c[q];
+        __syncthreads();
+        if (warp == 0) {
+            const int row_base = mat * INTER + t * 16;
 #pragma unroll
-    for (int q = 0; q < 4; q++) red[warp][lane][q] = c[q];
-    __syncthreads();
-    if (warp) return;
-    const int row_base = mat * INTER + t * 16;
-#pragma unroll
-    for (int q = 0; q < 4; q++) {
-        const int r = 2 * tq + (q & 1);
-        if (r >= R) continue;
-        const int p = P->up[u][r];
-        if (p < 0) continue;
-        const int row = row_base + g + (q >> 1) * 8;
-        gu[(size_t)p * 2 * INTER + row] = (red[0][lane][q] + red[1][lane][q]) + (red[2][lane][q] + red[3][lane][q]);
+            for (int q = 0; q < 4; q++) {
+                const int r = 2 * tq + (q & 1);
+                if (r >= R) continue;
+                const int p = P->up[u][r];
+                if (p < 0) continue;
+                const int row = row_base + g + (q >> 1) * 8;
+                gu[(size_t)p * 2 * INTER + row] = (red[0][lane][q] + red[1][lane][q]) + (red[2][lane][q] + red[3][lane][q]);
+            }
+        }
+        __syncthreads();
     }
 }
 
-// Fused GLU + FP8-round + BF16 write into hb (resident) OR zero-fill yx (non-resident) in ONE launch!
-// Replaces k_moe_glu_q (FP32 write) + k_mxfp4_h2b_and_zero (FP32 read -> BF16 write + zero yx): bit-exact!
-// Grid: dim3(D / 256, R * TOPK) = dim3(20, R * TOPK), block: 256 (8 warps/block).
+// Fused GLU + FP8-round + BF16 write into hb (resident) OR optional zero-fill yx (non-resident) in ONE launch!
+// When ZERO_YX=false (DSV4_X5_ROW=1), grid is dim3(INTER / 256, R * TOPK) -> 2.2x smaller grid and 0 wasted yx writes!
+template <bool ZERO_YX = true>
 __global__ void __launch_bounds__(256) k_mxfp4_glu_q_hb(const float* __restrict__ gu,
                                                         const float* __restrict__ w,
                                                         const int* __restrict__ ids,
                                                         const int* __restrict__ ls,
                                                         int R,
                                                         bf16* __restrict__ hb,
-                                                        float* __restrict__ yx) {
+                                                        float* __restrict__ yx,
+                                                        Mxfp4Plan* __restrict__ P = nullptr) {
+    if (P && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) P->ctr2 = 0u;
     const int rk = blockIdx.y;
     const int ex = ids[rk];
     const int sl = (ex >= 0 && ex < NE) ? ls[ex] : -1;
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (sl < 0) {
-        if (c < D) yx[(size_t)rk * D + c] = 0.f;
+        if constexpr (ZERO_YX) {
+            if (c < D) yx[(size_t)rk * D + c] = 0.f;
+        }
         return;
     }
     if (c >= INTER) return;
@@ -344,7 +370,9 @@ __global__ void __launch_bounds__(256) k_mxfp4_h2b_and_zero(const float* __restr
                                                             const int* __restrict__ ids,
                                                             const int* __restrict__ ls,
                                                             int R, bf16* __restrict__ hb,
-                                                            float* __restrict__ yx) {
+                                                            float* __restrict__ yx,
+                                                            Mxfp4Plan* __restrict__ P = nullptr) {
+    if (P && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) P->ctr2 = 0u;
     const int p = blockIdx.y;
     const int ex = ids[p];
     const int sl = (ex >= 0 && ex < NE) ? ls[ex] : -1;
@@ -364,58 +392,70 @@ __global__ void __launch_bounds__(256) k_mxfp4_h2b_and_zero(const float* __restr
     }
 }
 
-// Phase 2: Down (w2) for all R <= 8 rows in ONE pass per unique resident expert!
-// Grid: dim3(D / 16, R * TOPK), block: 128 (4 warps split INTER/64 = 36 chunks -> 9 chunks/warp).
-// Writes d_yx[(size_t)p * D + row] (exact drop-in for k_moe_gemv5(..., 1, ...)).
-__global__ void __launch_bounds__(128) k_mxfp4_w2_mma(const Mxfp4Plan* __restrict__ P,
-                                                      const bf16* __restrict__ hb,
-                                                      const uint8_t* __restrict__ slots,
-                                                      size_t xbytes, int R, float* __restrict__ yx) {
-    const int u = blockIdx.y, slot = P->slot[u];
-    if (slot < 0) return;
+// Phase 2: 4-Warp High-Occupancy Work-Stealing Down (w2) for all R <= 8 rows in ONE pass per unique resident expert!
+// Block: 128 (4 warps split INTER/64 = 36 chunks -> 9 chunks/warp = 2x4 + 1 exact!).
+// Grid: bounded persistent grid (<= 8 * SM_count) with atomic tile work-stealing -> ZERO empty CTAs & ZERO tail imbalance!
+__global__ void __launch_bounds__(128, 4) k_mxfp4_w2_mma(Mxfp4Plan* __restrict__ P,
+                                                         const bf16* __restrict__ hb,
+                                                         const uint8_t* __restrict__ slots,
+                                                         size_t xbytes, int R, float* __restrict__ yx) {
+    const int nu = P->nu;
+    if (nu <= 0) return;
     constexpr size_t W2_OFF = 2ull * (size_t)INTER * (D / 2 + D / 32);  // 12,533,760 B
-    constexpr int NCK = INTER / 64;  // 36 (9 chunks per warp!)
-    const int t = blockIdx.x;
+    constexpr int NT = D / 16;        // 320
+    constexpr int NCK = INTER / 64;   // 36 (9 chunks/warp x 4 warps = 36 exact)
+    const int total = nu * NT;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
-    const uint8_t* tb = slots + (size_t)slot * xbytes + W2_OFF + (size_t)t * NCK * MX_FB;
-    const int pg = g < R ? P->up[u][g] : -1;
-    const bf16* ag = hb + (size_t)(pg >= 0 ? pg : 0) * INTER + 2 * tq;
-    float c[4] = {0.f, 0.f, 0.f, 0.f};
-    // 2 batches of 4 chunks + 1 trailing chunk = 9 chunks/warp x 4 warps = 36 chunks = INTER=2304
+    __shared__ float red[4][32][4];
+    __shared__ int s_idx;
+    while (true) {
+        if (threadIdx.x == 0) s_idx = (int)atomicAdd(&P->ctr2, 1u);
+        __syncthreads();
+        const int idx = s_idx;
+        if (idx >= total) return;
+        const int u = idx / NT;
+        const int t = idx - u * NT;
+        const int slot = P->slot[u];
+        if (slot < 0) continue;
+        const uint8_t* tb = slots + (size_t)slot * xbytes + W2_OFF + (size_t)t * NCK * MX_FB;
+        const int pg = g < R ? P->up[u][g] : -1;
+        const bf16* ag = hb + (size_t)(pg >= 0 ? pg : 0) * INTER + 2 * tq;
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int b0 = 0; b0 < 32; b0 += 16) {
-        uint4 wv[4];
-        uint32_t sw[4];
+        for (int b0 = 0; b0 < 32; b0 += 16) {
+            uint4 wv[4];
+            uint32_t sw[4];
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            const uint8_t* bp = tb + (size_t)(b0 + warp + 4 * i) * MX_FB;
-            wv[i] = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
-            sw[i] = __ldg(reinterpret_cast<const uint32_t*>(bp + 512) + g);
+            for (int i = 0; i < 4; i++) {
+                const uint8_t* bp = tb + (size_t)(b0 + warp + 4 * i) * MX_FB;
+                wv[i] = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
+                sw[i] = __ldg(reinterpret_cast<const uint32_t*>(bp + 512) + g);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                mx_chunk_mma(c, wv[i], sw[i], ag + (b0 + warp + 4 * i) * 64, pg >= 0);
+        }
+        {
+            const int ch = 32 + warp;
+            const uint8_t* bp = tb + (size_t)ch * MX_FB;
+            mx_chunk_mma(c, __ldg(reinterpret_cast<const uint4*>(bp) + lane),
+                         __ldg(reinterpret_cast<const uint32_t*>(bp + 512) + g), ag + ch * 64, pg >= 0);
         }
 #pragma unroll
-        for (int i = 0; i < 4; i++)
-            mx_chunk_mma(c, wv[i], sw[i], ag + (b0 + warp + 4 * i) * 64, pg >= 0);
-    }
-    {
-        const int ch = 32 + warp;
-        const uint8_t* bp = tb + (size_t)ch * MX_FB;
-        uint4 wv = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
-        uint32_t sw = __ldg(reinterpret_cast<const uint32_t*>(bp + 512) + g);
-        mx_chunk_mma(c, wv, sw, ag + ch * 64, pg >= 0);
-    }
-    __shared__ float red[4][32][4];
+        for (int q = 0; q < 4; q++) red[warp][lane][q] = c[q];
+        __syncthreads();
+        if (warp == 0) {
 #pragma unroll
-    for (int q = 0; q < 4; q++) red[warp][lane][q] = c[q];
-    __syncthreads();
-    if (warp) return;
-#pragma unroll
-    for (int q = 0; q < 4; q++) {
-        const int r = 2 * tq + (q & 1);
-        if (r >= R) continue;
-        const int p = P->up[u][r];
-        if (p < 0) continue;
-        const int row = t * 16 + g + (q >> 1) * 8;
-        yx[(size_t)p * D + row] = (red[0][lane][q] + red[1][lane][q]) + (red[2][lane][q] + red[3][lane][q]);
+            for (int q = 0; q < 4; q++) {
+                const int r = 2 * tq + (q & 1);
+                if (r >= R) continue;
+                const int p = P->up[u][r];
+                if (p < 0) continue;
+                const int row = t * 16 + g + (q >> 1) * 8;
+                yx[(size_t)p * D + row] = (red[0][lane][q] + red[1][lane][q]) + (red[2][lane][q] + red[3][lane][q]);
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -685,26 +725,45 @@ inline void mxfp4_from_frag_launch(const uint8_t* src, uint8_t* dst, cudaStream_
     k_mxfp4_exp_from_frag<<<grid, 256, 0, st>>>(src, dst);
 }
 
-inline void mxfp4_decode_w13(const Mxfp4Plan* d_plan, const int* ids, const int* ls,
+inline int mxfp4_persist_blocks() {
+    static int pb_per_dev[8] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 8 && pb_per_dev[dev] > 0) return pb_per_dev[dev];
+    int sms = 80;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    int b = sms * 4;  // exact 4 CTAs/SM for __launch_bounds__(128, 4) -> 100% resident wave, 0 empty-exit tail CTAs
+    if (dev >= 0 && dev < 8) pb_per_dev[dev] = b;
+    return b;
+}
+
+inline void mxfp4_decode_w13(Mxfp4Plan* d_plan, const int* ids, const int* ls,
                              const float* xq, int R, const uint8_t* slots, size_t xbytes,
                              bf16* d_xb, float* d_gu, cudaStream_t st) {
-    k_mxfp4_plan<<<1, 256, 0, st>>>(ids, ls, xq, R, const_cast<Mxfp4Plan*>(d_plan), d_xb);
-    k_mxfp4_w13_mma<<<dim3(2 * (INTER / 16), R * TOPK), 128, 0, st>>>(d_plan, d_xb, slots, xbytes, R, d_gu);
+    k_mxfp4_plan<<<1, 256, 0, st>>>(ids, ls, xq, R, d_plan, d_xb);
+    const int grid = mxfp4_persist_blocks();
+    k_mxfp4_w13_mma<<<grid, 128, 0, st>>>(d_plan, d_xb, slots, xbytes, R, d_gu);
 }
 
-inline void mxfp4_decode_w2(const Mxfp4Plan* d_plan, const int* ids, const int* ls,
+inline void mxfp4_decode_w2(Mxfp4Plan* d_plan, const int* ids, const int* ls,
                             const float* hh, int R, const uint8_t* slots, size_t xbytes,
                             bf16* d_hb, float* d_yx, cudaStream_t st) {
-    k_mxfp4_h2b_and_zero<<<dim3(8, R * TOPK), 256, 0, st>>>(hh, ids, ls, R, d_hb, d_yx);
-    k_mxfp4_w2_mma<<<dim3(D / 16, R * TOPK), 128, 0, st>>>(d_plan, d_hb, slots, xbytes, R, d_yx);
+    k_mxfp4_h2b_and_zero<<<dim3(8, R * TOPK), 256, 0, st>>>(hh, ids, ls, R, d_hb, d_yx, d_plan);
+    const int grid = mxfp4_persist_blocks();
+    k_mxfp4_w2_mma<<<grid, 128, 0, st>>>(d_plan, d_hb, slots, xbytes, R, d_yx);
 }
 
-inline void mxfp4_decode_glu_w2(const Mxfp4Plan* d_plan, const float* d_gu, const float* rw,
+inline void mxfp4_decode_glu_w2(Mxfp4Plan* d_plan, const float* d_gu, const float* rw,
                                 const int* ids, const int* ls, int R,
                                 const uint8_t* slots, size_t xbytes,
-                                bf16* d_hb, float* d_yx, cudaStream_t st) {
-    k_mxfp4_glu_q_hb<<<dim3(D / 256, R * TOPK), 256, 0, st>>>(d_gu, rw, ids, ls, R, d_hb, d_yx);
-    k_mxfp4_w2_mma<<<dim3(D / 16, R * TOPK), 128, 0, st>>>(d_plan, d_hb, slots, xbytes, R, d_yx);
+                                bf16* d_hb, float* d_yx, cudaStream_t st, bool zero_yx = true) {
+    if (zero_yx) {
+        k_mxfp4_glu_q_hb<true><<<dim3(D / 256, R * TOPK), 256, 0, st>>>(d_gu, rw, ids, ls, R, d_hb, d_yx, d_plan);
+    } else {
+        k_mxfp4_glu_q_hb<false><<<dim3(INTER / 256, R * TOPK), 256, 0, st>>>(d_gu, rw, ids, ls, R, d_hb, d_yx, d_plan);
+    }
+    const int grid = mxfp4_persist_blocks();
+    k_mxfp4_w2_mma<<<grid, 128, 0, st>>>(d_plan, d_hb, slots, xbytes, R, d_yx);
 }
 
 }  // namespace dsv4

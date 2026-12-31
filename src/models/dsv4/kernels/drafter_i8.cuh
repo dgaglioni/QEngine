@@ -533,14 +533,26 @@ __device__ __forceinline__ unsigned long long mk_key(float v, int id) {
     return ((unsigned long long)u << 32) | (0xFFFFFFFFu - (uint32_t)id);
 }
 __device__ __forceinline__ int mk_tok(unsigned long long k) { return (int)(0xFFFFFFFFu - (uint32_t)(k & 0xFFFFFFFFu)); }
+// Wave 4O: Half-warp (16 lanes/row) int4 16-byte loads, 2 rows/warp = 16 rows/CTA, 4 shuffles instead of 5 (bit-exact!)
+// Auto-scales grid to sm_count * 6 across any NVIDIA GPU via markov8_grid(dev).
+inline int markov8_grid(int dev) {
+    static int g_per_dev[64] = {};
+    const int di = (dev >= 0 && dev < 64) ? dev : 0;
+    if (g_per_dev[di] > 0) return g_per_dev[di];
+    int sms = 82;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 82;
+    g_per_dev[di] = sms * 6;
+    return g_per_dev[di];
+}
 // tok = i == 0 ? dtok[0] : the argmax of row i - 1 (key[i - 1]); dtok[i] = tok; embf[i] = emb[tok] (fp32)
 __global__ void __launch_bounds__(256) k_markov8(const int8_t* __restrict__ Wq, const float* __restrict__ Ws,
                                                  const bf16* __restrict__ emb, int i, int* dtok,
                                                  unsigned long long* key, float* logits, float* embf, int V_) {
-    __shared__ __align__(16) int8_t eq[256];   // (R23, review r22 L6: read as int2)
+    __shared__ __align__(16) int8_t eq[256];
     __shared__ float red[8];
-    __shared__ unsigned long long bk[8];
+    __shared__ unsigned long long bk[16];
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int hw = tid >> 4, hlane = tid & 15;
     const int tk = i == 0 ? dtok[0] : mk_tok(key[i - 1]);
     const float ev = __bfloat162float(emb[(size_t)tk * 256 + tid]);
     if (blockIdx.x == 0) {
@@ -555,30 +567,33 @@ __global__ void __launch_bounds__(256) k_markov8(const int8_t* __restrict__ Wq, 
     const float es = m / 127.f, id = m > 0.f ? 127.f / m : 0.f;
     eq[tid] = (int8_t)__float2int_rn(ev * id);
     __syncthreads();
-    const int2 x = ((const int2*)eq)[lane];
+    const int4 x = ((const int4*)eq)[hlane];
     unsigned long long best = 0;
-    for (int row = blockIdx.x * 8 + w; row < V_; row += gridDim.x * 8) {
-        const int2 q = ((const int2*)(Wq + (size_t)row * 256))[lane];
-        int d = __dp4a(q.x, x.x, __dp4a(q.y, x.y, 0));
-        for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-        if (lane == 0) {
-            const float v = logits[row] + (float)d * Ws[row] * es;
-            logits[row] = v;
+    for (int row = blockIdx.x * 16 + hw; row < V_; row += gridDim.x * 16) {
+        const int4 q = __ldg(((const int4*)(Wq + (size_t)row * 256)) + hlane);
+        int d = __dp4a(q.x, x.x, __dp4a(q.y, x.y, __dp4a(q.z, x.z, __dp4a(q.w, x.w, 0))));
+        d += __shfl_xor_sync(0xffffffffu, d, 8);
+        d += __shfl_xor_sync(0xffffffffu, d, 4);
+        d += __shfl_xor_sync(0xffffffffu, d, 2);
+        d += __shfl_xor_sync(0xffffffffu, d, 1);
+        if (hlane == 0) {
+            const float v = __ldg(logits + row) + (float)d * __ldg(Ws + row) * es;
             const unsigned long long k = mk_key(v, row);
             best = k > best ? k : best;
         }
     }
-    if (lane == 0) bk[w] = best;
+    if (hlane == 0) bk[hw] = best;
     __syncthreads();
     if (tid == 0) {
         unsigned long long b = bk[0];
-        for (int j = 1; j < 8; j++) b = bk[j] > b ? bk[j] : b;
+#pragma unroll
+        for (int j = 1; j < 16; j++) b = bk[j] > b ? bk[j] : b;
         atomicMax(key + i, b);
     }
 }
 // dtok[0] = tok, key[0 .. 7] = 0 (before the rows); after them: dtok[5] = argmax of the last row
-__global__ void k_mk_init(int* dtok, int tok, unsigned long long* key) {
-    if (threadIdx.x == 0) dtok[0] = tok;
+__global__ void k_mk_init(int* dtok, int tok, unsigned long long* key, const int* p_tok = nullptr) {
+    if (threadIdx.x == 0) dtok[0] = p_tok ? *p_tok : tok;
     if (threadIdx.x < 8) key[threadIdx.x] = 0ull;
 }
 __global__ void k_mk_last(int* dtok, const unsigned long long* key, int B) {
@@ -594,6 +609,8 @@ __global__ void __launch_bounds__(256) k_head_mma(const bf16* __restrict__ W, in
                                                   float* y, int ldy) {
     // k is summed in a permuted order (the same for A and B): per 32 columns, lane tq of a row owns the physical columns
     // 8 tq .. 8 tq + 7 (one 16 B load per row), used as the logical k pairs of two consecutive k-steps
+    // Wave 4F: 8 warps (256 thr) with per-SM contiguous tile slice [t0, t1) preserves 100% L2 spatial locality
+    // (avoiding 16-warp strided L2 thrashing) while balancing 24-25 tiles/SM uniformly across all SMs!
     constexpr int K = D, SS = K / 32, U = 4, LD = K + 8;   // +8: bank spread of the x loads
     extern __shared__ __align__(16) bf16 xs[];   // [R][LD] (dynamic: R x 10.3 KB)
     for (int t = threadIdx.x; t < R * K; t += blockDim.x) {
@@ -604,8 +621,12 @@ __global__ void __launch_bounds__(256) k_head_mma(const bf16* __restrict__ W, in
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, tq = lane & 3;
     const uint4* xg = (const uint4*)(xs + g * LD) + tq;
-    // persistent: the block's warps stride over 16-row tiles (x staged once per block)
-    for (int row0 = (blockIdx.x * 8 + warp) * 16; row0 < N; row0 += gridDim.x * 8 * 16) {
+    // persistent: each SM owns a contiguous slice of 16-row tiles (24-25 tiles/SM on 82-SM 3090, auto-scaled to sm_count)
+    const int ntiles = (N + 15) >> 4;
+    const int t0 = ((int)blockIdx.x * ntiles) / (int)gridDim.x;
+    const int t1 = (((int)blockIdx.x + 1) * ntiles) / (int)gridDim.x;
+    for (int base = t0 + warp; base < t1; base += 8) {
+        const int row0 = base << 4;
         const int ra = min(row0 + g, N - 1), rb = min(row0 + g + 8, N - 1);
         const uint4* wa = (const uint4*)(W + (size_t)ra * K) + tq;
         const uint4* wb = (const uint4*)(W + (size_t)rb * K) + tq;
@@ -646,20 +667,25 @@ template <int R>
 inline void head_mma_launch(const bf16* W, int N, const float* x, float* y, int ldy, cudaStream_t st) {
     const size_t sm = (size_t)R * (D + 8) * 2;
     static thread_local int setdev[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // attribute per device (one host thread per engine)
+    static thread_local int smcnt[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int dev = 0;
     cudaGetDevice(&dev);
     DCHECK(dev >= 0 && dev < 8, "head_mma: device %d", dev);   // (R23, review r22 L5)
     if (!setdev[dev]) {
         DCK(cudaFuncSetAttribute(k_head_mma<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
+        int nsm = HMMA_GRID;
+        if (cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || nsm <= 0) nsm = HMMA_GRID;
+        smcnt[dev] = nsm;
         setdev[dev] = 1;
     }
     lchk_pre();
-    k_head_mma<R><<<HMMA_GRID, 256, sm, st>>>(W, N, x, y, ldy);
+    k_head_mma<R><<<smcnt[dev], 256, sm, st>>>(W, N, x, y, ldy);
     lchk("k_head_mma");
 }
 
 inline void head_mma_dispatch(int m, const bf16* W, int N, const float* x, float* y, int ldy, cudaStream_t st) {
     switch (m) {
+        case 1: head_mma_launch<1>(W, N, x, y, ldy, st); break;
         case 2: head_mma_launch<2>(W, N, x, y, ldy, st); break;
         case 3: head_mma_launch<3>(W, N, x, y, ldy, st); break;
         case 4: head_mma_launch<4>(W, N, x, y, ldy, st); break;

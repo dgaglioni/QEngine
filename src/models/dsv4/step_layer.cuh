@@ -74,11 +74,11 @@ static void layer_fwd(Engine* E, int l, int s, int n, int* selk) {
                                                      E_qkv1_off ? nullptr : c.xb + (size_t)MAXR * 32768);   // = xq1
     else if (hcfr_on(n))   // R20 [dsv4-r20-hcfr]: the same fused boundary for 2 .. MAXR rows (bit-identical per row)
     {
-        if (!E_hcfr4_off)   // [dsv4-dec2-hcfr2]: rows side by side, fn loads batched (bit-identical)
-            k_hc_fused_r4<false><<<hcfr4_grid(n), 256, 0, st>>>(c.h, nullptr, nullptr, nullptr, W.hc_fn[0], W.hc_scale[0],
-                                                               W.hc_base[0], c.mix, c.ss, c.apre, c.apost, c.acomb, c.pre,
-                                                               W.attn_norm, c.x, (unsigned*)c.d_cnt + 4, n,
-                                                               E_qkv1_off ? nullptr : c.xb + (size_t)MAXR * 32768);
+        if (!E_hcfr4_off)   // Wave 4K: 4-block/row pre_rms + split-K dots (occupancy-checked fallback to r4)
+            hc_fused_r6_launch<false>(c.h, nullptr, nullptr, nullptr, W.hc_fn[0], W.hc_scale[0],
+                                      W.hc_base[0], c.mix, c.ss, c.apre, c.apost, c.acomb, c.pre,
+                                      W.attn_norm, c.x, (unsigned*)c.d_cnt + 4, n,
+                                      E_qkv1_off ? nullptr : c.xb + (size_t)MAXR * 32768, st, !E_hcfr6_off);
         else
         k_hc_fused_r<false><<<NMIX + 2, 1024, 0, st>>>(c.h, nullptr, nullptr, nullptr, W.hc_fn[0], W.hc_scale[0], W.hc_base[0],
                                                        c.mix, c.ss, c.apre, c.apost, c.acomb, c.pre, W.attn_norm, c.x,
@@ -124,7 +124,9 @@ static void layer_fwd(Engine* E, int l, int s, int n, int* selk) {
             k_route_pub<<<route_pub_grid(n, false), 384, 0, s2>>>(lg, W.gate_b, n, nullptr, pid, pw, nullptr,
                                                                    E->d_hpred + l * PRED_STRIDE, nullptr, nullptr, c.d_cnt + 1,
                                                                    E->d_pflag + l * 16, kseq(E), W.d_slot, E->o.car_margin,
-                                                                   (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w);
+                                                                   (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w,
+                                                                   0, nullptr, nullptr, nullptr,
+                                                                   tl_mr_cap ? &c.d_sctx->seq : nullptr);
         else {
         k_route<<<cdiv((size_t)n * 32, 256), 256, 0, s2>>>(lg, W.gate_b, n, pid, pw, W.d_slot, E->o.car_margin,
                                                             (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w);
@@ -143,13 +145,13 @@ static void layer_fwd(Engine* E, int l, int s, int n, int* selk) {
     else if (hcfr_on(n))
     {
         if (!E_hcfr4_off)
-            k_hc_fused_r4<true><<<hcfr4_grid(n), 256, 0, st>>>(c.h, c.ao, c.apost, c.acomb, W.hc_fn[1], W.hc_scale[1],
-                                                              W.hc_base[1], c.mix, c.ss, c.fpre, c.fpost, c.fcomb, c.apre,
-                                                              W.ffn_norm, c.x, (unsigned*)c.d_cnt + 4, n);
+            hc_fused_r6_launch<true>(c.h, c.ao, c.apost, c.acomb, W.hc_fn[1], W.hc_scale[1],
+                                     W.hc_base[1], c.mix, c.ss, c.fpre, c.fpost, c.fcomb, c.apre,
+                                     W.ffn_norm, c.x, (unsigned*)c.d_cnt + 4, n, c.d_xqs, st, !E_hcfr6_off);
         else
         k_hc_fused_r<true><<<NMIX + 2, 1024, 0, st>>>(c.h, c.ao, c.apost, c.acomb, W.hc_fn[1], W.hc_scale[1], W.hc_base[1],
                                                       c.mix, c.ss, c.fpre, c.fpost, c.fcomb, c.apre, W.ffn_norm, c.x,
-                                                      (unsigned*)c.d_cnt + 4, n);
+                                                      (unsigned*)c.d_cnt + 4, n, c.d_xqs);
     }
     else {
     k_hc_post<<<cdiv((size_t)n * D, 256), 256, 0, st>>>(c.h, c.ao, c.apost, c.acomb, n);
@@ -255,36 +257,29 @@ static void eg_prefetch(Engine* E, int s, int n) {
     E->eg_batch_n = n;
 }
 
-// Wave 3: Non-blocking Layer-1 (+ Layer-14) Engram prewarm fired right after draft_block() at the end of a pass.
-// Reads upcoming cold NVMe rows into EgRowCache during the host return + next embed + dyn_apply window,
-// eliminating the ~0.62 ms Layer-1 Engram stall on the enqueue thread! 100% race-free (submit waits on prior batch).
-static void eg_prewarm_next(Engine* E, int next_t0, const int* drafts, int nd) {
+// Wave 4D: Non-blocking Row-0 Engram prewarm fired BEFORE draft_window + draft_block!
+// Reads upcoming cold NVMe rows for next_t0 (both Layer 1 and Layer 14 = <=48 rows, ~0.35 ms)
+// completely hidden behind the ~2.5-3.0 ms GPU draft_window + draft_block -> 0.00 ms submit stall & 100% row-0 cache hit!
+static void eg_prewarm_next(Engine* E, int next_t0, int hist_end) {
     if (!E->eg_nvme || E->eg_q6k || !E->h_egraw || E->egr.row_cache.nslots == 0) return;
     static const bool pw_off = getenv("DSV4_NOEGPW") != nullptr;
     if (pw_off) return;
-    const int n = std::clamp(1 + nd, 1, MAXR);
-    // Build small non-mutating window: up to 3 context tail tokens from E->toks + [next_t0, drafts[0..nd-1]]
-    const int hist_n = (int)E->toks.size();
-    const int keep = std::min(3, hist_n);
-    std::vector<int> win(keep + n);
-    for (int i = 0; i < keep; i++) win[i] = E->toks[hist_n - keep + i];
+    const int he = std::clamp(hist_end, 0, (int)E->toks.size());
+    const int keep = std::min(3, he);
+    std::vector<int> win(keep + 1);
+    for (int i = 0; i < keep; i++) win[i] = E->toks[he - keep + i];
     win[keep] = next_t0;
-    for (int j = 0; j < n - 1; j++) win[keep + 1 + j] = drafts[j];
-    std::vector<int64_t> keys;
-    keys.reserve((size_t)n * 24);
+    std::vector<std::pair<int, int64_t>> rows;
+    rows.reserve(48);
     int64_t r24[24];
-    // Prewarm Layer 1 (li=0) only (Layer 14 already overlaps Layers 0..13 with ~0.03 ms wait!)
-    for (int i = 0; i < n; i++) {
-        eg_hash(E, win, keep + i, 0, r24);
+    for (int li = 0; li < 2; li++) {
+        eg_hash(E, win, keep, li, r24);
         for (int j = 0; j < 24; j++) {
-            if (r24[j] >= 0 && (size_t)r24[j] < E->eg[0].nrows) keys.push_back(r24[j]);
+            if (r24[j] >= 0 && (size_t)r24[j] < E->eg[li].nrows) rows.push_back({li, r24[j]});
         }
     }
-    std::sort(keys.begin(), keys.end());
-    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-    std::vector<std::pair<int, int64_t>> rows;
-    rows.reserve(keys.size());
-    for (int64_t r : keys) rows.push_back({0, r});
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
     if (!rows.empty()) E->egr.submit(rows, E->h_egraw, /*prewarm=*/true);
 }
 
@@ -389,19 +384,21 @@ static void forward(Engine* E, int s, int n) {
     emb_slice(0);
     for (int t = ns; t < nt; t++) emb_slice(t);   // (threads that did not start)
     for (auto& t : embt) t.join();
-    // R17: decode rows read in place from the mapped staging (an H2D copy queues behind the tier's admission copies on
-    // the copy engine: up to ~3 ms per pass); prefill chunks keep the copy
-    const bool embm = n <= MAXR && !E_embm_off;
-    if (!embm) DCK(cudaMemcpyAsync(c0.d_embrow, E->h_emb, (size_t)n * D * 2, cudaMemcpyHostToDevice, c0.st));
-    k_embed<<<cdiv((size_t)n * D, 256), 256, 0, c0.st>>>(embm ? E->h_emb : c0.d_embrow, n, c0.h, c0.pre);
-    if (n > MAXR) pf_rec(E, 0, 0, c0.st, -1, PK_EMBED);
-    if (c0.ev_emb && !(pf_on() && n > MAXR)) DCK(cudaEventRecord(c0.ev_emb, c0.st));   // Wave 2.2a: async h_emb reuse (zero L00 queue drain!)
-    else DCK(cudaStreamSynchronize(c0.st));
-    if (pf_on() && n > MAXR) g_pf.embed += ms_since(pf_te);
     int selk = 0;
     E->ra_on = E->o.dump.empty() && ((n == 1 && E->runahead) || (n > 1 && n <= MAXR && E->ra_multi));
     E->ra_R = n;
     g_rec_s = s;
+    // Wave 4C: Static parameterized multi-R per-card CUDA graph (R=1..6, DSpark + T>=0 sampling, zero re-capture!)
+    if (E->ra_on && n <= MAXR && mrgraph_try_forward(E, s, n, dyn_was_early)) return;
+    // R17: decode rows read in place from the mapped staging (an H2D copy queues behind the tier's admission copies on
+    // the copy engine: up to ~3 ms per pass); prefill chunks keep the copy
+    const bool embm = n <= MAXR && !E_embm_off;
+    if (!embm) DCK(cudaMemcpyAsync(c0.d_embrow, E->h_emb, (size_t)n * D * 2, cudaMemcpyHostToDevice, c0.st));
+    k_embed_v4<<<cdiv((size_t)n * (D / 8), 256), 256, 0, c0.st>>>(embm ? E->h_emb : c0.d_embrow, n, c0.h, c0.pre);
+    if (n > MAXR) pf_rec(E, 0, 0, c0.st, -1, PK_EMBED);
+    if (c0.ev_emb && !(pf_on() && n > MAXR)) DCK(cudaEventRecord(c0.ev_emb, c0.st));   // Wave 2.2a: async h_emb reuse (zero L00 queue drain!)
+    else DCK(cudaStreamSynchronize(c0.st));
+    if (pf_on() && n > MAXR) g_pf.embed += ms_since(pf_te);
     if (E->ra_on) {   // enqueue two layers ahead of the host's processing
         E->seq++;
         auto enq = [&](int l) {

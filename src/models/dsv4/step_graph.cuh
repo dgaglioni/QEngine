@@ -21,11 +21,11 @@ static void enq_layer(Engine* E, int l, int s, int n, int* selk) {
         {
             DevGuard dg(p.dev);
             xlog(p, "before the hand-off push", tag);
-            xpush(p, g1p, 1, c.rxh, nullptr, tag);
-            xpush(p, g2p, 1, c.rxc, nullptr, tag);
+            xpush(p, g1p, n, c.rxh, nullptr, tag);
+            xpush(p, g2p, n, c.rxc, nullptr, tag);
         }
         xpull2(c, xseg({{c.h, HC * D, HC * D, 0, -1}, {c.pre, HC, HC, 0, -1}, {c.sel, ITOPK, ITOPK, 0, -1}}), c.rxh,
-               xseg({{c.cand, CAND_K, CAND_K, 0, -1}}), c.rxc, 1, tag);
+               xseg({{c.cand, CAND_K, CAND_K, 0, -1}}), c.rxc, n, tag);
         xlog(c, "hand-off pull", tag);
         layer_fwd(E, l, s, n, selk);
         return;
@@ -68,7 +68,7 @@ static void cap_step(Engine* E, int s, bool async) {
     DCK(cudaSetDevice(c0.dev));
     E->xseq++;
     if (E_embm_off) DCK(cudaMemcpyAsync(c0.d_embrow, E->h_emb, (size_t)D * 2, cudaMemcpyHostToDevice, c0.st));
-    k_embed<<<cdiv((size_t)D, 256), 256, 0, c0.st>>>(E_embm_off ? c0.d_embrow : E->h_emb, 1, c0.h, c0.pre);   // R17
+    k_embed_v4<<<cdiv((size_t)(D / 8), 256), 256, 0, c0.st>>>(E_embm_off ? c0.d_embrow : E->h_emb, 1, c0.h, c0.pre);   // Wave 4F: uint4
     E->ra_on = true;
     E->ra_R = 1;
     int selk = 0;
@@ -271,5 +271,279 @@ static int decode_graph(Engine* E, int t) {
             logf_("htrace pos %d layer %2d h %016llx lane-in %016llx lane-out %016llx ids %d %d %d %d %d %d\n", s, l, g_hh[l],
                   g_lx[l], g_ly[l], g_lid[l][0], g_lid[l][1], g_lid[l][2], g_lid[l][3], g_lid[l][4], g_lid[l][5]);
     return *(volatile int*)E->h_tok;
+}
+
+// ---------------------------------------------------------------- Wave 4C: Static Parameterized Multi-R Per-Card CUDA Graphs
+static int mr_tcap(int T, int max_t) {
+    int c;
+    if (T < 512) c = 511;                             // Wave 4E: short-context bucket (ns2=8, ns1=12 -> halves empty splits!)
+    else if (T < IDXSR_MINT) c = IDXSR_MINT - 1;      // 3071: ONE single bucket for medium contexts (512..3071)
+    else if (T <= 16384) c = 16384;                   // exact CAND_K * CAND_BS boundary!
+    else if (T <= 32768) c = 32768;
+    else if (T <= 65536) c = 65536;
+    else if (T <= 131072) c = 131072;
+    else c = ((T + 65535) / 65536) * 65536;
+    return std::min(c, max_t);
+}
+static void eg_stage_mr(Engine* E, int seq, int R, int li) {
+    E->egr.wait(li);
+    uint8_t* stg = E->h_egdz + (size_t)li * MAXR * 24 * 264;
+    for (int i = 0; i < R; i++)
+        for (int j = 0; j < 24; j++)
+            memcpy(stg + ((size_t)i * 24 + j) * 264,
+                   E->h_egraw + (size_t)E->eg_map[((size_t)i * 2 + li) * 24 + j] * 264, 264);
+    std::atomic_thread_fence(std::memory_order_release);
+    E->egflag[li * 16] = seq;
+}
+static void mrgraph_clear(Engine* E) {
+    for (auto& e : E->mrg) {
+        for (size_t k = 0; k < E->cards.size(); k++) {
+            if (!e.ex[k]) continue;
+            DevGuard dg(E->cards[k].dev);
+            cudaGraphExecDestroy(e.ex[k]);
+            e.ex[k] = nullptr;
+        }
+    }
+    E->mrg.clear();
+}
+static bool mrgraph_try_forward(Engine* E, int s, int n, bool dyn_was_early) {
+    if (!E->mrgraph_cfg || E_mrgraph_off) return false;
+    if (n < 1 || n > MAXR || s < 4) return false;
+    if (!E->asplit || E->hostx || !E->eg_nvme || !E->h_egdz || !E->h_sctx) return false;
+    if (E->img_on || !E->o.dump.empty() || E->xray.beh_on || g_pon || E->borrow_rows > 0) return false;
+    if (E->xray.stamp != 0 || g_htrace != -1 || g_rec_x || E->lk) return false;
+    if (E_rf_off || E_rp_off || E_kvt_off || E_hcf_off || (n > 1 && E_hcfr_off) || E_idxsr_off) return false;
+    if (!E->xsplit && E->psplit) return false;
+    if (E->tail_n[0] != (s & 1) || E->tail_n[1] != (s & 1) || E->tail_n[2] != (s & 1)) return false;
+
+    const int NC = (int)E->cards.size();
+    // Canonicalize c.pre / c.fpre to base pointers at pass start (overwritten by k_embed / hand-off -> eliminates pre_mask!)
+    for (int k = 0; k < NC; k++) {
+        E->cards[k].pre = E->cards[k].pre_base;
+        E->cards[k].fpre = E->cards[k].fpre_base;
+    }
+
+    // Compute StepCtx (exact compressor / indexer counts for this pass)
+    StepCtx ctx{};
+    ctx.s = s;
+    const int next_seq = E->seq + 1;
+    ctx.seq = next_seq;
+    ctx.xseq = E->xseq;
+    const int srcs[4] = {2, 8, 14, 20};
+    int new_tc[4], new_tn[4], new_svb[4], new_svm[4];
+    for (int si = 0; si < 4; si++) {
+        const int r = ratio_of(srcs[si]);
+        const int off = (r == 2) ? E->tail_n[si] : 0;
+        const int m = n + off;
+        const int ng = (r == 2) ? (m / 2) : m;
+        const int g0 = (r == 2) ? ((s - off) / 2) : s;
+        ctx.g0[si] = g0;
+        ctx.g0_r[si] = g0 * r;
+        ctx.ng[si] = ng;
+        new_tc[si] = (ng > 0) ? (g0 + ng) : E->tc[si];
+        new_tn[si] = (r == 2) ? (m & 1) : 0;
+        new_svb[si] = s - off;
+        new_svm[si] = m;
+        ctx.tc[si] = new_tc[si];
+        ctx.nsel[si] = new_tc[si] > 0 ? std::min(ITOPK, (s + n) / r) : 0;
+    }
+    if (ctx.tc[0] != ctx.tc[1] || ctx.tc[1] != ctx.tc[2] || ctx.nsel[0] <= 0 || ctx.nsel[3] <= 0) return false;
+
+    const int tcap2 = mr_tcap(ctx.tc[0], E->o.maxctx / 2 + 1);
+    const int tcap1 = mr_tcap(ctx.tc[3], E->o.maxctx);
+    const int ns2 = (tcap1 <= 511) ? 8 : ((tcap2 <= 511) ? 12 : 20);
+    const int ns1 = (tcap1 <= 511) ? 12 : 20;
+    const int cand_only = (((tcap1 + CAND_BS - 1) / CAND_BS) > CAND_K && !E_idxc_off) ? 1 : 0;
+
+    MrGraphKey key{};
+    key.R = n;
+    key.odd = s & 1;
+    key.tcap2 = tcap2;
+    key.tcap1 = tcap1;
+    key.cand_only = cand_only;
+    key.cfg_gen = E->mrg_gen;
+    key.kv0 = (uintptr_t)E->cards[0].src[0].ckv;
+    key.kv3 = (uintptr_t)E->cards[0].src[3].ckv;
+
+    // Wave 4L: purge any stale-generation graphs immediately so knob/steer changes never leak VRAM!
+    for (int i = (int)E->mrg.size() - 1; i >= 0; i--) {
+        if (E->mrg[i].key.cfg_gen != E->mrg_gen) {
+            for (int k = 0; k < NC; k++) {
+                if (E->mrg[i].ex[k]) {
+                    DevGuard dg(E->cards[k].dev);
+                    DCK(cudaGraphExecDestroy(E->mrg[i].ex[k]));
+                }
+            }
+            E->mrg.erase(E->mrg.begin() + i);
+        }
+    }
+    // Lookup in LRU cache
+    int hit = -1;
+    for (int i = 0; i < (int)E->mrg.size(); i++) {
+        if (E->mrg[i].key == key) { hit = i; break; }
+    }
+    if (hit < 0) {
+        // Wave 4N: 32 entries holds all active R=1..6 x odd={0,1} across both short (<=511) & medium (<=3071) buckets
+        // (~26 active entries -> ZERO mid-request LRU thrashing, while stale-gen purge above prevents opt_changed leaks!).
+        constexpr int MAX_MRG = 32;
+        if ((int)E->mrg.size() >= MAX_MRG) {
+            int old_i = 0;
+            for (int i = 1; i < (int)E->mrg.size(); i++)
+                if (E->mrg[i].last_use < E->mrg[old_i].last_use) old_i = i;
+            for (int k = 0; k < NC; k++) {
+                if (E->mrg[old_i].ex[k]) {
+                    DevGuard dg(E->cards[k].dev);
+                    DCK(cudaGraphExecDestroy(E->mrg[old_i].ex[k]));
+                }
+            }
+            E->mrg.erase(E->mrg.begin() + old_i);
+        }
+        // Save mutable host state touched during capture
+        int sv_tc[4], sv_tn[4], sv_svb[4], sv_svm[4];
+        for (int i = 0; i < 4; i++) {
+            sv_tc[i] = E->tc[i]; sv_tn[i] = E->tail_n[i];
+            sv_svb[i] = E->sv_base[i]; sv_svm[i] = E->sv_m[i];
+        }
+        for (int k = 0; k < NC; k++) {
+            DevGuard dg(E->cards[k].dev);
+            DCK(cudaStreamSynchronize(E->cards[k].est));
+            std::swap(E->cards[k].st, E->cards[k].cst);
+            std::swap(E->cards[k].st2, E->cards[k].cst2);
+        }
+        E->cseq = next_seq;
+        tl_cap = true;
+        tl_mr_cap = true;
+        tl_mr_ns2 = ns2;
+        tl_mr_ns1 = ns1;
+        tl_mr_tcap2 = tcap2;
+        tl_mr_tcap1 = tcap1;
+        for (auto& c : E->cards) {
+            DevGuard dg(c.dev);
+            DCK(cudaStreamBeginCapture(c.st, cudaStreamCaptureModeRelaxed));
+        }
+        Card& c0 = E->cards[0];
+        DCK(cudaSetDevice(c0.dev));
+        const bool embm = !E_embm_off;
+        if (!embm) DCK(cudaMemcpyAsync(c0.d_embrow, E->h_emb, (size_t)n * D * 2, cudaMemcpyHostToDevice, c0.st));
+        k_embed_v4<<<cdiv((size_t)n * (D / 8), 256), 256, 0, c0.st>>>(embm ? E->h_emb : c0.d_embrow, n, c0.h, c0.pre);
+        int selk = 0;
+        for (int l = 0; l < NL; l++) enq_layer(E, l, s, n, &selk);
+        cudaGraph_t g[MAXCARDS] = {};
+        for (int k = 0; k < NC; k++) {
+            DevGuard dg(E->cards[k].dev);
+            DCK(cudaStreamEndCapture(E->cards[k].st, &g[k]));
+        }
+        tl_mr_cap = false;
+        tl_cap = false;
+        for (int k = 0; k < NC; k++) {
+            std::swap(E->cards[k].st, E->cards[k].cst);
+            std::swap(E->cards[k].st2, E->cards[k].cst2);
+            E->cards[k].pre = E->cards[k].pre_base;
+            E->cards[k].fpre = E->cards[k].fpre_base;
+        }
+        for (int i = 0; i < 4; i++) {
+            E->tc[i] = sv_tc[i]; E->tail_n[i] = sv_tn[i];
+            E->sv_base[i] = sv_svb[i]; E->sv_m[i] = sv_svm[i];
+        }
+        MrGraphEntry ent{};
+        ent.key = key;
+        for (int k = 0; k < NC; k++) {
+            DevGuard dg(E->cards[k].dev);
+            DCK(cudaGraphInstantiate(&ent.ex[k], g[k], 0));
+            DCK(cudaGraphDestroy(g[k]));
+            if (!E_gup_off) DCK(cudaGraphUpload(ent.ex[k], E->cards[k].est));
+        }
+        E->mrg.push_back(ent);
+        hit = (int)E->mrg.size() - 1;
+        E->mrg_caps++;
+    } else {
+        E->mrg_hits++;
+    }
+    MrGraphEntry& ent = E->mrg[hit];
+    ent.last_use = ++E->mrg_tick;
+
+    // Boundary dynamic tier apply (identical to eager run-ahead path!)
+    const bool bnd = E->o.dyn;
+    if (bnd) {
+        const auto tbd = clk::now();
+        const int ma = dyn_minage(E);
+        if (!dyn_was_early || ma < 2) {
+            for (int l = 0; l < NL; l++) {
+                Layer& W = E->L[l];
+                DevGuard dg(E->cards[W.card].dev);
+                dyn_apply(E, E->cards[W.card], W, 0, ma);
+            }
+        }
+        if (E->tm) E->tm->bnd += ms_since(tbd);
+        E->dyn_bnd.store(true, std::memory_order_relaxed);
+    }
+
+    // Commit host compressor / DSpark / seq state for this pass
+    E->seq = next_seq;
+    for (int i = 0; i < 4; i++) {
+        E->tc[i] = new_tc[i];
+        E->tail_n[i] = new_tn[i];
+        if (E->dspark && ratio_of(srcs[i]) == 2) {
+            E->sv_base[i] = new_svb[i];
+            E->sv_m[i] = new_svm[i];
+        }
+    }
+    if (E->dspark) {
+        E->mh_pos0 = s;
+        E->mh_n = n;
+    }
+
+    // Upload 96-byte StepCtx and launch all NC card graphs!
+    StepCtx* hctx = &E->h_sctx[E->sctx_i++ & 3];
+    *hctx = ctx;
+    for (int k = 0; k < NC; k++) {
+        Card& c = E->cards[k];
+        DevGuard dg(c.dev);
+        DCHECK(c.st == c.est, "mrgraph card %d: st != est", k);
+        DCK(cudaMemcpyAsync(c.d_sctx, hctx, sizeof(StepCtx), cudaMemcpyHostToDevice, c.est));
+        DCK(cudaGraphLaunch(ent.ex[k], c.est));
+        if (k == 0 && c.ev_emb) DCK(cudaEventRecord(c.ev_emb, c.est));
+    }
+    if (E->xray.on && E->fp4_mma) E->xray.mxfp4_mma_calls.fetch_add((long long)NL * NC, std::memory_order_relaxed);
+
+    // Stage Layer 1 & Layer 14 Engram rows asynchronously on the idle enqueue thread (0.00 ms critical-path stall!)
+    const int eg_seq = E->seq;
+    if (E->enq_thread) {
+        E->enq_job = [E, eg_seq, n] {
+            eg_stage_mr(E, eg_seq, n, 0);
+            eg_stage_mr(E, eg_seq, n, 1);
+        };
+        E->enq_done.store(0, std::memory_order_relaxed);
+        E->enq_go.fetch_add(1, std::memory_order_release);
+        E->enq_go.notify_one();
+    }
+
+    // Run CPU lane on main thread
+    for (int l = 0; l < NL; l++) {
+        moe_process(E, l);
+        if (!E->enq_thread) {
+            if (l == 0) eg_stage_mr(E, eg_seq, n, 0);
+            else if (l == 8) eg_stage_mr(E, eg_seq, n, 1);
+        }
+    }
+    if (E->enq_thread) {
+        hspin(E, (const volatile int*)&E->enq_done, 1, "mrgraph engram stage");
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+    // Mirror odd-layer-count c.pre / c.fpre swaps so head_rows reads the exact post-L39 c.pre!
+    for (int k = 0; k < NC; k++) {
+        if ((E->cards[k].l1 - E->cards[k].l0) & 1) std::swap(E->cards[k].pre, E->cards[k].fpre);
+    }
+    if (bnd) E->dyn_bnd.store(false, std::memory_order_relaxed);
+    if (bnd && n == 1 && !E_eapp_off) {
+        for (int l = 0; l < NL; l++) {
+            Layer& W = E->L[l];
+            DevGuard dg(E->cards[W.card].dev);
+            dyn_apply(E, E->cards[W.card], W, 1);
+        }
+        E->dyn_early = true;
+    }
+    DCK(cudaSetDevice(E->cards.back().dev));
+    return true;
 }
 

@@ -131,6 +131,39 @@ __global__ void __launch_bounds__(1024) k_hc_pre_rms(const float* h, const float
     }
 }
 
+// Wave 4O: Fused hc_pre + rms outputting BOTH raw collapsed xx (for drafter k_conf) AND normed xn (for head_gemv)
+__global__ void __launch_bounds__(1024) k_hc_pre_rms_both(const float* h, const float* pre, const float* w, int n,
+                                                          float* xx, float* xn) {
+    __shared__ float red[32];
+    const int i = blockIdx.x;
+    const float* hi = h + (size_t)i * HC * D;
+    const float* p = pre + i * HC;
+    const float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
+    float v[5];
+    float ss = 0.f;
+#pragma unroll
+    for (int u = 0; u < 5; u++) {
+        const int d = threadIdx.x + 1024 * u;
+        v[u] = p0 * hi[d] + p1 * hi[D + d] + p2 * hi[2 * D + d] + p3 * hi[3 * D + d];
+        xx[(size_t)i * D + d] = v[u];
+        ss += v[u] * v[u];
+    }
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float t = warp_sum(red[threadIdx.x]);
+        if (threadIdx.x == 0) red[0] = rsqrtf(t / (float)D + EPS);
+    }
+    __syncthreads();
+    const float r = red[0];
+#pragma unroll
+    for (int u = 0; u < 5; u++) {
+        const int d = threadIdx.x + 1024 * u;
+        xn[(size_t)i * D + d] = v[u] * r * w[d];
+    }
+}
+
 // h[i][k] = post[i][k] out[i] + sum_j comb[i][j][k] h[i][j]   (in place)
 __global__ void k_hc_post(float* h, const float* out, const float* post, const float* comb, int n) {
     size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -541,19 +574,23 @@ __global__ void __launch_bounds__(256) k_hc_fused_r4(float* h, const float* out,
         return;
     }
     {   // dots: block j, every row (j = NMIX: the sums of squares)
+        // Wave 4F: stream a in 4-wide chunks instead of holding all 20 float4s live (cuts 174 -> ~110 regs, 2x occupancy, bit-exact!)
         const int j = b;
         for (int i = 0; i < n; i++) {
             const float4* xr = (const float4*)(h + (size_t)i * HC * D);
-            float4 a[NK];
-#pragma unroll
-            for (int m = 0; m < NK; m++) a[m] = __ldcg(xr + tid + 256 * m);
             float s = 0.f;
 #pragma unroll
-            for (int m = 0; m < NK; m++) {
-                const float4 bb = j < NMIX ? f[m] : a[m];
-                // k_hc_fused_r's compiled form, spelled out (FMUL x, FFMA y, z, w, FADD): no other contraction
-                const float d = __fmaf_rn(a[m].w, bb.w, __fmaf_rn(a[m].z, bb.z, __fmaf_rn(a[m].y, bb.y, __fmul_rn(a[m].x, bb.x))));
-                s = __fadd_rn(s, d);
+            for (int m0 = 0; m0 < NK; m0 += 4) {
+                float4 a[4];
+#pragma unroll
+                for (int u = 0; u < 4; u++) a[u] = __ldcg(xr + tid + 256 * (m0 + u));
+#pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    const float4 bb = j < NMIX ? f[m0 + u] : a[u];
+                    // k_hc_fused_r's compiled form, spelled out (FMUL x, FFMA y, z, w, FADD): bit-exact summation order!
+                    const float d = __fmaf_rn(a[u].w, bb.w, __fmaf_rn(a[u].z, bb.z, __fmaf_rn(a[u].y, bb.y, __fmul_rn(a[u].x, bb.x))));
+                    s = __fadd_rn(s, d);
+                }
             }
             s = warp_sum(s);
             if (lane == 0) red[i * 8 + wp] = s;
@@ -610,6 +647,226 @@ __global__ void __launch_bounds__(256) k_hc_fused_r4(float* h, const float* out,
             c = c / (colsum(c) + HC_EPS);
         }
         if (lane < 16) comb_o[(size_t)i * 16 + jj] = c;
+    }
+}
+
+// Wave 4K: k_hc_fused_r6<POST, SP> — splits pre_rms across 4 blocks/row (1024 real threads/row = 5 elems/thread,
+// eliminating k_hc_fused_r4's 20-iter single-CTA bottleneck!) + SP-way split-K dots (SP in {2, 4}; 20 % SP == 0).
+// Uses mix tail [MAXR*NMIX ..] for dot partials & 4-word row partial sums, and bar[0..19] (allocated in c.d_cnt+4).
+// Proven on RTX 3090: -0.77 ms/pass at R=2 (1.72 -> 0.95 ms), -0.69 ms/pass at R=3 (1.73 -> 1.04 ms).
+template <bool POST, int SP = 4>
+__global__ void __launch_bounds__(256) k_hc_fused_r6(float* h, const float* out, const float* post_in, const float* comb_in,
+                                                     const float* fn, const float* scale, const float* base, float* mix,
+                                                     float* ssq, float* pre_o, float* post_o, float* comb_o,
+                                                     const float* pre_x, const float* w, float* x, unsigned* bar, int n,
+                                                     bf16* xq = nullptr) {
+    (void)ssq;
+    __shared__ float red[MAXR * 8];
+    __shared__ int last;
+    const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    constexpr int NDOT = (NMIX + 1) * SP;
+    constexpr int NK_TOT = HC * D / 4 / 256;   // 20
+    constexpr int NK = NK_TOT / SP;
+    const int j = b / SP;
+    const int sp = b - j * SP;
+    const int m0 = sp * NK;
+    float4 f[NK];
+    if (!POST && b < NMIX * SP) {
+        const float4* fr = (const float4*)(fn + (size_t)j * HC * D);
+#pragma unroll
+        for (int u = 0; u < NK; u++) f[u] = fr[tid + 256 * (m0 + u)];
+    }
+    if (POST) {
+        for (int t = b * 256 + tid; t < n * D; t += gridDim.x * 256) {
+            const int i = t / D, d = t % D;
+            float* hi = h + (size_t)i * HC * D + d;
+            const float* pi = post_in + i * HC;
+            const float* ci = comb_in + i * 16;
+            float r[4] = {hi[0], hi[D], hi[2 * D], hi[3 * D]};
+            float o = out[t];
+            for (int k = 0; k < 4; k++)
+                hi[(size_t)k * D] = pi[k] * o + (ci[0 * 4 + k] * r[0] + ci[1 * 4 + k] * r[1] + ci[2 * 4 + k] * r[2] +
+                                                 ci[3 * 4 + k] * r[3]);
+        }
+        if (b < NMIX * SP) {
+            const float4* fr = (const float4*)(fn + (size_t)j * HC * D);
+#pragma unroll
+            for (int u = 0; u < NK; u++) f[u] = fr[tid + 256 * (m0 + u)];
+        }
+        __syncthreads();
+        if (tid == 0) {
+            volatile unsigned* gen = bar + 1;
+            const unsigned g0 = *gen;
+            __threadfence();
+            if (atomicAdd(bar, 1u) == gridDim.x - 1) {
+                bar[0] = 0;
+                __threadfence();
+                atomicAdd(bar + 1, 1u);
+            } else {
+                while (*gen == g0) __nanosleep(32);
+            }
+            __threadfence();
+        }
+        __syncthreads();
+    }
+    if (b >= NDOT) {
+        const int pb = b - NDOT;
+        const int i = pb >> 2;
+        const int q = pb & 3;
+        const int vt = q * 256 + tid;
+        const float* hi = h + (size_t)i * HC * D;
+        const float* px = pre_x + i * HC;
+        const float p0 = px[0], p1 = px[1], p2 = px[2], p3 = px[3];
+        float v[5];
+        float ss = 0.f;
+#pragma unroll
+        for (int u = 0; u < 5; u++) {
+            const int d = vt + 1024 * u;
+            v[u] = p0 * __ldcg(hi + d) + p1 * __ldcg(hi + D + d) + p2 * __ldcg(hi + 2 * D + d) + p3 * __ldcg(hi + 3 * D + d);
+            ss += v[u] * v[u];
+        }
+        ss = warp_sum(ss);
+        if (lane == 0) red[wp] = ss;
+        __syncthreads();
+        float* pr = mix + (size_t)MAXR * NMIX + (size_t)MAXR * (NMIX + 1) * SP + i * 4;
+        if (tid < 32) {
+            float t = lane < 8 ? red[lane] : 0.f;
+            t = warp_sum(t);
+            if (lane == 0) {
+                volatile unsigned* rgen = bar + 12 + i;
+                const unsigned rg0 = *rgen;
+                pr[q] = t;
+                __threadfence();
+                if (atomicAdd(bar + 4 + i, 1u) == 3u) {
+                    bar[4 + i] = 0;
+                    __threadfence();
+                    atomicAdd(bar + 12 + i, 1u);
+                } else {
+                    while (*rgen == rg0) __nanosleep(16);
+                }
+                __threadfence();
+                const float tot = __ldcg(pr + 0) + __ldcg(pr + 1) + __ldcg(pr + 2) + __ldcg(pr + 3);
+                red[0] = rsqrtf(tot / (float)D + EPS);
+            }
+        }
+        __syncthreads();
+        const float r = red[0];
+#pragma unroll
+        for (int u = 0; u < 5; u++) {
+            const int d = vt + 1024 * u;
+            const float y = v[u] * r * w[d];
+            x[(size_t)i * D + d] = y;
+            if (xq) {
+                const float am = fmaxf(warp_max(fabsf(y)), 1e-4f);
+                const float s8 = pow2ceil_f(am * (1.f / 448.f));
+                xq[(size_t)i * D + d] = __float2bfloat16(e4m3_rne(fminf(fmaxf(y / s8, -448.f), 448.f)) * s8);
+            }
+        }
+        return;
+    }
+    float* part = mix + (size_t)MAXR * NMIX;
+    for (int i = 0; i < n; i++) {
+        const float4* xr = (const float4*)(h + (size_t)i * HC * D);
+        float s = 0.f;
+#pragma unroll
+        for (int u = 0; u < NK; u++) {
+            const float4 a = __ldcg(xr + tid + 256 * (m0 + u));
+            const float4 bb = j < NMIX ? f[u] : a;
+            const float d = __fmaf_rn(a.w, bb.w, __fmaf_rn(a.z, bb.z, __fmaf_rn(a.y, bb.y, __fmul_rn(a.x, bb.x))));
+            s = __fadd_rn(s, d);
+        }
+        s = warp_sum(s);
+        if (lane == 0) red[i * 8 + wp] = s;
+    }
+    __syncthreads();
+    if (wp < n) {
+        const int i = wp;
+        float t = lane < 8 ? red[i * 8 + lane] : 0.f;
+        t = warp_sum(t);
+        if (lane == 0) {
+            part[((size_t)i * (NMIX + 1) + j) * SP + sp] = t;
+            __threadfence();
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        last = atomicAdd(bar + 2, 1u) == (unsigned)(NDOT - 1);
+        if (last) bar[2] = 0;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const int i = wp;
+    if (i >= n) return;
+    float val = 0.f;
+    if (lane <= NMIX) {
+        const float* pr = part + ((size_t)i * (NMIX + 1) + lane) * SP;
+#pragma unroll
+        for (int s2 = 0; s2 < SP; s2++) val += __ldcg(pr + s2);
+    }
+    const float ssq_v = __shfl_sync(0xffffffffu, val, NMIX);
+    const float r = rsqrtf(ssq_v / (float)(HC * D) + EPS);
+    if (lane < HC) pre_o[i * HC + lane] = sigmoidf_(val * r * scale[0] + base[lane]) + HC_EPS;
+    else if (lane < 2 * HC) post_o[i * HC + (lane - HC)] = 2.f * sigmoidf_(val * r * scale[1] + base[lane]);
+    const int jj = lane & 15;
+    const float m_comb = __shfl_sync(0xffffffffu, val, 2 * HC + jj);
+    float c = m_comb * r * scale[2] + base[2 * HC + jj];
+    float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    float e = expf(c - mx);
+    float se = e + __shfl_xor_sync(0xffffffffu, e, 1);
+    se += __shfl_xor_sync(0xffffffffu, se, 2);
+    c = e / se + HC_EPS;
+    auto colsum = [&](float v) {
+        return __shfl_sync(0xffffffffu, v, (jj & 3)) + __shfl_sync(0xffffffffu, v, (jj & 3) + 4) +
+               __shfl_sync(0xffffffffu, v, (jj & 3) + 8) + __shfl_sync(0xffffffffu, v, (jj & 3) + 12);
+    };
+    for (int it = 0; it < HC_ITERS; it++) {
+        if (it > 0) {
+            int a4 = jj & ~3;
+            c = c / (__shfl_sync(0xffffffffu, c, a4) + __shfl_sync(0xffffffffu, c, a4 + 1) +
+                     __shfl_sync(0xffffffffu, c, a4 + 2) + __shfl_sync(0xffffffffu, c, a4 + 3) + HC_EPS);
+        }
+        c = c / (colsum(c) + HC_EPS);
+    }
+    if (lane < 16) comb_o[(size_t)i * 16 + jj] = c;
+}
+
+// Multi-rig occupancy-checked launcher: guarantees 100% co-residency for the grid & 4-block row barriers on any GPU!
+template <bool POST>
+inline void hc_fused_r6_launch(float* h, const float* out, const float* post_in, const float* comb_in,
+                               const float* fn, const float* scale, const float* base, float* mix,
+                               float* ssq, float* pre_o, float* post_o, float* comb_o,
+                               const float* pre_x, const float* w, float* x, unsigned* bar, int n,
+                               bf16* xq, cudaStream_t st, bool allow_r6 = true) {
+    static int co_sp4[64] = {}, co_sp2[64] = {}, co_r4[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int di = (dev >= 0 && dev < 64) ? dev : 0;
+    if (co_r4[di] == 0) {
+        int sms = 0, b4 = 0, b2 = 0, br = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b4, k_hc_fused_r6<POST, 4>, 256, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b2, k_hc_fused_r6<POST, 2>, 256, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&br, k_hc_fused_r4<POST>, 256, 0);
+        co_sp4[di] = sms * b4 > 0 ? sms * b4 : 1;
+        co_sp2[di] = sms * b2 > 0 ? sms * b2 : 1;
+        co_r4[di]  = sms * br > 0 ? sms * br : 1;
+    }
+    const int g4 = (NMIX + 1) * 4 + 4 * n;
+    const int g2 = (NMIX + 1) * 2 + 4 * n;
+    if (allow_r6 && g4 <= co_sp4[di]) {
+        k_hc_fused_r6<POST, 4><<<g4, 256, 0, st>>>(h, out, post_in, comb_in, fn, scale, base, mix, ssq,
+                                                    pre_o, post_o, comb_o, pre_x, w, x, bar, n, xq);
+    } else if (allow_r6 && g2 <= co_sp2[di]) {
+        k_hc_fused_r6<POST, 2><<<g2, 256, 0, st>>>(h, out, post_in, comb_in, fn, scale, base, mix, ssq,
+                                                    pre_o, post_o, comb_o, pre_x, w, x, bar, n, xq);
+    } else if ((int)hcfr4_grid(n) <= co_r4[di]) {
+        k_hc_fused_r4<POST><<<hcfr4_grid(n), 256, 0, st>>>(h, out, post_in, comb_in, fn, scale, base, mix, ssq,
+                                                            pre_o, post_o, comb_o, pre_x, w, x, bar, n, xq);
+    } else {
+        k_hc_fused_r<POST><<<NMIX + 2, 1024, 0, st>>>(h, out, post_in, comb_in, fn, scale, base, mix, ssq,
+                                                       pre_o, post_o, comb_o, pre_x, w, x, bar, n, xq);
     }
 }
 

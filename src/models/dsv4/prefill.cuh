@@ -106,7 +106,7 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
             if (am_all) am_all->insert(am_all->end(), am.begin(), am.end());
             out = am[n - 1];
         } else {
-            head_rows(E, nr - 1, 1, &out, nullptr, nullptr);
+            head_rows(E, nr - 1, 1, &out, nullptr, nullptr, /*allow_shard=*/true);
         }
         if (pf_on()) {
             g_pf.head += ms_since(tf);

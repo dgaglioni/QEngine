@@ -7,34 +7,65 @@ static const bool E_cpv_off = getenv("DSV4_NOCPV") != nullptr;
 // [dsv4-200-cp1] one host poller + a device flag (dflag: the card's [NL x 16] ints, nullptr = off); default on since
 // [d14-defaults] (bit-identical), DSV4_CP1=0 = the old all-blocks poll
 static const bool E_cp1_on = seedtier::env_switch(getenv("DSV4_CP1"), true);
+// Wave 4A: per-row local X5 reduction (DSV4_X5_ROW=1 default; =0 falls back to per-choice k_ypush/k_ypull_n)
+static const bool E_x5_row = seedtier::env_switch(getenv("DSV4_X5_ROW"), true);
 static void comb_post(cudaStream_t st, const float* y, const float* ycold, const int* yflag, int seq, const float* shared,
-                      int R, float* out, float* h, const float* post, const float* comb, int* dflag = nullptr) {
+                      int R, float* out, float* h, const float* post, const float* comb, int* dflag = nullptr,
+                      bool single_y = false, const int* p_seq = nullptr) {
     if (E_cp1_on && dflag && !E_cpv_off) {
-        k_moe_comb_post_v1<4><<<cdiv((size_t)R * D / 4, 256), 256, 0, st>>>(y, ycold, yflag, seq, shared, R, out, h, post,
-                                                                            comb, dflag);
+        if (single_y)
+            k_moe_comb_post_v1<4, true><<<cdiv((size_t)R * D / 4, 256), 256, 0, st>>>(y, ycold, yflag, seq, shared, R, out, h, post,
+                                                                                     comb, dflag, p_seq);
+        else
+            k_moe_comb_post_v1<4, false><<<cdiv((size_t)R * D / 4, 256), 256, 0, st>>>(y, ycold, yflag, seq, shared, R, out, h, post,
+                                                                                      comb, dflag, p_seq);
         return;
     }
-    if (E_cpv_off) k_moe_comb_post<<<cdiv((size_t)R * D, 256), 256, 0, st>>>(y, ycold, yflag, seq, shared, R, out, h, post, comb);
-    else k_moe_comb_post_v<4><<<cdiv((size_t)R * D / 4, 256), 256, 0, st>>>(y, ycold, yflag, seq, shared, R, out, h, post, comb);
+    if (E_cpv_off) k_moe_comb_post<<<cdiv((size_t)R * D, 256), 256, 0, st>>>(y, ycold, yflag, seq, shared, R, out, h, post, comb, p_seq);
+    else k_moe_comb_post_v<4><<<cdiv((size_t)R * D / 4, 256), 256, 0, st>>>(y, ycold, yflag, seq, shared, R, out, h, post, comb, p_seq);
 }
 static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     cudaStream_t st = c.st;
     auto t0 = clk::now();
     if (E->o.dyn && !tl_cap && !E->dyn_bnd.load(std::memory_order_relaxed)) dyn_apply(E, c, W);   // R10 graph / R11 eager one row: at the step boundary
+    const bool ra = E->ra_on;
+    const bool shs = !E_shs_off;
+    // Wave 4F/4G: BF16 X4 + zero-recompute k_route_pub from c.d_xqs (bit-exact FP8-rounded BF16 from k_hc_fused(_r4))
+    static const bool x4_bf_off = getenv("DSV4_NOX4BF") != nullptr;
+    const bool x4_bf = !x4_bf_off && E->fp4_mma && !c.ndyn && !E->psplit && ((R == 1 && !E_hcf_off) || hcfr_on(R));
+    auto shared_expert = [&](cudaStream_t ss) {
+        const bf16* xqs_in = ((R == 1 && !E_hcf_off) || hcfr_on(R)) ? c.d_xqs : nullptr;
+        linq(c, W.sh_w1, c.x, D, R, c.d_shg, 2 * INTER, 0, xqs_in,
+             ss == st ? nullptr : ss);   // [w1; w3]: g in columns 0 .. 2303, u in 2304 .. 4607 (R10/W4A: x quantized by mHC)
+        if (!W.sh_w2.si && !W.sh_w2.sq && !E_fuse_off && !E_gluq_off) {
+            bf16* sh_xb = (ss == st) ? c.xb : c.xbs;
+            k_glu_rows_q<<<cdiv((size_t)R * INTER, 256), 256, 0, ss>>>(c.d_shg, c.ones, R, sh_xb);
+            linq(c, W.sh_w2, c.d_shg + (size_t)R * 2 * INTER, INTER, R, c.d_shy, D, 0, sh_xb, ss == st ? nullptr : ss);
+        } else {
+            k_glu_rows<<<cdiv((size_t)R * INTER, 256), 256, 0, ss>>>(c.d_shg, c.ones, R, c.d_shg + (size_t)R * 2 * INTER);
+            linq(c, W.sh_w2, c.d_shg + (size_t)R * 2 * INTER, INTER, R, c.d_shy, D, 0, nullptr, ss == st ? nullptr : ss);
+        }
+    };
+    const bool early = ra && early_on(E, l + 1, R);
+    // [d14-200-i1-link] layer l+1's logits for the link lane's pull thread (ridge map on this card, or the router itself)
+    const bool lkp = ra && lk_on_shape(E, l + 1, R);
+    // Wave 4G: Run critical-path router + route D2H + X4 push with 100% exclusive GPU SMs & BW FIRST
+    // (launching shared_expert before gate_w stole SMs/BW and delayed CPU wakeup by +0.64-1.01 ms/pass!).
     float* logits = c.f32tmp2;
     lin32(c, W.gate_w, NE, D, c.x, D, R, logits, NE);
     if (g_rec_dx && R == 1) k_rec<<<D / 256, 256, 0, st>>>(c.x, g_rec_dx + (((size_t)(tl_rec_s % REC_T) * NL + l) * 2) * D);
     int* rids = (int*)c.d_rpack;
     float* rw = (float*)(rids + MAXR * TOPK);
     float* xq = rw + MAXR * TOPK;
-    const bool ra = E->ra_on;
     char* hrp = ra ? E->h_rp[l] : c.h_rpack;
     if (ra && !E_rp_off && !E->img_on) {   // ([dsv4-images]: k_route knows the bias of images) R10: routing + q_fp8 + the host pack (mapped writes) + flag in one launch (bit-identical)
         char* drp = E->d_rp[l];
-        k_route_pub<<<route_pub_grid(R, true), 384, 0, st>>>(
-            logits, W.gate_b, R, c.x, rids, rw, xq, (int*)drp, (float*)(drp + (size_t)MAXR * TOPK * 4),
+        const bool fast_xqs = x4_bf && g_xh16;
+        k_route_pub<<<route_pub_grid(R, true, fast_xqs), 384, 0, st>>>(
+            logits, W.gate_b, R, c.x, rids, rw, fast_xqs ? nullptr : xq, (int*)drp, (float*)(drp + (size_t)MAXR * TOPK * 4),
             (float*)(drp + (size_t)MAXR * TOPK * 8), c.d_cnt, E->d_rflag + l * 16, kseq(E), W.d_slot, E->o.car_margin,
-            (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w, g_xh16, nullptr, nullptr, nullptr);
+            (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w, g_xh16, nullptr, nullptr, nullptr,
+            tl_mr_cap ? &c.d_sctx->seq : nullptr, fast_xqs ? c.d_xqs : nullptr);
     } else {
     k_route<<<cdiv((size_t)R * 32, 256), 256, 0, st>>>(logits, W.gate_b, R, rids, rw, W.d_slot, E->o.car_margin,
                                                         (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w, img_mask(E, c, 0), W.gate_bv);
@@ -43,33 +74,6 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     if (ra || pred_on(E, R))   // routing pack landed (run-ahead: host wakes; else the prefetch stops)
         k_flag<<<1, 1, 0, st>>>(E->d_rflag + l * 16, kseq(E));
     }
-    const bool early = ra && early_on(E, l + 1, R);
-    // [d14-200-i1-link] layer l+1's logits for the link lane's pull thread (ridge map on this card, or the router itself)
-    const bool lkp = ra && lk_on_shape(E, l + 1, R);
-    if (early || lkp) {   // R11: layer l+1's router on this layer's FFN input, beside the expert phase (the GPU waits for the lane)
-        const Layer& W2 = E->L[l + 1];
-        cudaStream_t s2 = c.st2;
-        const bf16* gw = lkp && E->lk->dW[l + 1] ? E->lk->dW[l + 1] : W2.gate_w;
-        DCK(cudaEventRecord(c.ev_e0, st));
-        DCK(cudaStreamWaitEvent(s2, c.ev_e0, 0));
-        switch (R) {   // ([dsv4-dec1-pfmr]: R rows with DSV4_EARLYMR)
-            case 1: k_gemv_f32k<1, 4><<<cdiv(NE, 2), 256, 0, s2>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
-            case 2: k_gemv_f32k<2, 4><<<cdiv(NE, 2), 256, 0, s2>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
-            case 3: k_gemv_f32k<3, 4><<<cdiv(NE, 2), 256, 0, s2>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
-            case 4: k_gemv_f32k<4, 4><<<cdiv(NE, 2), 256, 0, s2>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
-            case 5: k_gemv_f32k<5, 4><<<cdiv(NE, 2), 256, 0, s2>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
-            default: k_gemv_f32k<6, 4><<<cdiv(NE, 2), 256, 0, s2>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
-        }
-        if (lkp)   // + the ridge bias (in place: the prefetch's routing below reads the same logits), to the host, flag
-            lkdev::k_link_pub<<<1, NE, 0, s2>>>(c.d_elg, E->lk->dW[l + 1] ? E->lk->db[l + 1] : nullptr, R,
-                                                E->lk->d_lz + (size_t)(l + 1) * PRED_ROWS * NE, E->lk->d_lzf + (l + 1) * 16, kseq(E));
-        if (early)
-        k_route_pub<<<route_pub_grid(R, false), 384, 0, s2>>>(c.d_elg, W2.gate_b, R, nullptr, c.d_epid, c.d_epw, nullptr,
-                                                              E->d_hpred2 + (l + 1) * PRED_STRIDE, nullptr, nullptr,
-                                                              c.d_cnt + 1, E->d_pflag2 + (l + 1) * 16, kseq(E), W2.d_slot,
-                                                              E->o.car_margin, (c.ndyn || E->psplit) ? W2.d_dslot : nullptr, E->o.drop_w);
-        DCK(cudaEventRecord(c.ev_e1, s2));
-    }
     const bool lkl = ra && lk_on_shape(E, l, R);   // [d14-200-i1-link] this layer has pulls: patch / revert the pool tables
     const int* h_ids = (const int*)hrp;
     const float* h_w = (const float*)(h_ids + MAXR * TOPK);
@@ -77,26 +81,49 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     if (E->tm && !ra) DCK(cudaEventRecord(c.tp1, st));   // before ev_route: complete when the host wakes up
     if (R <= MAXR) PP(l, 8, st);
     if (!tl_cap) DCK(cudaEventRecord(c.ev_route, st));
-    // R17: the shared expert on the side stream beside the routed experts (it needs only c.x); joined before the combine.
-    // R18 (review r17 L8 / L11): one body for both streams; the fork comes after the X4 push to the other cards
-    const bool shs = !E_shs_off;
-    auto shared_expert = [&](cudaStream_t ss) {
-        linq(c, W.sh_w1, c.x, D, R, c.d_shg, 2 * INTER, 0, R == 1 && !E_hcf_off ? c.d_xqs : nullptr,
-             ss == st ? nullptr : ss);   // [w1; w3]: g in columns 0 .. 2303, u in 2304 .. 4607 (R10: x quantized by mHC)
-        k_glu_rows<<<cdiv((size_t)R * INTER, 256), 256, 0, ss>>>(c.d_shg, c.ones, R, c.d_shg + (size_t)R * 2 * INTER);
-        linq(c, W.sh_w2, c.d_shg + (size_t)R * 2 * INTER, INTER, R, c.d_shy, D, 0, nullptr, ss == st ? nullptr : ss);
-    };
+    const bool x5_row = E_x5_row && E->xsplit && E->fp4_mma && !c.ndyn && !E_gluq_off && ra && !E_hcf_off &&
+                        E_cp1_on && c.d_cpflag != nullptr && !E_cpv_off;
     // GPU: hot experts + shared expert (queued now, run while the CPU works)
     const size_t XB = expert_bytes(XF_FP4);
     const int* ls = W.d_ls[W.card];
     const unsigned xtag = (E->xseq * 64u + (unsigned)l) * 8u + 4u;   // X4 (x / ids / w), X5 = + 1 (choice rows)
     const int* dls = E->psplit ? W.d_dls[W.card] : W.d_dslot;   // R16: the owner's pool table (local slot indices)
     if (E->xsplit || E->psplit) {   // R9: x / ids / w to the other cards first (their experts start ~5 us later)
-        XSeg g4 = xseg({{xq, D, D, 0, -1}, {rids, TOPK, TOPK, 0, -1}, {rw, TOPK, TOPK, 0, -1}});
+        XSeg g4 = x4_bf
+                      ? xseg({{c.d_xqs, D / 2, D / 2, 0, -1}, {rids, TOPK, TOPK, 0, -1}, {rw, TOPK, TOPK, 0, -1}})
+                      : xseg({{xq, D, D, 0, -1}, {rids, TOPK, TOPK, 0, -1}, {rw, TOPK, TOPK, 0, -1}});
         PeerDst dst;
         for (int j = 0; j < (int)E->cards.size(); j++)
             if (j != W.card) dst.add(E->cards[j].rx4);
         xpush_all(c, g4, R, dst, xtag);
+    }
+    // Wave 4G/4H: Fork early L+1 L3 prefetch router FIRST on c.sxc (tiny 12 us GEMV -> earliest pflag2 -> +100 MB L3 prefetch!),
+    // THEN shared_expert on c.st2 — both strictly AFTER critical-path router + route D2H + X4 push.
+    if (early || lkp) {
+        const Layer& W2 = E->L[l + 1];
+        cudaStream_t se = ((!tl_cap || tl_mr_cap) && c.sxc) ? c.sxc : c.st2;
+        const bf16* gw = lkp && E->lk->dW[l + 1] ? E->lk->dW[l + 1] : W2.gate_w;
+        DCK(cudaEventRecord(c.ev_e0, st));
+        DCK(cudaStreamWaitEvent(se, c.ev_e0, 0));
+        switch (R) {   // ([dsv4-dec1-pfmr]: R rows with DSV4_EARLYMR)
+            case 1: k_gemv_f32k<1, 4><<<cdiv(NE, 2), 256, 0, se>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
+            case 2: k_gemv_f32k<2, 4><<<cdiv(NE, 2), 256, 0, se>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
+            case 3: k_gemv_f32k<3, 4><<<cdiv(NE, 2), 256, 0, se>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
+            case 4: k_gemv_f32k<4, 4><<<cdiv(NE, 2), 256, 0, se>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
+            case 5: k_gemv_f32k<5, 4><<<cdiv(NE, 2), 256, 0, se>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
+            default: k_gemv_f32k<6, 4><<<cdiv(NE, 2), 256, 0, se>>>(gw, NE, D, c.x, D, c.d_elg, NE); break;
+        }
+        if (lkp)   // + the ridge bias (in place: the prefetch's routing below reads the same logits), to the host, flag
+            lkdev::k_link_pub<<<1, NE, 0, se>>>(c.d_elg, E->lk->dW[l + 1] ? E->lk->db[l + 1] : nullptr, R,
+                                                E->lk->d_lz + (size_t)(l + 1) * PRED_ROWS * NE, E->lk->d_lzf + (l + 1) * 16, kseq(E));
+        if (early)
+        k_route_pub<<<route_pub_grid(R, false), 384, 0, se>>>(c.d_elg, W2.gate_b, R, nullptr, c.d_epid, c.d_epw, nullptr,
+                                                              E->d_hpred2 + (l + 1) * PRED_STRIDE, nullptr, nullptr,
+                                                              c.d_cnt + 1, E->d_pflag2 + (l + 1) * 16, kseq(E), W2.d_slot,
+                                                              E->o.car_margin, (c.ndyn || E->psplit) ? W2.d_dslot : nullptr, E->o.drop_w,
+                                                              0, nullptr, nullptr, nullptr,
+                                                              tl_mr_cap ? &c.d_sctx->seq : nullptr);
+        DCK(cudaEventRecord(c.ev_e1, se));
     }
     if (shs) {
         DCK(cudaEventRecord(c.ev_s0, st));
@@ -109,7 +136,7 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     const bool nofp4 = E->gg && c.used_slots == 0 && !E->xsplit;
     if (nofp4) {
     } else if (E->fp4_mma) {
-        mxfp4_decode_w13(c.d_mx_plan, rids, ls, xq, R, c.slots, XB, c.d_mx_xb, c.d_gu, st);
+        mxfp4_decode_w13(c.d_mx_plan, rids, ls, x4_bf ? nullptr : xq, R, c.slots, XB, x4_bf ? c.d_xqs : c.d_mx_xb, c.d_gu, st);
         if (E->xray.on) E->xray.mxfp4_mma_calls.fetch_add(1, std::memory_order_relaxed);
     } else k_moe_gemv5<8><<<dim3(2 * INTER / 64, TOPK * R), 256, 0, st>>>(xq, 0, rids, ls, c.slots, XB, c.d_gu);   // round 5: coalesced
     if (E->xsplit) {   // R9: the other cards run their slots' experts of this layer on a copy of xq / ids / w
@@ -120,13 +147,16 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
             int* kids = (int*)k.d_rpack;
             float* kw = (float*)(kids + MAXR * TOPK);
             float* kxq = kw + MAXR * TOPK;
-            xpull(k, xseg({{kxq, D, D, 0, -1}, {kids, TOPK, TOPK, 0, -1}, {kw, TOPK, TOPK, 0, -1}}), R, k.rx4, xtag);
+            if (x4_bf)
+                xpull(k, xseg({{k.d_mx_xb, D / 2, D / 2, 0, -1}, {kids, TOPK, TOPK, 0, -1}, {kw, TOPK, TOPK, 0, -1}}), R, k.rx4, xtag);
+            else
+                xpull(k, xseg({{kxq, D, D, 0, -1}, {kids, TOPK, TOPK, 0, -1}, {kw, TOPK, TOPK, 0, -1}}), R, k.rx4, xtag);
             const int* kls = W.d_ls[j];
             if (E->fp4_mma) {
-                mxfp4_decode_w13(k.d_mx_plan, kids, kls, kxq, R, k.slots, XB, k.d_mx_xb, k.d_gu, k.st);
+                mxfp4_decode_w13(k.d_mx_plan, kids, kls, x4_bf ? nullptr : kxq, R, k.slots, XB, k.d_mx_xb, k.d_gu, k.st);
                 if (E->xray.on) E->xray.mxfp4_mma_calls.fetch_add(1, std::memory_order_relaxed);
                 if (!E_gluq_off) {
-                    mxfp4_decode_glu_w2(k.d_mx_plan, k.d_gu, kw, kids, kls, R, k.slots, XB, k.d_mx_hb, k.d_yx, k.st);
+                    mxfp4_decode_glu_w2(k.d_mx_plan, k.d_gu, kw, kids, kls, R, k.slots, XB, k.d_mx_hb, k.d_yx, k.st, !x5_row);
                 } else {
                     k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, k.st>>>(k.d_gu, kw, kids, kls, R, k.d_hh, nullptr);
                     q_fp8(k.st, k.d_hh, INTER, R * TOPK, INTER, k.d_hh, INTER, nullptr, 0);
@@ -142,8 +172,17 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
                 }
                 k_moe_gemv5<8><<<dim3(D / 64, TOPK * R), 256, 0, k.st>>>(k.d_hh, 1, kids, kls, k.slots, XB, k.d_yx);
             }
-            k_ypush<<<R * TOPK, 256, 0, k.st>>>(kids, kls, k.d_yx, c.rx5 + (size_t)j * MAXR * TOPK * YW,
-                                                 c.rx5h + (size_t)j * MAXR * TOPK, xtag + 1);
+            if (x5_row)
+                k_ypush_row<<<dim3(R, !E->vg_nopeer ? 4 : 1), 256, 0, k.st>>>(
+                    kids, kls, k.d_yx, c.rx5 + (size_t)j * MAXR * TOPK * YW,
+                    c.rx5h + (size_t)j * MAXR * TOPK,
+                    tl_mr_cap ? ((xtag + 1) & 511u) : (xtag + 1),
+                    tl_mr_cap ? &k.d_sctx->xseq : nullptr);
+            else
+                k_ypush<<<R * TOPK, 256, 0, k.st>>>(kids, kls, k.d_yx, c.rx5 + (size_t)j * MAXR * TOPK * YW,
+                                                    c.rx5h + (size_t)j * MAXR * TOPK,
+                                                    tl_mr_cap ? ((xtag + 1) & 511u) : (xtag + 1),
+                                                    tl_mr_cap ? &k.d_sctx->xseq : nullptr);
             xgate_push(k, c.rx5h + (size_t)j * MAXR * TOPK, xtag + 1);
             xlog(k, "expert rows push", xtag + 1);
         }
@@ -199,7 +238,7 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
                                                                      c.d_gu);
     xlog(c, "own: gate GEMV", xtag);
     if (!nofp4 && E->fp4_mma && !c.ndyn && !E_gluq_off) {
-        mxfp4_decode_glu_w2(c.d_mx_plan, c.d_gu, rw, rids, ls, R, c.slots, XB, c.d_mx_hb, c.d_yx, st);
+        mxfp4_decode_glu_w2(c.d_mx_plan, c.d_gu, rw, rids, ls, R, c.slots, XB, c.d_mx_hb, c.d_yx, st, !x5_row);
         xlog(c, "own: fused GLU+w2", xtag);
     } else {
         if (!E_gluq_off)
@@ -242,19 +281,25 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
                 sd[ns++] = j;
                 xgate_pull(c, c.rx5h + (size_t)j * MAXR * TOPK, xtag + 1);
             }
-        if (ns <= 2) k_ypull<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, sd[0], sd[1], xtag + 1, c.d_yx);
-        else k_ypull_n<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, nc, W.card, xtag + 1, c.d_yx);
+        const unsigned yt = tl_mr_cap ? ((xtag + 1) & 511u) : (xtag + 1);
+        const unsigned* ypx = tl_mr_cap ? &c.d_sctx->xseq : nullptr;
+        if (x5_row)
+            k_ypull_row_n<<<dim3(R, !E->vg_nopeer ? 4 : 1), 256, 0, st>>>(
+                rids, ls, c.d_yx, c.rx5, c.rx5h, MAXR * TOPK, nc, W.card, yt, c.ao, ypx);
+        else if (ns <= 2) k_ypull<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, sd[0], sd[1], yt, c.d_yx, ypx);
+        else k_ypull_n<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, nc, W.card, yt, c.d_yx, ypx);
         xlog(c, "expert rows pull", xtag + 1);
     }
     if (R <= MAXR) PP(l, 9, st);
     if (early || lkp) DCK(cudaStreamWaitEvent(st, c.ev_e1, 0));   // c.x and the side stream's buffers are reused next layer
     if (ra) {   // the combine waits on the GPU for the CPU lane's result: the host continues enqueueing
         if (!E_hcf_off)   // R10: + the FFN post (h update) in the same launch
-            comb_post(st, c.d_yx, E->d_hy[l], E->d_yflag + l * 16, kseq(E), c.d_shy, R, c.ao, c.h, c.fpost, c.fcomb,
-                      c.d_cpflag ? c.d_cpflag + l * 16 : nullptr), xlog(c, "combine after the CPU lane", xtag);
+            comb_post(st, x5_row ? c.ao : c.d_yx, E->d_hy[l], E->d_yflag + l * 16, kseq(E), c.d_shy, R, c.ao, c.h, c.fpost, c.fcomb,
+                      c.d_cpflag ? c.d_cpflag + l * 16 : nullptr, x5_row, tl_mr_cap ? &c.d_sctx->seq : nullptr),
+                xlog(c, "combine after the CPU lane", xtag);
         else
         k_moe_comb_wait<<<cdiv((size_t)R * D, 256), 256, 0, st>>>(c.d_yx, E->d_hy[l], E->d_yflag + l * 16, kseq(E),
-                                                                   c.d_shy, R, c.ao);
+                                                                   c.d_shy, R, c.ao, tl_mr_cap ? &c.d_sctx->seq : nullptr);
         return;
     }
     // host: wait for the routing, run the cold experts

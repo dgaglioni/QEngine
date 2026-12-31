@@ -840,6 +840,7 @@
                   explicit_nt ? " (kept explicit thread count)" : "");
         }
         E->o.cpu_threads = (int)E->cpu_map.lane_cpus.size();
+        if (E->eg_nvme) E->egr.pin_os(E->cpu_map.os_cpus);
         E->runahead = false;   // run-ahead decode comes with the enqueue thread (alone ~1 % slower than the synchronous path, R3-3)
         E->enq_thread = getenv("DSV4_NOENQT") == nullptr;   // R9 default (R9-5); DSV4_NOENQT=1: one host thread
         if (E->enq_thread) {
@@ -856,8 +857,23 @@
                     logf_("warning: no dedicated CPU for enqueue thread: it runs unpinned\n");
                 }
                 int seen = 0;
+                const int enq_spin_ov = getenv("DSV4_ENQ_SPIN_US") ? atoi(getenv("DSV4_ENQ_SPIN_US")) : 0;
+                const int enq_spin_us = (!E->cpu_map.enq_cpus.empty() && E->cpu_map.default_spin_us > 0) ? std::max(0, enq_spin_ov) : 0;
                 while (true) {
-                    E->enq_go.wait(seen, std::memory_order_acquire);
+                    if (enq_spin_us > 0 && E->enq_go.load(std::memory_order_acquire) == seen) {
+                        const auto ts = clk::now();
+                        while (E->enq_go.load(std::memory_order_acquire) == seen) {
+#if defined(__x86_64__) || defined(_M_X64)
+                            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                            asm volatile("yield" ::: "memory");
+#endif
+                            if (std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - ts).count() >= enq_spin_us)
+                                break;
+                        }
+                    }
+                    if (E->enq_go.load(std::memory_order_acquire) == seen)
+                        E->enq_go.wait(seen, std::memory_order_acquire);
                     seen = E->enq_go.load(std::memory_order_acquire);
                     if (E->enq_quit) return;
                     const auto tq = clk::now();
@@ -874,10 +890,14 @@
         // measured the mix slower (verify passes' lane +12-30 %, unexplained)
         // [dsv4-pd2] two cards: the graph's one-peer head split needs the step_graph NC >= 2 fix; without it the
         // graph would combine a peer word no peer writes (ll_wait never returns)
-        E->graph = getenv("DSV4_NOGRAPH") == nullptr && E->enq_thread && E->eg_nvme &&
+        E->mrgraph_cfg = getenv("DSV4_NOGRAPH") == nullptr && !E_mrgraph_off && E->enq_thread && E->eg_nvme &&
+                         o.dump.empty() && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3);
+        E->graph = !E->mrgraph_cfg && getenv("DSV4_NOGRAPH") == nullptr && E->enq_thread && E->eg_nvme &&
                    (!E->dspark || getenv("DSV4_DSGRAPH") != nullptr) && o.dump.empty() &&
                    E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3);
-        if (getenv("DSV4_NOGRAPH") == nullptr && !E->graph)
+        if (E->mrgraph_cfg)
+            logf_("Wave 4C: static parameterized multi-R per-card CUDA graphs enabled (R=1..%d, DSpark + sampling; DSV4_MRGRAPH=0 off)\n", MAXR);
+        else if (getenv("DSV4_NOGRAPH") == nullptr && !E->graph)
             logf_("step graph off (needs the enqueue thread, NVMe Engram rows, the attention split over the cards)\n");
         if (E->graph) logf_("decode step as one CUDA graph over the cards (captured one step ahead)\n");
         E->graph_cfg = E->graph;
@@ -987,9 +1007,16 @@
     // gate rerun: one MADV_WILLNEED over the table read only ~4 MB (mincore 0.6 % at the first prefill): the kernel caps
     // a WILLNEED readahead at max(ra_pages, io_pages) per call, so the table is advised in 128 KB steps (each submits
     // its reads and returns; ~5,500 calls)
-    if (E->embed_q && !env_on("DSV4_NOEMBRA")) {
-        const uintptr_t pg = 4096, a0 = (uintptr_t)E->embed_q & ~(pg - 1), a1 = (uintptr_t)E->embed_q + (size_t)V * (D / 32) * 34;
-        for (uintptr_t a = a0; a < a1; a += 128 << 10) madvise((void*)a, std::min<uintptr_t>(128 << 10, a1 - a), MADV_WILLNEED);
+    if (!env_on("DSV4_NOEMBRA")) {
+        const uintptr_t pg = 4096;
+        if (E->embed_q) {
+            const uintptr_t a0 = (uintptr_t)E->embed_q & ~(pg - 1), a1 = (uintptr_t)E->embed_q + (size_t)V * (D / 32) * 34;
+            for (uintptr_t a = a0; a < a1; a += 128 << 10) madvise((void*)a, std::min<uintptr_t>(128 << 10, a1 - a), MADV_WILLNEED);
+        } else if (E->embed) {
+            // Wave 4O: Keep native BF16 embed.weight (1.32 GB) hot in page cache too so emb_row never page-faults on decode!
+            const uintptr_t a0 = (uintptr_t)E->embed & ~(pg - 1), a1 = (uintptr_t)E->embed + (size_t)V * D * 2;
+            for (uintptr_t a = a0; a < a1; a += 128 << 10) madvise((void*)a, std::min<uintptr_t>(128 << 10, a1 - a), MADV_WILLNEED);
+        }
     }
     if (getenv("DSV4_EGMIRROR") && *getenv("DSV4_EGMIRROR") && !g_egm_seen)   // review pf17b L5
         logf_("warning: DSV4_EGMIRROR ignored: no GGUF Engram tables read from the disk in this configuration\n");

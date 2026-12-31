@@ -16,4 +16,10 @@ void samp_rows(void* dev, const float* logits, int v, int m, int* tokens_dev, cu
 // (count = accepted drafts + 1); the stream must be synchronized before emit_host is read
 void samp_accept(void* dev, const float* logits, int v, const int* in_tokens_host, int k, int pos, int eos0, int eos1,
                  int* emit_host, cudaStream_t st);
+// Wave 4O: Multi-GPU sharded top-k + merge (each card computes top-64 on its V/NC slice and copies only m*512 B pairs!)
+float* samp_pairs_ptr(void* dev);
+void samp_topk_shard(const float* logits, int v, int m, int vocab_off, float* pairs, cudaStream_t st);
+void samp_rows_sharded(void* dev, int ngpu, int m, int* tokens_dev, cudaStream_t st);
+void samp_accept_sharded(void* dev, int ngpu, const int* in_tokens_host, int k, int pos, int eos0, int eos1,
+                         int* emit_host, cudaStream_t st);
 }  // namespace dsv4

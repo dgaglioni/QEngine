@@ -151,7 +151,7 @@ void CpuLane::start_mapped(const CpuCoreMap& map, int l3_mb_hint) {
     bar_go_.store(0, std::memory_order_relaxed);
     done_gen_.store(0, std::memory_order_relaxed);
     const int probed_mb = l3_mb_hint > 0 ? l3_mb_hint : detect_l3_mb(map);
-    l3_cap_bytes_ = (size_t)std::max(8, probed_mb) * (size_t)(768 * 1024);  // 75% of real aggregate L3!
+    l3_cap_bytes_ = (size_t)std::max(8, probed_mb) * (size_t)(896 * 1024);  // 87.5% of aggregate L3 (Probe C optimum!)
     isa_ = cpu_isa();
     scalar_mode_ = cpu_isa_force_scalar() || (isa_ < 0);
     use_fp4_f32_ = getenv("DSV4_CPU_FP32") && atoi(getenv("DSV4_CPU_FP32")) != 0;
@@ -282,7 +282,7 @@ void CpuLane::run(int R, const float* xq, int nj, const CpuJob* jobs, float* y) 
     static const bool noord = getenv("DSV4_NOPFORD") != nullptr;
     if (!pf_bases_.empty() && !noord && gs_.size() > 2) {
         const int ng = (int)gs_.size() - 1;
-        std::vector<std::pair<int, int>> key(ng);
+        std::pair<int, int> key[MAXR * TOPK];
         for (int q = 0; q < ng; q++) {
             int rk = 1 << 20;
             const uint8_t* b = jobs[gj_[gs_[q]]].base;
@@ -290,10 +290,11 @@ void CpuLane::run(int R, const float* xq, int nj, const CpuJob* jobs, float* y) 
                 if (pf_bases_[i] == b) { rk = i; break; }
             key[q] = {rk, q};
         }
-        std::stable_sort(key.begin(), key.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        std::stable_sort(key, key + ng, [](const auto& a, const auto& b) { return a.first < b.first; });
         gj2_.clear();
         gs2_.clear();
-        for (auto& kq : key) {
+        for (int qi = 0; qi < ng; qi++) {
+            const auto& kq = key[qi];
             gs2_.push_back((int)gj2_.size());
             for (int i = gs_[kq.second]; i < gs_[kq.second + 1]; i++) gj2_.push_back(gj_[i]);
         }

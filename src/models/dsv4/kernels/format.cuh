@@ -35,7 +35,7 @@ __device__ __forceinline__ float softplusf_(float x) { return x > 20.f ? x : log
 // q_fp8: x [n][K] (row stride ldx) -> FP8-rounded values; fp32 out (ldo) and/or bf16 out (ldb), in place allowed
 // [dsv4-rel2-p1] ob row of input row r = (brow + r) & bmask (a ring of window rows; defaults: row r)
 __global__ void k_q_fp8(const float* x, int ldx, int n, int K, float* o, int ldo, bf16* ob, int ldb, int brow = 0,
-                        int bmask = -1) {
+                        int bmask = -1, const int* p_brow = nullptr) {
     int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     int nb = K / 32;
     if (gw >= n * nb) return;
@@ -44,8 +44,9 @@ __global__ void k_q_fp8(const float* x, int ldx, int n, int K, float* o, int ldo
     float am = fmaxf(warp_max(fabsf(v)), 1e-4f);
     float s = pow2ceil_f(am * (1.f / 448.f));
     float y = e4m3_rne(fminf(fmaxf(v / s, -448.f), 448.f)) * s;
+    const int br = p_brow ? *p_brow : brow;
     if (o) o[(size_t)r * ldo + b * 32 + lane] = y;
-    if (ob) ob[(size_t)((brow + r) & bmask) * ldb + b * 32 + lane] = __float2bfloat16(y);   // exact (3-bit mantissa)
+    if (ob) ob[(size_t)((br + r) & bmask) * ldb + b * 32 + lane] = __float2bfloat16(y);   // exact (3-bit mantissa)
 }
 // [dsv4-pf8-xqh] k_q_fp8 (bf16 out, the same expressions) + the packed form of the same values: pc [n][K] E4M3 codes,
 // pe [n][K / 32] the power-of-2 block scale's exponent (s = 2^pe). k_fp8_unpk rebuilds the bf16 rows bit-exactly.
@@ -87,7 +88,8 @@ __global__ void k_fp8_unpk(const uint8_t* pc, const int8_t* pe, int n, int K, bf
 }
 // [dsv4-kvpack] k_q_fp4's arithmetic (in place on x; the same rounding) into a packed row
 // (format_kvpack.h). ob: packed rows, ob_rb bytes each
-__global__ void k_q_fp4_pk(float* x, int ldx, int n, int K, int blk, int e4m3s, uint8_t* ob, int ob_rb) {
+__global__ void k_q_fp4_pk(float* x, int ldx, int n, int K, int blk, int e4m3s, uint8_t* ob, int ob_rb,
+                           const int* p_row0 = nullptr) {
     int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     int nb = K / 32;
     if (gw >= n * nb) return;
@@ -114,14 +116,16 @@ __global__ void k_q_fp4_pk(float* x, int ldx, int n, int K, int blk, int e4m3s, 
     p[lane] = y;
     int code = e2m1_code(q, mq);
     int c2 = __shfl_down_sync(0xffffffffu, code, 1);
-    uint8_t* row = ob + (size_t)r * ob_rb;
+    const int r_dst = (p_row0 ? *p_row0 : 0) + r;
+    uint8_t* row = ob + (size_t)r_dst * ob_rb;
     if ((lane & 1) == 0) row[((size_t)b * 32 + lane) >> 1] = (uint8_t)(code | (c2 << 4));
     const int per32 = 32 / blk;   // scale byte index within this warp's 32 dims
     if (lane % blk == 0) row[K / 2 + b * per32 + lane / blk] = sb;
 }
 // q_fp4 per blk (16 or 32) along K, UE8M0 scale (e4m3s = 0) or E4M3 scale (compressed KV); in place on x;
 // optional bf16 copy
-__global__ void k_q_fp4(float* x, int ldx, int n, int K, int blk, int e4m3s, bf16* ob, int ldb) {
+__global__ void k_q_fp4(float* x, int ldx, int n, int K, int blk, int e4m3s, bf16* ob, int ldb,
+                        const int* p_row0 = nullptr) {
     int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     int per = 32 / blk;                       // groups per warp
     int nb = K / 32;
@@ -143,7 +147,8 @@ __global__ void k_q_fp4(float* x, int ldx, int n, int K, int blk, int e4m3s, bf1
     float q = fminf(fmaxf(v / s, -6.f), 6.f);
     float y = (q > 0.f ? 1.f : q < 0.f ? -1.f : 0.f) * rne_fp4_mag(fabsf(q)) * s;
     p[lane] = y;
-    if (ob) ob[(size_t)r * ldb + b * 32 + lane] = __float2bfloat16(y);
+    const int r_dst = (p_row0 ? *p_row0 : 0) + r;
+    if (ob) ob[(size_t)r_dst * ldb + b * 32 + lane] = __float2bfloat16(y);
 }
 
 // ---------------------------------------------------------------- norms / rope / elementwise
@@ -183,9 +188,10 @@ __device__ __forceinline__ void dsv4_rope_sc(int kind, int pos, int j, float& c,
 
 // rope on the last 64 dims of each head: x [n][nh][hd] (row stride ldx per token), positions pos0 + i * pstride;
 // inverse = conjugate
-__global__ void k_rope(float* x, int ldx, int n, int nh, int hd, int rkind, int pos0, int pstride, int inverse) {
+__global__ void k_rope(float* x, int ldx, int n, int nh, int hd, int rkind, int pos0, int pstride, int inverse,
+                       const int* p_pos = nullptr) {
     int i = blockIdx.x;
-    int p = pos0 + i * pstride;
+    int p = (p_pos ? *p_pos : pos0) + i * pstride;
     for (int t = threadIdx.x; t < nh * 32; t += blockDim.x) {
         int h = t >> 5, j = t & 31;
         float* q = x + (size_t)i * ldx + (size_t)h * hd + (hd - RD) + 2 * j;

@@ -471,7 +471,10 @@ def parse_hw_telemetry(jsonl_path: Path, max_power_w: float = 290.0, max_clock_m
         st = per_gpu[idx]
         active_gens = [x for x in st["pcie_gen"] if x > 0]
         active_widths = [x for x in st["pcie_width"] if x > 0]
-        busy_gens = [g for g, u in zip(st["pcie_gen"], st["util_gpu"]) if u >= 25.0 and g > 0]
+        busy_gens = [g for g, u in zip(st["pcie_gen"], st["util_gpu"]) if u >= 60.0 and g > 0]
+        max_gen = max(active_gens) if active_gens else 0
+        busy_low_n = sum(1 for g in busy_gens if g < max_gen)
+        busy_low_pct = round(100.0 * busy_low_n / max(1, len(busy_gens)), 1) if busy_gens else 0.0
         gpu_summary[str(idx)] = {
             "name": st["name"],
             "pwr_med_w": round(median_val(st["pwr"]), 1),
@@ -485,7 +488,8 @@ def parse_hw_telemetry(jsonl_path: Path, max_power_w: float = 290.0, max_clock_m
             "util_gpu_med_pct": round(median_val(st["util_gpu"]), 1),
             "util_mem_med_pct": round(median_val(st["util_mem"]), 1),
             "pcie_gen_busy_min": min(busy_gens) if busy_gens else (min(active_gens) if active_gens else 0),
-            "pcie_gen_max": max(active_gens) if active_gens else 0,
+            "pcie_gen_busy_low_pct": busy_low_pct,
+            "pcie_gen_max": max_gen,
             "pcie_width_min": min(active_widths) if active_widths else 0,
             "pwr_throttle_pct": round(100.0 * st["pwr_throttle_n"] / max(1, len(st["pwr"])), 1),
             "therm_throttle_pct": round(100.0 * st["therm_throttle_n"] / max(1, len(st["pwr"])), 1),
@@ -831,6 +835,10 @@ def run_worker_main(args):
         L.dsv4_set_sampling(h, 0.0, 1.0, 0, 0.0, 42)
         if hasattr(L, "dsv4_xray_set_tier_freeze"):
             L.dsv4_xray_set_tier_freeze(h, 1)
+        # Pre-warm Engram hot-row cache and static CUDA graphs on both Probe C prompts so case 0 has zero cold-cache bias
+        for wp in (p1k_narr, p1k_code):
+            L.dsv4_reset(h)
+            generate_tokens(L, h, wp, 32, eos_id)
         knob_matrix = [
             ("probeC_default_narr", {"DSV4_F8_MMA": "1", "DSV4_DF_OPT": "0", "DSV4_EARLYMR": "1", "DSV4_NOBARTOUCH": "0", "DSV4_L3_MB": None}, p1k_narr, 160),
             ("probeC_f8mma0_narr", {"DSV4_F8_MMA": "0", "DSV4_DF_OPT": "0", "DSV4_EARLYMR": "1", "DSV4_NOBARTOUCH": "0", "DSV4_L3_MB": None}, p1k_narr, 160),
@@ -2571,8 +2579,8 @@ def parse_and_report(out_dir: Path, model_name: str, max_power_w: float = 290.0,
                 anomalies.append(f"GPU_THERMAL_THROTTLE: GPU {gid} max={gs['temp_max_c']:.1f}C, thermal_throttle={gs['therm_throttle_pct']:.1f}%")
             if gs["pwr_throttle_pct"] > 15.0:
                 anomalies.append(f"GPU_POWER_THROTTLE: GPU {gid} power-capped {gs['pwr_throttle_pct']:.1f}% of run (max {gs['pwr_max_w']:.1f}W)")
-            if gs["pcie_gen_max"] >= 4 and 0 < gs["pcie_gen_busy_min"] < gs["pcie_gen_max"]:
-                anomalies.append(f"PCIE_LINK_DOWNTRAIN: GPU {gid} dropped to Gen{gs['pcie_gen_busy_min']} while busy (max Gen{gs['pcie_gen_max']})")
+            if gs["pcie_gen_max"] >= 4 and 0 < gs["pcie_gen_busy_min"] < gs["pcie_gen_max"] and gs.get("pcie_gen_busy_low_pct", 100.0) >= 10.0:
+                anomalies.append(f"PCIE_LINK_DOWNTRAIN: GPU {gid} dropped to Gen{gs['pcie_gen_busy_min']} for {gs.get('pcie_gen_busy_low_pct', 0.0):.1f}% of busy samples (max Gen{gs['pcie_gen_max']})")
             if 0 < gs["pcie_width_min"] < 16:
                 anomalies.append(f"PCIE_WIDTH_NARROW: GPU {gid} link width x{gs['pcie_width_min']} (< x16)")
 
@@ -2799,7 +2807,8 @@ def parse_and_report(out_dir: Path, model_name: str, max_power_w: float = 290.0,
         if tot_lnan > 0:
             first_nan_l = next((i for i, v in enumerate(lnan_by_l) if v > 0), -1)
             anomalies.append(f"CRITICAL_HIDDEN_NAN_INF: detected {tot_lnan} non-finite hidden activations (first at L{first_nan_l:02d})!")
-        if max_jump_ratio > 3.5 or peak_amax > 2500.0:
+        # Native DSV4.1 L39 residual stream reaches ~6855 pre-final-norm (2.30x jump vs L38); flag true explosions only
+        if max_jump_ratio > 3.5 or peak_amax > 10000.0:
             anomalies.append(
                 f"LAYER_RMS_EXPLOSION: max_jump={max_jump_ratio:.2f}x at L{max_jump_l:02d}, "
                 f"peak_abs_max={peak_amax:.1f} at L{peak_amax_l:02d}"

@@ -175,6 +175,40 @@ static inline bf16* ik_rowp(bf16* base, size_t row) { return (bf16*)((uint8_t*)b
 // [dsv4-pf-nst] prefill expert stage ring depth: 8 measured no gain over 3 (round 1, i3) and costs ~92 MB of VRAM per
 // card (review pf M3): 3
 constexpr int NST = 3;
+struct StepCtx {
+    int s, seq;
+    unsigned xseq;
+    int pad;
+    int tc[4], g0[4], g0_r[4], ng[4], nsel[4];
+};
+struct DraftCtx {
+    int s, tok, win_p, pad1;
+};
+struct MrGraphKey {
+    int R, odd, tcap2, tcap1, cand_only, cfg_gen;
+    uintptr_t kv0, kv3;
+    bool operator==(const MrGraphKey& o) const {
+        return R == o.R && odd == o.odd && tcap2 == o.tcap2 &&
+               tcap1 == o.tcap1 && cand_only == o.cand_only &&
+               cfg_gen == o.cfg_gen && kv0 == o.kv0 && kv3 == o.kv3;
+    }
+};
+struct MrGraphEntry {
+    MrGraphKey key{};
+    cudaGraphExec_t ex[MAXCARDS] = {};
+    long last_use = 0;
+};
+struct DGraphKey {
+    int nsplit, cfg_gen;
+    bool operator==(const DGraphKey& o) const {
+        return nsplit == o.nsplit && cfg_gen == o.cfg_gen;
+    }
+};
+struct DGraphEntry {
+    DGraphKey key{};
+    cudaGraphExec_t body = nullptr;
+};
+
 struct Card {
     int dev = 0, l0 = 0, l1 = 0;
     size_t keep_extra = 0;   // [dsv4-vram-headroom] VRAM left free beyond --reserve-gb (a card with a desktop on it)
@@ -365,6 +399,7 @@ struct Card {
     cudaEvent_t ev_stp = nullptr, ev_stq = nullptr;   // copy done on cpd -> the slot card's gq8s; gq8s's end for the join
     float* d_logits = nullptr;
     float* d_hx = nullptr;    // R9 head split: head input rows [MAXR][5120] (other cards)
+    float* d_hpairs = nullptr; // Wave 4O: per-card sharded top-64 / argmax pairs [MAXR][64][2] (4 KB)
     int* d_tok = nullptr;
     float* d_nll = nullptr;
     int* d_cnt = nullptr;     // R10: block counters of k_route_pub (0: routing, 1: predictor)
@@ -376,6 +411,11 @@ struct Card {
     Mxfp4Plan* d_mx_plan = nullptr;   // [1] unique-expert decode/verify plan
     bf16* d_mx_xb = nullptr;          // [MAXR][D] BF16 activation scratch for MXFP4 MMA
     bf16* d_mx_hb = nullptr;          // [MAXR][TOPK][INTER] BF16 hidden scratch for MXFP4 w2 MMA
+    // Wave 4B/4C: static parameterized CUDA graph device contexts + base c.pre/c.fpre pointers
+    StepCtx* d_sctx = nullptr;
+    DraftCtx* d_dctx = nullptr;
+    float* pre_base = nullptr;
+    float* fpre_base = nullptr;
     bool blas_warmed = false;         // cuBLAS pre-warmed on empty expert pool before seeding
 };
 
@@ -732,6 +772,52 @@ struct EgReader {
     }
     std::vector<URing*> rings;
     bool uring = false;
+    // Wave 4F: dedicated zero-wakeup decode io_uring (submits <= 256 SQEs directly in ~3 us without waking 8 futex
+    // threads that contend with the 27 spinning CPU lane workers; reaped directly by wait(li) on enq_th / main thread).
+    static constexpr int FAST_QD = 256;
+    URing* fast_ring = nullptr;
+    uint8_t* fast_bufs = nullptr;
+    uint8_t* fast_sb = nullptr;
+    std::vector<size_t> fast_jid;
+    bool fast_active = false;
+    int fast_inflight = 0;
+
+    void fast_reap_until(int li) {
+        if (!fast_ring) { fast_active = false; fast_inflight = 0; return; }
+        while (fast_inflight > 0 && (li < 0 || done_l[li].load(std::memory_order_acquire) < n_l[li])) {
+            unsigned h = *fast_ring->chead;
+            unsigned ct = __atomic_load_n(fast_ring->ctail, __ATOMIC_ACQUIRE);
+            if (h == ct) {
+                const unsigned pend = *fast_ring->stail - __atomic_load_n(fast_ring->shead, __ATOMIC_ACQUIRE);
+                const int r = (int)syscall(__NR_io_uring_enter, fast_ring->fd, pend, 1, IORING_ENTER_GETEVENTS, nullptr, 0);
+                if (r < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                    fprintf(stderr, "WARNING engram fast_ring wait: %s: sync fallback\n", strerror(errno));
+                    for (size_t i = 0; i < jobs.size(); i++) {
+                        if (i < fast_jid.size() && fast_jid[i] != ~(size_t)0) {
+                            fast_jid[i] = ~(size_t)0;
+                            finish(jobs[i], fast_sb, -1);
+                        }
+                    }
+                    fast_inflight = 0;
+                    fast_active = false;
+                    return;
+                }
+                ct = __atomic_load_n(fast_ring->ctail, __ATOMIC_ACQUIRE);
+            }
+            for (; h != ct; h++) {
+                const io_uring_cqe* cq = &fast_ring->cqes[h & *fast_ring->cmask];
+                const int b = (int)cq->user_data;
+                const int res = cq->res;
+                errno = res < 0 ? -res : 0;
+                fast_jid[b] = ~(size_t)0;
+                finish(jobs[b], fast_bufs + (size_t)b * 8192, res);
+                fast_inflight--;
+            }
+            __atomic_store_n(fast_ring->chead, h, __ATOMIC_RELEASE);
+        }
+        if (fast_inflight == 0) fast_active = false;
+    }
+
     void start(int nthreads) {
         if (eg_uring()) {   // [dsv4-pf5-egu] (review pf10 M1): the rings that set up; sync preads only if ring 0 fails
             const int nt = eg_uthreads(), qd = eg_uqd();
@@ -757,6 +843,18 @@ struct EgReader {
             }
             if (nur > 0) {
                 uring = true;
+                URing* F = new URing;
+                if (F->init((unsigned)FAST_QD) &&
+                    posix_memalign((void**)&fast_bufs, 4096, (size_t)FAST_QD * 8192) == 0 &&
+                    posix_memalign((void**)&fast_sb, 4096, 8192) == 0) {
+                    fast_ring = F;
+                    fast_jid.assign(FAST_QD, ~(size_t)0);
+                } else {
+                    F->close_();
+                    delete F;
+                    if (fast_bufs) { free(fast_bufs); fast_bufs = nullptr; }
+                    if (fast_sb) { free(fast_sb); fast_sb = nullptr; }
+                }
                 return;
             }
             for (URing* U : rings) {
@@ -774,7 +872,21 @@ struct EgReader {
         DCHECK(!th.empty(), "engram: no reader thread could start");
     }
     int nur = 0;   // io_uring worker threads running (rings beyond it are never used)
+    // Wave 4J: Pin EgReader I/O threads strictly onto os_cpus (100% disjoint from CpuLane workers & enq_thread)
+    // so 8-ring parallel NVMe IOPS never preempt a single spinning CPU lane core!
+    void pin_os(const std::vector<int>& os_cpus) {
+        if (os_cpus.empty() || th.empty()) return;
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        for (int c : os_cpus) if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+        if (CPU_COUNT(&cs) == 0) return;
+        for (auto& t : th) pthread_setaffinity_np(t.native_handle(), sizeof(cs), &cs);
+    }
     void stop() {
+        if (fast_active) fast_reap_until(-1);
+        if (fast_ring) { fast_ring->close_(); delete fast_ring; fast_ring = nullptr; }
+        if (fast_bufs) { free(fast_bufs); fast_bufs = nullptr; }
+        if (fast_sb) { free(fast_sb); fast_sb = nullptr; }
         quit = true;
         gen.fetch_add(1);
         gen.notify_all();
@@ -789,6 +901,7 @@ struct EgReader {
     // submit rows (both layers: li per row) into dst (264 B per row); returns at once
     bool q6k = false;   // [dsv4-rel-q6k]: one 210 B Q6_K row per job (GGUF tables), else FP8 weight + e8m0 scale rows
     void submit(const std::vector<std::pair<int, int64_t>>& rows, uint8_t* dst, bool prewarm = false) {
+        if (fast_active) fast_reap_until(-1);
         // review pf M1: the previous batch fully done (a per-layer wait may have returned before its last done_l
         // increments; none may land after the counters are reset below)
         while (done.load(std::memory_order_acquire) < njobs || done_l[0].load(std::memory_order_acquire) + done_l[1].load() < njobs) _mm_pause();
@@ -861,14 +974,79 @@ struct EgReader {
             tl_ns[1].store(t, std::memory_order_release);
             return;
         }
+        static const bool no_egfast = getenv("DSV4_NOEGFAST") != nullptr;
+        static const size_t fast_max = []() -> size_t {
+            const char* v = getenv("DSV4_EGFAST_MAX");
+            // Wave 4J: fast_ring wins at <=8 non-prewarm misses (R=1,2); >8 & prewarm use 8-ring pool pinned to os_cpus
+            // (full 8-ring parallel NVMe IOPS with ZERO preemption of the 27 CPU lane workers!).
+            int m = (v && *v) ? atoi(v) : 8;
+            return (size_t)std::clamp(m, 0, FAST_QD);
+        }();
+        if (fast_ring && !prewarm && !no_egfast && jobs.size() <= fast_max) {
+            unsigned tail = *fast_ring->stail, add = 0;
+            const size_t nj = jobs.size();
+            auto push_layer = [&](int target_li) -> bool {
+                unsigned add_li = 0;
+                for (size_t i = 0; i < nj; i++) {
+                    const Job& J = jobs[i];
+                    if (J.li != target_li) continue;
+                    if (consec.load() >= 16) {
+                        fast_jid[i] = ~(size_t)0;
+                        finish(J, fast_sb, -1);
+                        continue;
+                    }
+                    fast_jid[i] = i;
+                    const size_t a0 = J.off & ~(size_t)4095, a1 = (J.off + J.len + 4095) & ~(size_t)4095;
+                    const unsigned idx = (tail + add) & *fast_ring->smask;
+                    io_uring_sqe* e = &fast_ring->sqes[idx];
+                    memset(e, 0, sizeof *e);
+                    e->opcode = IORING_OP_READ;
+                    e->fd = J.fd;
+                    e->off = a0;
+                    e->addr = (unsigned long long)(uintptr_t)(fast_bufs + i * 8192);
+                    e->len = (unsigned)(a1 - a0);
+                    e->user_data = (unsigned long long)i;
+                    fast_ring->sarr[idx] = idx;
+                    add++;
+                    add_li++;
+                }
+                if (add_li > 0) {
+                    __atomic_store_n(fast_ring->stail, tail + add, __ATOMIC_RELEASE);
+                    fast_inflight += (int)add_li;
+                    fast_active = true;
+                    const unsigned pend = tail + add - __atomic_load_n(fast_ring->shead, __ATOMIC_ACQUIRE);
+                    int r;
+                    do {
+                        r = (int)syscall(__NR_io_uring_enter, fast_ring->fd, pend, 0, 0, nullptr, 0);
+                    } while (r < 0 && errno == EINTR);
+                    if (r < 0 && errno != EAGAIN && errno != EBUSY) {
+                        fprintf(stderr, "WARNING engram fast_ring submit: %s: disabling fast_ring\n", strerror(errno));
+                        fast_active = false;
+                        fast_inflight = 0;
+                        fast_ring->close_();
+                        delete fast_ring;
+                        fast_ring = nullptr;
+                        return false;
+                    }
+                }
+                return true;
+            };
+            // Dispatch Layer 1 (li=0) NVMe reads FIRST, then Layer 14 (li=1) SECOND
+            if (!push_layer(0)) goto fallback_workers;
+            if (!push_layer(1)) goto fallback_workers;
+            return;
+        }
+    fallback_workers:
         gen.fetch_add(1, std::memory_order_release);
         gen.notify_all();
     }
     void wait() {
+        if (fast_active) { fast_reap_until(-1); return; }
         while (done.load(std::memory_order_acquire) < njobs) _mm_pause();
     }
     // [dsv4-pf-egwait]: only Engram layer li's rows (eg_prefetch sorts the rows by layer: layer 1's are taken first)
     void wait(int li) {
+        if (fast_active) { fast_reap_until(li); return; }
         while (done_l[li].load(std::memory_order_acquire) < n_l[li]) _mm_pause();
     }
 };
@@ -920,7 +1098,7 @@ public:
     bool hsplit = false;         // R9: head rows [hr[k], hr[k+1]) on card k
     bf16* head_k[MAXCARDS] = {};
     int hr[MAXCARDS + 1] = {};
-    cudaEvent_t ev_hx = nullptr, ev_hd[MAXCARDS] = {};
+    cudaEvent_t ev_hx = nullptr, ev_hx_k[MAXCARDS] = {}, ev_hd[MAXCARDS] = {};
     cudaEvent_t ev_probe[MAXCARDS] = {};   // review r9 M4: never recorded (context error probe of the host spins); r10 L3: per card
     // R10 whole-step decode graph (one multi-device graph per step parity, captured one step ahead on the enqueue
     // thread; per-step parameters come from the capture through cudaGraphExecUpdate, instantiate on a topology change)
@@ -936,6 +1114,7 @@ public:
     } gs[2];
     bool graph = false;                  // R10 default (DSV4_NOGRAPH=1 off)
     bool graph_cfg = false;              // review rel M2: the configured graph flag (sampling turns it off per request only)
+    bool mrgraph_cfg = false;            // Wave 4C: static parameterized multi-R per-card CUDA graphs (R=1..6, T>=0, DSpark!)
     bool cap_pending = false;            // a capture job was given to the enqueue thread
     std::atomic<bool> cap_cancel{false};
     const int* pf_abort = nullptr;       // [srv-disconnect] the server's cancel flag of the prompt being prefilled
@@ -951,6 +1130,20 @@ public:
     float st_sc = 1.f;
     long g_upd = 0, g_inst = 0;          // graph updates / instantiations (log at exit)
     long g_ahead = 0, g_cancel = 0;      // R19: speculative captures in draft_block / captures cancelled
+    // Wave 4B/4C: static parameterized CUDA graph caches (multi-R forward + DSpark draft_block)
+    StepCtx* h_sctx = nullptr;           // pinned [4] ring for async StepCtx H2D
+    DraftCtx* h_dctx = nullptr;          // pinned [4] ring for async DraftCtx H2D
+    unsigned sctx_i = 0, dctx_i = 0;
+    int mrg_gen = 0;
+    long mrg_tick = 0, mrg_hits = 0, mrg_caps = 0;
+    long dg_hits = 0, dg_caps = 0;
+    bool demb_noise_init = false;
+    std::vector<MrGraphEntry> mrg;
+    std::vector<DGraphEntry> dg_body;
+    cudaGraphExec_t dg_tail = nullptr;
+    int dg_tail_gen = -1;
+    cudaGraphExec_t dg_win[MAXR + 1] = {};
+    int dg_win_gen[MAXR + 1] = {};
     int* h_tok = nullptr;                // pinned: the step's argmax (graph D2H)
     volatile int* egflag = nullptr;      // mapped [2 * 16]: Engram rows of layer li staged (seq)
     int* d_egflag = nullptr;
@@ -1006,6 +1199,9 @@ public:
     // sequence state
     int pos = 0;
     int dyn_clock = 0;
+    int adm_pass_clock = -1;            // Wave 4H: per-pass/per-card H2D admission rate-limiter state
+    int adm_pass_cnt = 0;
+    int adm_card_cnt[MAXCARDS] = {};
     int seed_dc = 0;                    // [dsv4-rel-tierreset]
     float seed_swap_credit = 0.f, seed_nv_credit = 0.f;   // review rel3 H1: the admission rate limiters too
     int seed_swap_t = 0, seed_nv_t = 0;
@@ -1062,6 +1258,7 @@ public:
     int* h_emit = nullptr;   // pinned: the sampled acceptance [count, tokens]
     float* h_hx = nullptr;             // [dsv4-rel-hostx]: the head input rows in mapped host memory (no-P2P head split)
     float* h_hl[MAXCARDS] = {};               // the other cards' logit slices on their way to the last card (pinned)
+    float* h_hpairs[MAXCARDS] = {};           // Wave 4O: non-P2P tiny (<=4 KB) sharded top-k / argmax host bounce
     // R13 swap tier: free host FP4 expert buffers (own = separately allocated), homes for evicted experts without a
     // host copy; an admitted FP4-host expert gives its buffer back once resident
     bool swap = false;
@@ -1194,6 +1391,14 @@ static void hspin(Engine* E, const volatile int* f, int v, const char* what);
 // R10: true on the thread that is capturing the decode step graph (its launches go to the capture streams; host-side work
 // of the step is done at the step boundary instead)
 static thread_local bool tl_cap = false;
+static thread_local bool tl_mr_cap = false;
+static thread_local bool tl_dr_cap = false;
+static thread_local int tl_mr_ns2 = 0, tl_mr_ns1 = 0, tl_mr_tcap2 = 0, tl_mr_tcap1 = 0;
+static const bool E_mrgraph_off = getenv("DSV4_MRGRAPH") && atoi(getenv("DSV4_MRGRAPH")) == 0;
+static const bool E_dgraph_off = getenv("DSV4_DGRAPH") && atoi(getenv("DSV4_DGRAPH")) == 0;
+static bool mrgraph_try_forward(Engine* E, int s, int n, bool dyn_was_early);
+static void mrgraph_clear(Engine* E);
+static void dgraph_clear(Engine* E);
 static int g_wl = -1;   // layer the decode thread is processing (diagnostics)
 // R11 predictor records (DSV4_PREDREC=PREFIX): per decode position (mod REC_T) and layer the FFN router input x, the
 // predictor input xp (fp16, written by the GPU into mapped host memory), the routing ids, the predicted ids, the

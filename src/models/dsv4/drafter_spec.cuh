@@ -62,7 +62,7 @@ static void ds_judge(Engine* E) {
     }
 }
 static long g_lk[3];   // R17 lookup passes, drafts verified, drafts accepted
-static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec);
+static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec, bool need_logits = false);
 static long g_conf[10][2];   // DSpark confidence calibration: drafts tested / accepted per sigmoid bucket
 int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap) {
     xcone_flush(E, "decode");   // [dsv4-xcall]
@@ -217,19 +217,16 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
     auto t1 = clk::now();
     int g[MAXR];
     int a = 0;
-    if (E->samp_on) {   // [dsv4-rel-sample]: exact speculative sampling (deterministic drafts), EOS ends the run
-        head_rows(E, 0, R, nullptr, nullptr, nullptr);   // logits of rows 0..nd on the last card
-        Card& lc = E->cards.back();
+    if (E->samp_on) {   // [dsv4-rel-sample] + Wave 4O sharded 4-GPU top-k + merge (exact probabilities & draws!)
         int in[MAXR + 1];
         in[0] = t;
         for (int j = 0; j < nd; j++) in[j + 1] = dd[j];
-        samp_accept(E->samp, lc.d_logits, V, in, nd, s, EOS, -1, E->h_emit, lc.st);
-        DCK(cudaStreamSynchronize(lc.st));
+        head_rows_accept(E, R, in, nd, s);
         a = E->h_emit[0] - 1;
         DCHECK(a >= 0 && a <= nd, "sampled acceptance %d of %d", a, nd);
         for (int j = 0; j <= a; j++) g[j] = E->h_emit[1 + j];
     } else {
-    head_rows(E, 0, R, g, nullptr, nullptr);
+    head_rows(E, 0, R, g, nullptr, nullptr, /*allow_shard=*/true);
     while (a < nd && dd[a] == g[a]) a++;
     }
     auto t2 = clk::now();
@@ -251,34 +248,38 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
         if (g[j] == EOS) { a = j; break; }
     for (int j = 0; j <= a; j++) out.push_back(g[j]);
     double commit_ms = 0.0;
-    if (E->o.dyn) {   // rows 0..a are real positions; the rejected rows never feed the tier
-        const auto tcm = clk::now();
-        spec_commit(E, a + 1);
-        commit_ms = ms_since(tcm);
-        if (tm) tm->commit += commit_ms;   // advisor H1: the tier's host work after the head, timed directly
-    }
-    if (g_fut) {
-        int rt[MAXR];
-        rt[0] = t;
-        for (int j = 0; j < nd; j++) rt[j + 1] = dd[j];
-        fut_commit(E, R, a + 1, rt, g, use_lk);
-    }
-    rollback(E, s + a + 1);
-    E->sv_pass = E->pos;   // [dsv4-srv-stop] sv holds this pass's compressor input rows
-    for (int si = 0; si < 4; si++) E->sv_pb[si] = E->sv_base[si], E->sv_pm[si] = E->sv_m[si];
-    E->dyn_clock += a + 1;
-    E->pass_clock += 1;
-    // next block: the drafter's window gets the accepted positions s .. s + a, then drafts from g[a] at s + a + 1
+    auto do_commit_rollback = [&]() {
+        if (E->o.dyn) {   // rows 0..a are real positions; the rejected rows never feed the tier
+            const auto tcm = clk::now();
+            spec_commit(E, a + 1);
+            commit_ms = ms_since(tcm);
+            if (tm) tm->commit += commit_ms;   // advisor H1: the tier's host work after the head, timed directly
+        }
+        if (g_fut) {
+            int rt[MAXR];
+            rt[0] = t;
+            for (int j = 0; j < nd; j++) rt[j + 1] = dd[j];
+            fut_commit(E, R, a + 1, rt, g, use_lk);
+        }
+        rollback(E, s + a + 1);
+        E->sv_pass = E->pos;   // [dsv4-srv-stop] sv holds this pass's compressor input rows
+        for (int si = 0; si < 4; si++) E->sv_pb[si] = E->sv_base[si], E->sv_pm[si] = E->sv_m[si];
+        E->dyn_clock += a + 1;
+        E->pass_clock += 1;
+        // Wave 4O: Fire non-blocking Row-0 Engram prewarm AFTER draft_window + draft_block are already queued on GPU
+        // (eliminates 50-100 us host stall before draft_window while still finishing in ~0.35 ms of the ~2.9 ms draft!).
+        if (!plain_mode) eg_prewarm_next(E, g[a], s + a + 1);
+    };
     E->mh_pos0 = s;
     E->mh_n = a + 1;
     auto t3 = clk::now();
-    draft_window(E);
-    if (plain_mode) E->have_draft = false;   // R17: a lookup pass in the plain mode: the window only
-    else {
-        draft_block(E, s + a + 1, g[a]);
-        // Fire non-blocking Layer-1 Engram NVMe prewarm for next pass's candidate tokens!
-        const int pw_nd = std::clamp(E->o.dspark_n, 1, 5);
-        eg_prewarm_next(E, g[a], E->drafts, pw_nd);
+    if (plain_mode) {
+        do_commit_rollback();
+        draft_window(E);
+        E->have_draft = false;   // R17: a lookup pass in the plain mode: the window only
+    } else {
+        draft_window(E);
+        draft_block(E, s + a + 1, g[a], do_commit_rollback);
     }
     const double head_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     const double draft_ms = ms_since(t3);

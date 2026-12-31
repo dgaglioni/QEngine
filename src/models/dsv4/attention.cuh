@@ -58,13 +58,21 @@ static void compressor(Engine* E, Card& c, const Layer& W, int l, int s, int n) 
     // index keys
     lin32(c, W.i_wk, IDIM, HD, lat, HD, ng, ikf, IDIM);
     rms(c.st, ikf, IDIM, W.i_knorm, ikf, IDIM, ng, IDIM);
-    rope(c.st, ikf, IDIM, ng, 1, IDIM, 1, g0 * r, r, 0);
-    if (E_kvpk) q_fp4_pk(c.st, ikf, IDIM, ng, IDIM, 32, 0, (uint8_t*)ik_rowp(c.src[si].ik, g0), IKP_RB);
-    else q_fp4(c.st, ikf, IDIM, ng, IDIM, 32, 0, c.src[si].ik + (size_t)g0 * IDIM, IDIM);
+    rope(c.st, ikf, IDIM, ng, 1, IDIM, 1, g0 * r, r, 0, tl_mr_cap ? &c.d_sctx->g0_r[si] : nullptr);
+    if (E_kvpk) q_fp4_pk(c.st, ikf, IDIM, ng, IDIM, 32, 0,
+                         (uint8_t*)(tl_mr_cap ? c.src[si].ik : ik_rowp(c.src[si].ik, g0)), IKP_RB,
+                         tl_mr_cap ? &c.d_sctx->g0[si] : nullptr);
+    else q_fp4(c.st, ikf, IDIM, ng, IDIM, 32, 0,
+               tl_mr_cap ? c.src[si].ik : (c.src[si].ik + (size_t)g0 * IDIM), IDIM,
+               tl_mr_cap ? &c.d_sctx->g0[si] : nullptr);
     // compressed KV
-    rope(c.st, lat, HD, ng, 1, HD, 1, g0 * r, r, 0);
-    if (E_kvpk) q_fp4_pk(c.st, lat, HD, ng, HD, 16, 1, (uint8_t*)kv_rowp(c.src[si].ckv, g0), KVPK_RB);
-    else q_fp4(c.st, lat, HD, ng, HD, 16, 1, c.src[si].ckv + (size_t)g0 * HD, HD);
+    rope(c.st, lat, HD, ng, 1, HD, 1, g0 * r, r, 0, tl_mr_cap ? &c.d_sctx->g0_r[si] : nullptr);
+    if (E_kvpk) q_fp4_pk(c.st, lat, HD, ng, HD, 16, 1,
+                         (uint8_t*)(tl_mr_cap ? c.src[si].ckv : kv_rowp(c.src[si].ckv, g0)), KVPK_RB,
+                         tl_mr_cap ? &c.d_sctx->g0[si] : nullptr);
+    else q_fp4(c.st, lat, HD, ng, HD, 16, 1,
+               tl_mr_cap ? c.src[si].ckv : (c.src[si].ckv + (size_t)g0 * HD), HD,
+               tl_mr_cap ? &c.d_sctx->g0[si] : nullptr);
     E->tc[si] = g0 + ng;
     // broadcast the new rows to the cards that hold later consumers
     for (auto& o2 : E->cards) {
@@ -351,8 +359,11 @@ static bool indexer_hoist(Engine* E, Card& c, const Layer& W, int l, int s, int 
 // layer 20 also writes the compact candidate block IDs c.cand ([n][CAND_K])
 static void indexer(Engine* E, Card& c, const Layer& W, int l, int s, int n, int* kout) {
     const int src = kv_src_of(l), si = src_index(src), r = W.ratio;
-    const int T = E->tc[si];
-    const int k = std::min(ITOPK, (s + n) / r);
+    const int T = tl_mr_cap ? (r == 2 ? tl_mr_tcap2 : tl_mr_tcap1) : E->tc[si];
+    const int k = tl_mr_cap ? ITOPK : std::min(ITOPK, (s + n) / r);
+    const int* p_T = tl_mr_cap ? &c.d_sctx->tc[si] : nullptr;
+    const int* p_pos = tl_mr_cap ? &c.d_sctx->s : nullptr;
+    const int* p_k = tl_mr_cap ? &c.d_sctx->nsel[si] : nullptr;
     *kout = k;
     if (k <= 0 || T == 0) {
         *kout = 0;
@@ -373,8 +384,9 @@ static void indexer(Engine* E, Card& c, const Layer& W, int l, int s, int n, int
     // [dsv4-ctx1-sr] / [dsv4-ctx1-cand] decode rows: fused score-reduce (no S) from IDXSR_MINT keys; layers past the
     // candidate source with more blocks than CAND_K score only their candidates directly from compact c.cand!
     if (n <= MAXR && !E_idxsr_off && T >= IDXSR_MINT) {
-        linq(c, W.i_wq_b, c.qr, QLR, n, qi, IH * IDIM);
-        rope(c.st, qi, IH * IDIM, n, IH, IDIM, 1, s, 1, 0);
+        const bf16* iqrb = (qrb_on() && E->asplit && !W.dspark) ? c.qrb : nullptr;
+        linq(c, W.i_wq_b, c.qr, QLR, n, qi, IH * IDIM, 0, iqrb);
+        rope(c.st, qi, IH * IDIM, n, IH, IDIM, 1, s, 1, 0, p_pos);
         q_fp4(c.st, qi, IH * IDIM, n, IH * IDIM, 32, 0, qib, IH * IDIM);
         lin32(c, W.i_wproj, IH, D, c.x, D, n, wi, IH);
         const bf16* ik = c.src[si].ik;
@@ -383,13 +395,13 @@ static void indexer(Engine* E, Card& c, const Layer& W, int l, int s, int n, int
             static_assert(NCP % IDXSR_NT == 0, "k_idx_sr grid NCP / IDXSR_NT covers every candidate key");   // review ctx1 L9 / rel9 L6
             float* scc = S;          // [n][NCP]
             DCHECK((size_t)n * NCP <= s_rows * IH * TKm, "idx cand ws");
-            KR_idx_sr_cand<<<dim3(NCP / IDXSR_NT, n), IDXSR_NT, 0, c.st>>>(qib, wi, n, ik, T, s, r, scc, NCP, c.cand, CAND_K);
-            k_topk<<<n, 1024, 0, c.st>>>(scc, NCP, NCP, k, c.sel, ITOPK, nullptr, 0, c.cand);
+            KR_idx_sr_cand<<<dim3(NCP / IDXSR_NT, n), IDXSR_NT, 0, c.st>>>(qib, wi, n, ik, T, s, r, scc, NCP, c.cand, CAND_K, p_T, p_pos);
+            k_topk<<<n, 1024, 0, c.st>>>(scc, NCP, NCP, k, c.sel, ITOPK, nullptr, 0, c.cand, false, p_k);
             return;
         }
-        KR_idx_sr_all<<<cdiv(T, IDXSR_NT), IDXSR_NT, 0, c.st>>>(qib, wi, n, ik, T, s, r, sc, T, nullptr, 0);
+        KR_idx_sr_all<<<cdiv(T, IDXSR_NT), IDXSR_NT, 0, c.st>>>(qib, wi, n, ik, T, s, r, sc, T, nullptr, 0, p_T, p_pos);
         if (l == CAND_SRC) {
-            k_cand_blocks<<<cdiv((size_t)n * nbk, 256), 256, 0, c.st>>>(sc, T, n, T, s, r, bs, nbk);
+            k_cand_blocks<<<cdiv((size_t)n * nbk, 256), 256, 0, c.st>>>(sc, T, n, T, s, r, bs, nbk, p_T, p_pos);
             k_topk<<<n, 1024, 0, c.st>>>(bs, nbk, nbk, CAND_K, c.cand, CAND_K, nullptr, 0, nullptr, true);
         } else if (l > CAND_SRC) {
             if (nbk <= CAND_K) {
@@ -402,13 +414,14 @@ static void indexer(Engine* E, Card& c, const Layer& W, int l, int s, int n, int
                 k_cand_mask_bits<<<cdiv((size_t)n * T, 256), 256, 0, c.st>>>(sc, T, n, T, bits, ldb_u32, nbk);
             }
         }
-        k_topk<<<n, 1024, 0, c.st>>>(sc, T, T, k, c.sel, ITOPK, nullptr, 0);
+        k_topk<<<n, 1024, 0, c.st>>>(sc, T, T, k, c.sel, ITOPK, nullptr, 0, nullptr, false, p_k);
         return;
     }
     for (int b0 = 0; b0 < n; b0 += QB) {
         int nb = std::min(QB, n - b0);
-        linq(c, W.i_wq_b, c.qr + (size_t)b0 * QLR, QLR, nb, qi, IH * IDIM);
-        rope(c.st, qi, IH * IDIM, nb, IH, IDIM, 1, s + b0, 1, 0);
+        const bf16* iqrb = (n <= MAXR && b0 == 0 && qrb_on() && E->asplit && !W.dspark) ? c.qrb : nullptr;
+        linq(c, W.i_wq_b, c.qr + (size_t)b0 * QLR, QLR, nb, qi, IH * IDIM, 0, iqrb);
+        rope(c.st, qi, IH * IDIM, nb, IH, IDIM, 1, s + b0, 1, 0, p_pos);
         q_fp4(c.st, qi, IH * IDIM, nb, IH * IDIM, 32, 0, qib, IH * IDIM);
         lin32(c, W.i_wproj, IH, D, c.x + (size_t)b0 * D, D, nb, wi, IH);
         if (n > MAXR && E_idxpf_on && l > CAND_SRC && nbk > CAND_K && !E_idxc_off) {
@@ -430,13 +443,13 @@ static void indexer(Engine* E, Card& c, const Layer& W, int l, int s, int n, int
             const int tn = std::min(tk, T - t0);
             const bf16* ikt = ik_rowp(c.src[si].ik, t0);
             if (n <= MAXR)   // fixed summation order for any row count: a verify pass matches one-row steps exactly
-                KR_idx_score<<<cdiv(tn, 8), 256, 0, c.st>>>(qib, nb * IH, ikt, tn, S);
+                KR_idx_score<<<cdiv(tn, 8), 256, 0, c.st>>>(qib, nb * IH, ikt, tn, S, p_T);
             else
                 gemm_bf16(c.blas, qib, IDIM, ikt, IDIM, S, tn, nb * IH, tn, IDIM);
-            k_idx_reduce<<<cdiv((size_t)nb * tn, 256), 256, 0, c.st>>>(S, wi, nb, tn, s + b0, r, sc + t0, T, t0);
+            k_idx_reduce<<<cdiv((size_t)nb * tn, 256), 256, 0, c.st>>>(S, wi, nb, tn, s + b0, r, sc + t0, T, t0, p_T, p_pos);
         }
         if (l == CAND_SRC) {
-            k_cand_blocks<<<cdiv((size_t)nb * nbk, 256), 256, 0, c.st>>>(sc, T, nb, T, s + b0, r, bs, nbk);
+            k_cand_blocks<<<cdiv((size_t)nb * nbk, 256), 256, 0, c.st>>>(sc, T, nb, T, s + b0, r, bs, nbk, p_T, p_pos);
             k_topk<<<nb, 1024, 0, c.st>>>(bs, nbk, nbk, CAND_K, c.cand + (size_t)b0 * CAND_K, CAND_K, nullptr, 0, nullptr, true);
         } else if (l > CAND_SRC) {
             if (nbk <= CAND_K) {
@@ -449,7 +462,7 @@ static void indexer(Engine* E, Card& c, const Layer& W, int l, int s, int n, int
                 k_cand_mask_bits<<<cdiv((size_t)nb * T, 256), 256, 0, c.st>>>(sc, T, nb, T, bits, ldb_u32, nbk);
             }
         }
-        k_topk<<<nb, 1024, 0, c.st>>>(sc, T, T, k, c.sel + (size_t)b0 * ITOPK, ITOPK, nullptr, 0);
+        k_topk<<<nb, 1024, 0, c.st>>>(sc, T, T, k, c.sel + (size_t)b0 * ITOPK, ITOPK, nullptr, 0, nullptr, false, p_k);
     }
 }
 
@@ -462,6 +475,7 @@ static XSeg xseg(std::initializer_list<std::tuple<void*, int, int, int, int>> se
     int tot = 0;
     for (auto& t : segs) {
         g.p[g.nseg] = (uint32_t*)std::get<0>(t);
+        g.r0p[g.nseg] = nullptr;
         g.ld[g.nseg] = std::get<1>(t);
         g.w[g.nseg] = std::get<2>(t);
         g.r0[g.nseg] = std::get<3>(t);
@@ -474,9 +488,10 @@ static XSeg xseg(std::initializer_list<std::tuple<void*, int, int, int, int>> se
     return g;
 }
 // R11: one more segment of nr rows (rows >= nr of the message carry zeros there and store nothing)
-static void xseg_add(XSeg& g, void* p, int ld, int w, int nr) {
+static void xseg_add(XSeg& g, void* p, int ld, int w, int nr, const int* r0p = nullptr) {
     DCHECK(g.nseg < 5, "XSeg segments");
     g.p[g.nseg] = (uint32_t*)p;
+    g.r0p[g.nseg] = r0p;
     g.ld[g.nseg] = ld;
     g.w[g.nseg] = w;
     g.r0[g.nseg] = 0;
@@ -486,14 +501,16 @@ static void xseg_add(XSeg& g, void* p, int ld, int w, int nr) {
     g.wpr = (g.tot + 2) / 3;
 }
 static void xpush(Card& c, const XSeg& g, int n, uint4* d0, uint4* d1, unsigned tag) {
-    k_xpush<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, d0, d1, tag);
+    k_xpush<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, d0, d1, tl_mr_cap ? (tag & 511u) : tag,
+                                                            tl_mr_cap ? &c.d_sctx->xseq : nullptr);
     xgate_push(c, d0, tag);
     xgate_push(c, d1, tag);
     xlog(c, "push", tag);
 }
 static void xpull(Card& c, const XSeg& g, int n, const uint4* src, unsigned tag) {
     xgate_pull(c, src, tag);
-    k_xpull<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, src, tag);
+    k_xpull<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, src, tl_mr_cap ? (tag & 511u) : tag,
+                                                            tl_mr_cap ? &c.d_sctx->xseq : nullptr);
     xlog(c, "pull from the owner", tag);
 }
 // the same message to every peer of the list (two: k_xpush's pair; more: k_xpush_n)
@@ -517,7 +534,8 @@ static void xpush_all(Card& c, const XSeg& g, int n, const PeerDst& d, unsigned 
     XDst x{};
     for (int i = 0; i < d.n; i++) x.p[i] = d.p[i];
     x.n = d.n;
-    k_xpush_n<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, x, tag);
+    k_xpush_n<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, x, tl_mr_cap ? (tag & 511u) : tag,
+                                                              tl_mr_cap ? &c.d_sctx->xseq : nullptr);
     for (int i = 0; i < d.n; i++) xgate_push(c, d.p[i], tag);
     xlog(c, "push to all", tag);
 }
@@ -531,7 +549,8 @@ static void xpull2(Card& c, const XSeg& g1, const uint4* s1, const XSeg& g2, con
     xgate_pull(c, s1, tag);
     xgate_pull(c, s2, tag);
     const unsigned nb1 = cdiv((size_t)n * g1.wpr, 128), nb2 = cdiv((size_t)n * g2.wpr, 128);
-    k_xpull2<<<nb1 + nb2, 128, 0, c.st>>>(g1, s1, g2, s2, n, (int)nb1, tag);
+    k_xpull2<<<nb1 + nb2, 128, 0, c.st>>>(g1, s1, g2, s2, n, (int)nb1, tl_mr_cap ? (tag & 511u) : tag,
+                                          tl_mr_cap ? &c.d_sctx->xseq : nullptr);
     xlog(c, "pull from the others", tag);
 }
 // one message from every other card `j` (seg(j) = where it goes, src(j) = its words); two peers: xpull2
@@ -554,7 +573,8 @@ static void xpull_all(Card& c, int nc, int self, int n, unsigned tag, S seg, P s
         xgate_pull(c, x.m[i].src, tag);
     }
     x.n = nj;
-    k_xpull_n<<<nb, 128, 0, c.st>>>(x, n, tag);
+    k_xpull_n<<<nb, 128, 0, c.st>>>(x, n, tl_mr_cap ? (tag & 511u) : tag,
+                                    tl_mr_cap ? &c.d_sctx->xseq : nullptr);
     xlog(c, "pull from the others", tag);
 }
 // [dsv4-dec2-attl] (review dec2 M1) DSV4_NOATTL=1: the R10 attention kernel k_attn_o (same values)
@@ -633,20 +653,26 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
     }
     if (stage == 1) {
         const bool rf = !E_rf_off;   // R10: both ropes inside the attention kernels
-        if (!rf) rope(st, q + (size_t)h0 * HD, NH * HD, n, nh, HD, kind, s, 1, 0);
+        if (!rf) rope(st, q + (size_t)h0 * HD, NH * HD, n, nh, HD, kind, s, 1, 0, tl_mr_cap ? &k.d_sctx->s : nullptr);
         const int nk = std::min(WIN, s + n) + nsel;
-        const int nsplit = std::max(1, std::min(32, (nk + AT_KT - 1) / AT_KT));
-        const SrcCache* sc = W.ratio ? &k.src[src_index(kv_src_of(l))] : nullptr;
-        bf16* oq = rf && n == 1 && !E_oq_off ? k.d_obf : nullptr;   // R10: wo_a input quantized by the attention store
-        attn_kern(nk, nsplit)<<<dim3(n, A.ng, nsplit), 256, AT_SMEM, st>>>(q, s, kvw, sc ? sc->ckv : nullptr, nsel ? k.sel : nullptr, nsel,
+        const int nsplit = tl_mr_cap ? (W.ratio == 0 ? 4 : (W.ratio == 2 ? tl_mr_ns2 : tl_mr_ns1))
+                                     : std::max(1, std::min(32, (nk + AT_KT - 1) / AT_KT));
+        const int nk_kern = tl_mr_cap ? (nsplit * AT_KT) : nk;
+        const int si_k = W.ratio ? src_index(kv_src_of(l)) : 0;
+        const SrcCache* sc = W.ratio ? &k.src[si_k] : nullptr;
+        bf16* oq = rf && n <= MAXR && !E_oq_off ? k.d_obf : nullptr;   // Wave 4A: wo_a input quantized by attention store for ALL R=1..MAXR!
+        attn_kern(nk_kern, nsplit)<<<dim3(n, A.ng, nsplit), 256, AT_SMEM, st>>>(q, s, kvw, sc ? sc->ckv : nullptr, nsel ? k.sel : nullptr, nsel,
                                                            ITOPK, A.sink, o, nsplit, k.part, W.ratio, -1, WIN, A.g0, kmask,
-                                                           rf ? kind : -1, oq);
+                                                           rf ? kind : -1, oq,
+                                                           tl_mr_cap ? &k.d_sctx->s : nullptr,
+                                                           (tl_mr_cap && W.ratio) ? &k.d_sctx->nsel[si_k] : nullptr);
         if (nsplit > 1)
-            k_attn_comb<<<dim3(n, nh), 256, 0, st>>>(k.part, nsplit, A.sink, o, h0, s, rf ? kind : -1, oq);
+            k_attn_comb<<<dim3(n, nh), 256, 0, st>>>(k.part, nsplit, A.sink, o, h0, s, rf ? kind : -1, oq,
+                                                     tl_mr_cap ? &k.d_sctx->s : nullptr);
         xlog(k, "attention", tag);
         if (!rf) rope(st, o + (size_t)h0 * HD, NH * HD, n, nh, HD, kind, s, 1, 1);
         linq(k, A.wo_a, o + (size_t)A.g0 * AT_HG * HD, NH * HD, n, o2 + (size_t)A.g0 * OLR, OG * OLR, OLR,
-             oq ? oq + (size_t)h0 * HD : nullptr);
+             oq ? oq + (size_t)h0 * HD : nullptr, nullptr, NH * HD);
         if (n <= MAXR) xray_stamp_rec(E, ki, l, 0, st);
         // X2: my o2 columns to the other cards
         PeerDst dst;
@@ -661,9 +687,24 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
             xpush_all(k, xseg({{q, OG * OLR / 4, kc / 4, 0, -1}, {qs, OG * OLR / 32, kc / 32, 0, -1}}), n, dst, tag + 1);
             return;
         }
-        if (x2bf_on(E, W, n)) {   // Wave 2: FP8-rounded BF16 X2 (2x fewer bytes, exact for wo_b's q_fp8!)
-            q_fp8(st, o2 + (size_t)A.g0 * OLR, OG * OLR, n, A.ng * OLR, nullptr, 0, k.xb + (size_t)A.g0 * OLR, OG * OLR);
-            xpush_all(k, xseg({{k.xb + (size_t)A.g0 * OLR, OG * OLR / 2, A.ng * OLR / 2, 0, -1}}), n, dst, tag + 1);
+        if (x2bf_on(E, W, n)) {   // Wave 4E: fused q_fp8 + FP8-rounded BF16 X2 LL12 push (-160 launches/pass, bit-exact!)
+            const int kc = A.ng * OLR;
+            if (kc % 96 == 0) {
+                XDst xd{};
+                for (int i = 0; i < dst.n; i++) xd.p[i] = dst.p[i];
+                xd.n = dst.n;
+                const unsigned t2 = tag + 1u;
+                k_qfp8_xpush_n<<<n * (kc / 96), 96, 0, st>>>(
+                    o2 + (size_t)A.g0 * OLR, OG * OLR, n, kc,
+                    k.xb + (size_t)A.g0 * OLR, OG * OLR, xd,
+                    tl_mr_cap ? (t2 & 511u) : t2,
+                    tl_mr_cap ? &k.d_sctx->xseq : nullptr);
+                for (int i = 0; i < dst.n; i++) xgate_push(k, dst.p[i], t2);
+                xlog(k, "qfp8+x2 push", t2);
+                return;
+            }
+            q_fp8(st, o2 + (size_t)A.g0 * OLR, OG * OLR, n, kc, nullptr, 0, k.xb + (size_t)A.g0 * OLR, OG * OLR);
+            xpush_all(k, xseg({{k.xb + (size_t)A.g0 * OLR, OG * OLR / 2, kc / 2, 0, -1}}), n, dst, tag + 1);
             return;
         }
         xpush_all(k, xseg({{o2 + (size_t)A.g0 * OLR, OG * OLR, A.ng * OLR, 0, -1}}), n, dst, tag + 1);
@@ -731,17 +772,22 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
                           : xseg({{W.kvw, HD / 2, HD / 2, s, W.kmask}}))
             : nsel ? xseg({{q1, qw1, qw1, 0, -1}, {W.kvw, HD / 2, HD / 2, s, W.kmask}, {c.sel, ITOPK, ITOPK, 0, -1}})
                    : xseg({{q1, qw1, qw1, 0, -1}, {W.kvw, HD / 2, HD / 2, s, W.kmask}});
+    if (tl_mr_cap) g1.r0p[x1a ? 0 : 1] = &c.d_sctx->s;
     // review r10 M2: a kv source's new compressed rows (ckv, index keys) ride in X1 (LL12: data and tag in one store),
     // not as a CE copy published only by later LL12 words
     const bool cx = is_kv_src(l) && W.ratio;
     const int csi = cx ? src_index(l) : 0, cng = cx && c.cx_l == l ? c.cx_ng : 0, cg0 = cx && c.cx_l == l ? c.cx_g0 : 0;
     if (cx) {
         if (E_kvpk) {
-            xseg_add(g1, kv_rowp(c.src[csi].ckv, cg0), KVPK_RB / 4, KVPK_RB / 4, cng);
-            xseg_add(g1, ik_rowp(c.src[csi].ik, cg0), IKP_RB / 4, IKP_RB / 4, cng);
+            xseg_add(g1, tl_mr_cap ? (void*)c.src[csi].ckv : (void*)kv_rowp(c.src[csi].ckv, cg0), KVPK_RB / 4, KVPK_RB / 4, cng,
+                     tl_mr_cap ? &c.d_sctx->g0[csi] : nullptr);
+            xseg_add(g1, tl_mr_cap ? (void*)c.src[csi].ik : (void*)ik_rowp(c.src[csi].ik, cg0), IKP_RB / 4, IKP_RB / 4, cng,
+                     tl_mr_cap ? &c.d_sctx->g0[csi] : nullptr);
         } else {
-            xseg_add(g1, c.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
-            xseg_add(g1, c.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
+            xseg_add(g1, tl_mr_cap ? (void*)c.src[csi].ckv : (void*)(c.src[csi].ckv + (size_t)cg0 * HD), HD / 2, HD / 2, cng,
+                     tl_mr_cap ? &c.d_sctx->g0[csi] : nullptr);
+            xseg_add(g1, tl_mr_cap ? (void*)c.src[csi].ik : (void*)(c.src[csi].ik + (size_t)cg0 * IDIM), IDIM / 2, IDIM / 2, cng,
+                     tl_mr_cap ? &c.d_sctx->g0[csi] : nullptr);
         }
     }
     PeerDst dst;
@@ -761,13 +807,18 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
                                   : xseg({{A.ring, HD / 2, HD / 2, s, ARING - 1}}))
                     : nsel ? xseg({{qp, qw1, qw1, 0, -1}, {A.ring, HD / 2, HD / 2, s, ARING - 1}, {k.sel, ITOPK, ITOPK, 0, -1}})
                            : xseg({{qp, qw1, qw1, 0, -1}, {A.ring, HD / 2, HD / 2, s, ARING - 1}});
+            if (tl_mr_cap) gp.r0p[x1a ? 0 : 1] = &k.d_sctx->s;
             if (cx) {
                 if (E_kvpk) {
-                    xseg_add(gp, kv_rowp(k.src[csi].ckv, cg0), KVPK_RB / 4, KVPK_RB / 4, cng);
-                    xseg_add(gp, ik_rowp(k.src[csi].ik, cg0), IKP_RB / 4, IKP_RB / 4, cng);
+                    xseg_add(gp, tl_mr_cap ? (void*)k.src[csi].ckv : (void*)kv_rowp(k.src[csi].ckv, cg0), KVPK_RB / 4, KVPK_RB / 4, cng,
+                             tl_mr_cap ? &k.d_sctx->g0[csi] : nullptr);
+                    xseg_add(gp, tl_mr_cap ? (void*)k.src[csi].ik : (void*)ik_rowp(k.src[csi].ik, cg0), IKP_RB / 4, IKP_RB / 4, cng,
+                             tl_mr_cap ? &k.d_sctx->g0[csi] : nullptr);
                 } else {
-                    xseg_add(gp, k.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
-                    xseg_add(gp, k.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
+                    xseg_add(gp, tl_mr_cap ? (void*)k.src[csi].ckv : (void*)(k.src[csi].ckv + (size_t)cg0 * HD), HD / 2, HD / 2, cng,
+                             tl_mr_cap ? &k.d_sctx->g0[csi] : nullptr);
+                    xseg_add(gp, tl_mr_cap ? (void*)k.src[csi].ik : (void*)(k.src[csi].ik + (size_t)cg0 * IDIM), IDIM / 2, IDIM / 2, cng,
+                             tl_mr_cap ? &k.d_sctx->g0[csi] : nullptr);
                 }
             }
             xpull(k, gp, n, k.rx1, tag);
@@ -1328,8 +1379,8 @@ static void x1a_push(Engine* E, Card& c, const Layer& W, int l, int s, int n, in
 // the attention sub-block of layer l for tokens s..s+n-1 (normed input in c.x) -> c.ao [n][5120]
 static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, int* selk) {
     cudaStream_t st = c.st;
-    // review r15 L2: the bf16 qr only where attn_split reads it (same condition as its call below)
-    const bool qb = qrb_on() && E->asplit && n <= MAXR && !W.dspark;
+    // review r15 L2 + Wave 4H: bf16 qr for attn_split AND native FP8 drafter stages (fuses q_fp8 into k_kv_tail!)
+    const bool qb = qrb_on() && n <= MAXR && ((E->asplit && !W.dspark) || (W.dspark && !W.wq_b.si && !W.wq_b.sq));
     const int kind = W.ratio ? 1 : 0;
     // [dsv4-rel2-p1] window rows: a prefill call addresses the scratch by absolute position, a pass (<= MAXR rows) the
     // ring (row p & kmask)
@@ -1340,19 +1391,20 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
     // per layer for 9 MB of weights)
     const bf16* xq1 = nullptr;
     if (n <= MAXR && !E_qkv1_off && !W.wq_a.si) {   // R23 (review r22 L2): the int8 drafter linears quantize x themselves
-        if (!(n == 1 && !E_hcf_off) && !(hcfr_on(n) && !W.dspark))   // (R10 / R20: the fused mHC kernel wrote it; the
-            // drafter's stages run the unfused boundaries)
+        const bool dr_fused = W.dspark && tl_dr_cap && !E_hcf_off && !E_hcfr_off && !E_hcfr4_off;
+        if (!(n == 1 && !E_hcf_off) && !(hcfr_on(n) && !W.dspark) && !dr_fused)   // (R10/R20/W4D: fused mHC wrote xq1)
             q_fp8(st, c.x, D, n, D, nullptr, 0, c.xb + (size_t)MAXR * 32768, D);   // past the region linq's own q_fp8 uses
         xq1 = c.xb + (size_t)MAXR * 32768;
     }
     bool own_wqb_ovl = false;
+    const int* p_pos_a = tl_mr_cap ? &c.d_sctx->s : (tl_dr_cap ? &c.d_dctx->s : nullptr);
     if (xq1 && x1a_on(E, W, n)) {   // [dsv4-200-chainA] X1a: q first, pushed, then the window KV
         float* y = c.f32tmp + (size_t)MAXR * D;   // [n][1280] (the fused path's scratch)
         linq(c, W.wq_a, c.x, D, n, y, QLR, 0, xq1);
         k_kv_tail<<<n, 256, 0, st>>>(nullptr, QLR, W.kv_norm, kind, s, kvb, 0, y, W.q_norm, c.qr,
-                                     qb ? c.qrb : nullptr, s, kvm);   // n = 0: every block is a q-norm block (row = block)
+                                     qb ? c.qrb : nullptr, s, kvm, p_pos_a);   // n = 0: every block is a q-norm block (row = block)
         x1a_push(E, c, W, l, s, n, kind);
-        if (E_own_wqb_ovl && !tl_cap && c.sxc && c.ev_ox && c.ev_oxe && !is_kv_src(l) && !is_idx_src(l)) {
+        if (E_own_wqb_ovl && (!tl_cap || tl_mr_cap) && c.sxc && c.ev_ox && c.ev_oxe && !is_kv_src(l) && !is_idx_src(l)) {
             const Layer::AShare& A = W.ash[W.card];
             const int h0 = A.g0 * AT_HG;
             float* q = (float*)c.phase;
@@ -1367,14 +1419,14 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
         float* kv = c.ao;   // temporary [n][512] (ao is written at the end), as the unfused path
         linq(c, W.wkv, c.x, D, n, kv, HD, 0, xq1);
         k_kv_tail<<<n, 256, 0, st>>>(kv, HD, W.kv_norm, kind, s, kvb, 0, nullptr, nullptr, nullptr,
-                                     nullptr, s, kvm);
+                                     nullptr, s, kvm, p_pos_a);
     } else if (xq1 && W.wqkv.w && !E_kvt_off && !E_wqkv_off) {   // R10: wq_a + wkv as one GEMV (same rows, bit-identical)
         // review r10 H1: past linq's own x scratch (c.f32tmp[0 .. n*5120) for n >= 5 rows or E_fuse_off)
         float* y = c.f32tmp + (size_t)MAXR * D;   // [n][1792]
         linq(c, W.wqkv, c.x, D, n, y, QLR + HD, 0, xq1);
         // q norm (blocks n ..) and the window-KV tail (blocks 0 .. n - 1) in one launch
         k_kv_tail<<<2 * n, 256, 0, st>>>(y + QLR, QLR + HD, W.kv_norm, kind, s, kvb,
-                                         n, y, W.q_norm, c.qr, qb ? c.qrb : nullptr, s, kvm);
+                                         n, y, W.q_norm, c.qr, qb ? c.qrb : nullptr, s, kvm, p_pos_a);
     } else {
     linq(c, W.wq_a, c.x, D, n, c.qr, QLR, 0, xq1);
     rms(st, c.qr, QLR, W.q_norm, c.qr, QLR, n, QLR);
@@ -1385,7 +1437,7 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
         linq(c, W.wkv, c.x, D, n, kv, HD, 0, xq1);
         if (n <= MAXR && !E_kvt_off)   // R10: rms + rope + q_fp8 in one launch (bit-identical)
             k_kv_tail<<<n, 256, 0, st>>>(kv, HD, W.kv_norm, kind, s, kvb, 0, nullptr, nullptr,
-                                         nullptr, nullptr, s, kvm);
+                                         nullptr, nullptr, s, kvm, p_pos_a);
         else {
         rms(st, kv, HD, W.kv_norm, kv, HD, n, HD);
         rope(st, kv, HD, n, 1, HD, kind, s, 1, 0);
@@ -1456,14 +1508,16 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
     float* o2 = o + (size_t)SQ * NH * HD;
     for (int b0 = 0; b0 < n; b0 += SQ) {
         int m = std::min(SQ, n - b0);
-        linq(c, wq_b, c.qr + (size_t)b0 * QLR, QLR, m, q, NH * HD);
-        rope(st, q, NH * HD, m, NH, HD, kind, s + b0, 1, 0);
+        const bool rf_d = !E_rf_off && m <= MAXR;
+        bf16* oq_d = rf_d && !E_oq_off && !wo_a.sq && !wo_a.si ? c.d_obf : nullptr;
+        linq(c, wq_b, c.qr + (size_t)b0 * QLR, QLR, m, q, NH * HD, 0, qb ? c.qrb + (size_t)b0 * QLR : nullptr);
+        if (!rf_d) rope(st, q, NH * HD, m, NH, HD, kind, s + b0, 1, 0);
         if (pf) pf_rec(E, W.card, 0, st, l, PK_WQB);
         if (W.dspark) DPT("att wq_b + rope", st);
         int nsplit = 1, nk_a = 1 << 30;   // nk_a [dsv4-dec3-atts]: an upper bound on every row's keys (unknown: k_attn)
-        const int kend = W.dspark ? s + n - 1 : -1, wlen = W.dspark ? WIN + n : WIN;
+        const int kend = W.dspark ? (tl_dr_cap ? (n - 1) : (s + n - 1)) : -1, wlen = W.dspark ? WIN + n : WIN;
         if (m <= MAXR) {   // grid split of the last row (the largest); each row uses its own inside the kernel
-            int nk = (W.dspark ? std::min(wlen, kend + 1) : std::min(WIN, s + b0 + m)) + nsel;
+            int nk = (W.dspark ? (tl_dr_cap ? (WIN + n) : std::min(wlen, s + n)) : std::min(WIN, s + b0 + m)) + nsel;
             nsplit = std::max(1, std::min(32, (nk + AT_KT - 1) / AT_KT));
             nk_a = nk;
         }
@@ -1477,14 +1531,14 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
         } else
         attn_kern(nk_a, nsplit)<<<dim3(m, NH / AT_HG, nsplit), 256, AT_SMEM, st>>>(
             q, s + b0, kvb, sc ? sc->ckv : nullptr, nsel ? c.sel + (size_t)b0 * ITOPK : nullptr, nsel, ITOPK, W.sink, o,
-            nsplit, c.part, W.ratio, kend, wlen, 0, kvm, -1, nullptr);   // (the kernel's defaults: a pointer launch)
-        if (nsplit > 1) k_attn_comb<<<dim3(m, NH), 256, 0, st>>>(c.part, nsplit, W.sink, o);
-        rope(st, o, NH * HD, m, NH, HD, kind, s + b0, 1, 1);
+            nsplit, c.part, W.ratio, kend, wlen, 0, kvm, rf_d ? kind : -1, oq_d, p_pos_a, nullptr);
+        if (nsplit > 1) k_attn_comb<<<dim3(m, NH), 256, 0, st>>>(c.part, nsplit, W.sink, o, 0, s + b0, rf_d ? kind : -1, oq_d, p_pos_a);
+        if (!rf_d) rope(st, o, NH * HD, m, NH, HD, kind, s + b0, 1, 1);
         if (pf) pf_rec(E, W.card, 0, st, l, PK_ATT);
         if (W.dspark) DPT("att core + rope", st);
         if (n <= MAXR) PP(l, 5, st);
-        // o: q_fp8 inside linq over the grouped input; wo_a grouped (1024 rows per group, 4096 columns each)
-        linq(c, wo_a, o, NH * HD, m, o2, OG * OLR, OLR);
+        // o: q_fp8 fused into attention store for m <= MAXR (Wave 4A)
+        linq(c, wo_a, o, NH * HD, m, o2, OG * OLR, OLR, oq_d, nullptr, NH * HD);
         if (pf) pf_rec(E, W.card, 0, st, l, PK_WOA);
         if (W.dspark) DPT("att wo_a", st);
         linq(c, wo_b, o2, OG * OLR, m, c.ao + (size_t)b0 * D, D);

@@ -8,6 +8,7 @@ import faulthandler
 import hashlib
 import json
 import os
+import queue
 import re
 import sys
 import threading
@@ -70,6 +71,51 @@ HANG_PREFILL_TPS = max(1.0, env_float("QE_HANG_PREFILL_TPS", 250.0))
 QE_HANG_DIAG_S = env_float("QE_HANG_DIAG_S", 30.0)  # hang monitor: time for the diagnostics before the hard exit
 # Opt-in forced worker-thread offload for all text prompt() calls (complements v2.7.0's QE_PROMPT_THREAD / history.MUCH_NEW).
 ASYNC_PROMPT = env_int("QE_ASYNC_PROMPT", 0) != 0
+# Overlaps single-stream Python detok + SSE emit + metrics (~0.33 ms/step) behind C++ e.step() (~24 ms/step).
+# Strictly 1-slot FIFO handoff with mutual exclusion (Generator waits on done_ev before inspecting j/metrics).
+ASYNC_FEED = env_int("QE_ASYNC_FEED", 1) != 0
+
+
+class _AsyncFeed:
+    __slots__ = ("_q", "_done", "_pending", "_err", "_th")
+
+    def __init__(self):
+        self._q = queue.SimpleQueue()
+        self._done = threading.Event()
+        self._done.set()
+        self._pending = False
+        self._err = None
+        self._th = None
+
+    def _ensure(self):
+        if self._th is None:
+            self._th = threading.Thread(target=self._run, name="qe-async-feed", daemon=True)
+            self._th.start()
+
+    def _run(self):
+        q, done = self._q, self._done
+        while True:
+            fn = q.get()
+            try:
+                fn()
+            except BaseException as ex:
+                self._err = ex
+            finally:
+                done.set()
+
+    def post(self, fn):
+        self._ensure()
+        self._done.clear()
+        self._pending = True
+        self._q.put(fn)
+
+    def wait(self):
+        if self._pending:
+            self._done.wait()
+            self._pending = False
+            if self._err is not None:
+                ex, self._err = self._err, None
+                raise ex
 
 
 PROMPTS_KEPT = 24  # prompts kept whole (Generator.encode): the next turn of a conversation starts with one of them
@@ -2239,41 +2285,86 @@ class Generator:
                     if self.cur_slot != j.slot:
                         e.resume(j.slot)
                         self.cur_slot = j.slot
-                    ts = time.time()
-                    self.beat("step", self.call_limit("step", (j.slot,)))  # (DSV4: a switch may re-prefill)
-                    if STEP_PROF:
-                        p0 = _pc()
-                    lp.mark("pre")
-                    fc = j.tc is not None and j.tc.active()  # [forced-batch] time of the calls with a forced close in flight
-                    toks = e.step()
-                    self.in_start = False
-                    lp.mark("call")
-                    if fc:
-                        self.forced_close_time(time.time() - ts)
-                    lp.n = (len(toks), 1)
-                    if not toks:  # no token (paused, refused by the engine's slot check ...): resume explicitly next time
-                        self.cur_slot = -1
-                    if STEP_PROF:
-                        p1 = _pc()
-                    tr("step", ts, 1, len(toks))
-                    self.metrics.step(others, [len(toks)], time.time() - ts)
-                    self.count_refills()
-                    if STEP_PROF:
-                        p2 = _pc()
-                    lp.mark("metrics")
-                    if self.faults(others) or j.finished:
-                        continue
-                    j.feed(toks)
-                    self.no_progress(j, len(toks))
-                    lp.mark("feed")
-                    if not toks and not prefills:  # paused / waiting for room: no hot spin (N-L7; never while a prompt prefills, R4-L2)
-                        time.sleep(0.02)
-                    if STEP_PROF:
-                        p3 = _pc()
-                        gap = p0 - prof_last if prof_last else 0.0  # previous step's return -> this call
-                        j.prof.append((p1 - p0, len(toks), p2 - p1, p3 - p2, gap, j.prof_detok, j.prof_emit))
-                        j.prof_detok = j.prof_emit = 0.0
-                        prof_last = p1
+                    can_af = (ASYNC_FEED and not self.queue and not prefills and not parked and len(active) == 1
+                              and j.grammar is None and j.guide is None and j.tcb is None and j.tc is None
+                              and j.lp is None and not j.stops and not (j.p.get("tool_choice") or {}).get("cut")
+                              and not j.p.get("ignore_eos"))
+                    af = getattr(self, "_af", None)
+                    if can_af and af is None:
+                        af = self._af = _AsyncFeed()
+                    try:
+                        while True:
+                            ts = time.time()
+                            self.beat("step", self.call_limit("step", (j.slot,)))  # (DSV4: a switch may re-prefill)
+                            if STEP_PROF:
+                                p0 = _pc()
+                            lp.mark("pre")
+                            fc = j.tc is not None and j.tc.active()  # [forced-batch] time of the calls with a forced close in flight
+                            toks = e.step()
+                            self.in_start = False
+                            lp.mark("call")
+                            if af is not None:
+                                af.wait()
+                            if fc:
+                                self.forced_close_time(time.time() - ts)
+                            lp.n = (len(toks), 1)
+                            if not toks:  # no token (paused, refused by the engine's slot check ...): resume explicitly next time
+                                self.cur_slot = -1
+                            if STEP_PROF:
+                                p1 = _pc()
+                            dt_step = time.time() - ts
+                            self.count_refills()
+                            if self.faults(others) or j.finished:
+                                tr("step", ts, 1, len(toks))
+                                self.metrics.step(others, [len(toks)], dt_step)
+                                break
+                            cont_af = (can_af and bool(toks) and not self.stopping and not self.queue
+                                       and not j.cancelled() and j.n + len(toks) < j.max_new
+                                       and len(j.ids) + j.n + len(toks) + 8 < e.slots[j.slot]
+                                       and not any(t in self.eos or t == self.im_start for t in toks)
+                                       and not (self.args.loop_guard_tokens and (j.n + len(toks) - j.loop_checked >= 64)))
+                            if cont_af:
+                                _prev_pl = prof_last
+                                if STEP_PROF:
+                                    prof_last = p1
+
+                                def _do_feed(_j=j, _toks=toks, _ts=ts, _dt=dt_step, _o=others,
+                                             _p0=(p0 if STEP_PROF else 0.0), _p1=(p1 if STEP_PROF else 0.0),
+                                             _pl=_prev_pl):
+                                    tr("step", _ts, 1, len(_toks))
+                                    self.metrics.step(_o, [len(_toks)], _dt)
+                                    _p2 = _pc() if STEP_PROF else 0.0
+                                    _j.feed(_toks)
+                                    self.no_progress(_j, len(_toks))
+                                    if STEP_PROF:
+                                        _p3 = _pc()
+                                        gap = _p0 - _pl if _pl else 0.0
+                                        _j.prof.append((_p1 - _p0, len(_toks), _p2 - _p1, _p3 - _p2, gap,
+                                                        _j.prof_detok, _j.prof_emit))
+                                        _j.prof_detok = _j.prof_emit = 0.0
+
+                                af.post(_do_feed)
+                                continue
+                            tr("step", ts, 1, len(toks))
+                            self.metrics.step(others, [len(toks)], dt_step)
+                            if STEP_PROF:
+                                p2 = _pc()
+                            lp.mark("metrics")
+                            j.feed(toks)
+                            self.no_progress(j, len(toks))
+                            lp.mark("feed")
+                            if not toks and not prefills:  # paused / waiting for room: no hot spin (N-L7; never while a prompt prefills, R4-L2)
+                                time.sleep(0.02)
+                            if STEP_PROF:
+                                p3 = _pc()
+                                gap = p0 - prof_last if prof_last else 0.0  # previous step's return -> this call
+                                j.prof.append((p1 - p0, len(toks), p2 - p1, p3 - p2, gap, j.prof_detok, j.prof_emit))
+                                j.prof_detok = j.prof_emit = 0.0
+                                prof_last = p1
+                            break
+                    finally:
+                        if af is not None:
+                            af.wait()
                 else:
                     self.cur_slot = -1  # batch steps undo the queued-ahead single step
                     ts = time.time()

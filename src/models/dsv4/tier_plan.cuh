@@ -18,7 +18,8 @@ static const bool E_pfcov = getenv("DSV4_PFCOV") != nullptr;   // [dsv4-dec1-pfm
 // [dsv4-dec1-plate] DSV4_PREDLATE=1: the same-layer predictor joins the main stream only after its input read (its
 // GEMV + routing on the side stream run beside the FFN boundary and the router; own buffers); its outputs feed only the
 // host prefetch, so the model output is unchanged
-static const bool g_plate = getenv("DSV4_PREDLATE") && atoi(getenv("DSV4_PREDLATE")) != 0;
+// [dsv4-dec1-plate] Wave 4D: default ON (200/200 bit-exact, -0.7 to -2.1 ms/pass route_ms; DSV4_PREDLATE=0 off)
+static const bool g_plate = seedtier::env_switch(getenv("DSV4_PREDLATE"), true);
 static bool early_on(const Engine* E, int l, int R) {
     return E->o.pf_early > 0 && (R == 1 || (g_early_mr && R <= PRED_ROWS)) && pred_on(E, 1) && l > 0 && l < NL && E->L[l].card == E->L[l - 1].card;
 }
@@ -60,7 +61,10 @@ static void dyn_route(Engine* E, Card& c, Layer& W, int l, const int* ids, int R
     else dyn_update(E, c, W, ids, R * TOPK);
 }
 static void spec_commit(Engine* E, int rows) {
-    for (int l = 0; l < NL; l++) {
+    // Wave 4H: rotate starting layer each pass so per-pass/per-card H2D admission caps serve all 40 layers fairly.
+    const int l0 = (E->pass_clock >= 0) ? ((E->pass_clock * 7) % NL) : 0;
+    for (int li = 0; li < NL; li++) {
+        const int l = (l0 + li) % NL;
         auto& v = E->spec_ids[l];
         if (v.empty()) continue;
         Layer& W = E->L[l];

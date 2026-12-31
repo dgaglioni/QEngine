@@ -16,7 +16,7 @@ struct SampDev {
     int tokens[DSS_MAXR], pos, out[DSS_MAXR], emit[DSS_MAXR + 1], acc, mtp_tok[DSS_MAXR], mtp_pos, hrow, drafts[DSS_MAXR];
 };
 
-size_t samp_bytes() { return sizeof(SampDev) + (size_t)DSS_MAXR * kTopK * 2 * 4; }
+size_t samp_bytes() { return sizeof(SampDev) + (size_t)8 * DSS_MAXR * kTopK * 2 * 4; }
 
 void samp_set(void* dev, float temperature, float top_p, int top_k, float min_p, unsigned long long seed, cudaStream_t st) {
     SampleParams p{};
@@ -30,6 +30,16 @@ void samp_set(void* dev, float temperature, float top_p, int top_k, float min_p,
 }
 
 static float* pairs_of(void* dev) { return (float*)((char*)dev + sizeof(SampDev)); }
+float* samp_pairs_ptr(void* dev) { return pairs_of(dev); }
+
+void samp_topk_shard(const float* logits, int v, int m, int vocab_off, float* pairs, cudaStream_t st) {
+    topk_local(logits, v, m, vocab_off, pairs, st);
+}
+
+void samp_rows_sharded(void* dev, int ngpu, int m, int* tokens_dev, cudaStream_t st) {
+    SampDev* d = (SampDev*)dev;
+    sample_rows(pairs_of(dev), ngpu, m, &d->p, tokens_dev, st, true);
+}
 
 void samp_rows(void* dev, const float* logits, int v, int m, int* tokens_dev, cudaStream_t st) {
     SampDev* d = (SampDev*)dev;
@@ -37,15 +47,13 @@ void samp_rows(void* dev, const float* logits, int v, int m, int* tokens_dev, cu
     sample_rows(pairs_of(dev), 1, m, &d->p, tokens_dev, st, true);
 }
 
-void samp_accept(void* dev, const float* logits, int v, const int* in_tokens_host, int k, int pos, int eos0, int eos1,
-                 int* emit_host, cudaStream_t st) {
+void samp_accept_sharded(void* dev, int ngpu, const int* in_tokens_host, int k, int pos, int eos0, int eos1,
+                         int* emit_host, cudaStream_t st) {
     SampDev* d = (SampDev*)dev;
-    topk_local(logits, v, k + 1, 0, pairs_of(dev), st);
-    int hdr[DSS_MAXR + 1];
+    int hdr[DSS_MAXR + 1] = {};
     for (int j = 0; j <= k; j++) hdr[j] = in_tokens_host[j];
-    hdr[k + 1] = pos;   // tokens[0..k] then pos: contiguous in SampDev
-    cudaMemcpyAsync(d->tokens, hdr, (size_t)(k + 1) * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(&d->pos, &hdr[k + 1], 4, cudaMemcpyHostToDevice, st);
+    hdr[DSS_MAXR] = pos;   // tokens[0..DSS_MAXR-1] then pos: contiguous in SampDev -> 1 single H2D copy!
+    cudaMemcpyAsync(d->tokens, hdr, sizeof(hdr), cudaMemcpyHostToDevice, st);
     SpecState s;
     s.tokens = d->tokens;
     s.pos = &d->pos;
@@ -58,8 +66,14 @@ void samp_accept(void* dev, const float* logits, int v, const int* in_tokens_hos
     s.drafts = d->drafts;
     s.eos0 = eos0;
     s.eos1 = eos1;
-    spec_accept_sampled(pairs_of(dev), 1, k, &d->p, s, st);
+    spec_accept_sampled(pairs_of(dev), ngpu, k, &d->p, s, st);
     cudaMemcpyAsync(emit_host, d->emit, (size_t)(k + 2) * 4, cudaMemcpyDeviceToHost, st);
+}
+
+void samp_accept(void* dev, const float* logits, int v, const int* in_tokens_host, int k, int pos, int eos0, int eos1,
+                 int* emit_host, cudaStream_t st) {
+    topk_local(logits, v, k + 1, 0, pairs_of(dev), st);
+    samp_accept_sharded(dev, 1, in_tokens_host, k, pos, eos0, eos1, emit_host, st);
 }
 
 }  // namespace dsv4

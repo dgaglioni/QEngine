@@ -38,6 +38,22 @@ __global__ void k_eg_decode_fp8_h(const uint8_t* rows, int nrows, float* emb) {
     __half_raw h = __nv_cvt_fp8_to_halfraw(p[t], __NV_E4M3);
     emb[(size_t)r * EG_HD + t] = __half2float(__half(h)) * e8m0f(p[256 + (t >> 5)]);
 }
+// Wave 4I: Fused zero-copy mapped FP8 engram decode + q_fp8 -> bf16 (bit-exact to k_eg_decode_fp8_h + k_q_fp8;
+// eliminates 2 k_q_fp8 launches + FP32 emb round-trip AND unlocks f8_mma2 Tensor-Core GEMV for n==1 on W.e_wkv!)
+__global__ void k_eg_decode_fp8_hq(const uint8_t* rows, int nrows, bf16* ob) {
+    __shared__ uint32_t sm[66];
+    const int r = blockIdx.x, t = threadIdx.x;
+    if (r >= nrows) return;
+    if (t < 66) sm[t] = ((const volatile uint32_t*)(rows + (size_t)r * 264))[t];
+    __syncthreads();
+    const uint8_t* p = (const uint8_t*)sm;
+    __half_raw h = __nv_cvt_fp8_to_halfraw(p[t], __NV_E4M3);
+    const float v = __half2float(__half(h)) * e8m0f(p[256 + (t >> 5)]);
+    const float am = fmaxf(warp_max(fabsf(v)), 1e-4f);
+    const float s = pow2ceil_f(am * (1.f / 448.f));
+    const float y = e4m3_rne(fminf(fmaxf(v / s, -448.f), 448.f)) * s;
+    ob[(size_t)r * EG_HD + t] = __float2bfloat16(y);
+}
 // gate: kv [n][25600] (keys 4 x 5120, value 5120); h [n][4][5120] += sigmoid(ssqrt(dot)) * value
 // block per (row, stream)
 // img: 1 for a position of an image, which takes nothing from the table

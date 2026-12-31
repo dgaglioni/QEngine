@@ -282,8 +282,12 @@ int main() {
                 mxfp4_decode_w13(d_plan, d_ids, d_ls, d_xq, R, d_frag, xbytes, d_xb, d_gu_mma, 0);
                 mxfp4_decode_glu_w2(d_plan, d_gu_mma, d_wt, d_ids, d_ls, R, d_frag, xbytes, d_hb, d_yx_mma, 0);
             });
-            printf("   bench R=%d: gemv5+glu=%.1f us vs mxfp4_fused=%.1f us (%.2fx speedup!)\n",
-                   R, us_ref, us_mma, us_ref / us_mma);
+            float us_mma_nz = bench_us([&]() {
+                mxfp4_decode_w13(d_plan, d_ids, d_ls, d_xq, R, d_frag, xbytes, d_xb, d_gu_mma, 0);
+                mxfp4_decode_glu_w2(d_plan, d_gu_mma, d_wt, d_ids, d_ls, R, d_frag, xbytes, d_hb, d_yx_mma, 0, false);
+            });
+            printf("   bench R=%d: gemv5+glu=%.1f us vs mxfp4_fused=%.1f us (no_zero_yx=%.1f us, %.2fx speedup!)\n",
+                   R, us_ref, us_mma, us_mma_nz, us_ref / us_mma_nz);
         }
     }
 
@@ -721,6 +725,122 @@ int main() {
 
         DCK(cudaFreeHost(h_eg)); DCK(cudaFree(d_eg_dev));
         DCK(cudaFree(d_emb_ref)); DCK(cudaFree(d_emb_h));
+    }
+
+    // =========================================================================
+    // Test 9: Wave 4A per-row local X5 reduction (k_ypush_row + k_ypull_row_n + comb_post<4,true>)
+    // =========================================================================
+    {
+        constexpr int NC = 4, OWN = 1, R = 6, ST = MAXR * TOPK;
+        int* d_ls4[NC] = {};
+        float* d_y4[NC] = {};
+        for (int c = 0; c < NC; c++) {
+            DCK(cudaMalloc(&d_ls4[c], (NE + 1) * sizeof(int)));
+            DCK(cudaMalloc(&d_y4[c], (size_t)ST * D * sizeof(float)));
+        }
+        uint4 *d_rx5 = nullptr, *d_rx5h = nullptr;
+        float *d_ao_ref = nullptr, *d_ao_row = nullptr, *d_ycold = nullptr, *d_shy = nullptr;
+        float *d_h_ref = nullptr, *d_h_row = nullptr, *d_fpost = nullptr, *d_fcomb = nullptr;
+        int *d_yflag = nullptr, *d_cpflag = nullptr;
+        DCK(cudaMalloc(&d_rx5, (size_t)NC * ST * YW * sizeof(uint4)));
+        DCK(cudaMalloc(&d_rx5h, (size_t)NC * ST * sizeof(uint4)));
+        DCK(cudaMalloc(&d_ao_ref, (size_t)R * D * sizeof(float)));
+        DCK(cudaMalloc(&d_ao_row, (size_t)R * D * sizeof(float)));
+        DCK(cudaMalloc(&d_ycold, (size_t)R * D * sizeof(float)));
+        DCK(cudaMalloc(&d_shy, (size_t)R * D * sizeof(float)));
+        DCK(cudaMalloc(&d_h_ref, (size_t)R * HC * D * sizeof(float)));
+        DCK(cudaMalloc(&d_h_row, (size_t)R * HC * D * sizeof(float)));
+        DCK(cudaMalloc(&d_fpost, (size_t)R * HC * sizeof(float)));
+        DCK(cudaMalloc(&d_fcomb, (size_t)R * HC * HC * sizeof(float)));
+        DCK(cudaMalloc(&d_yflag, 16 * sizeof(int)));
+        DCK(cudaMalloc(&d_cpflag, 16 * sizeof(int)));
+        DCK(cudaMemset(d_rx5, 0, (size_t)NC * ST * YW * sizeof(uint4)));
+        DCK(cudaMemset(d_rx5h, 0, (size_t)NC * ST * sizeof(uint4)));
+
+        // Partition resident experts disjointly across 4 cards (cards 0..3) + some cold (-1 on all cards)
+        std::vector<int> ls4[NC];
+        for (int c = 0; c < NC; c++) ls4[c].assign(NE + 1, -1);
+        for (int e = 0; e < 200; e++) ls4[e % NC][e] = e / NC;
+        for (int c = 0; c < NC; c++) DCK(cudaMemcpy(d_ls4[c], ls4[c].data(), (NE + 1) * sizeof(int), cudaMemcpyHostToDevice));
+
+        std::vector<int> h_ids9(R * TOPK);
+        for (int r = 0; r < R; r++) {
+            h_ids9[r * TOPK + 0] = 0 + r * 4;     // card 0
+            h_ids9[r * TOPK + 1] = 1 + r * 4;     // card 1 (owner)
+            h_ids9[r * TOPK + 2] = 2 + r * 4;     // card 2
+            h_ids9[r * TOPK + 3] = 3 + r * 4;     // card 3
+            h_ids9[r * TOPK + 4] = 4 + r * 4;     // card 0 (2nd resident on card 0!)
+            h_ids9[r * TOPK + 5] = 210 + r;       // cold expert (non-resident on all 4 cards!)
+        }
+        DCK(cudaMemcpy(d_ids, h_ids9.data(), h_ids9.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+        // Fill each card's d_y4: valid values for its resident pairs, GARBAGE (NaN/999) for non-resident pairs on row path!
+        std::vector<float> y_owner_ref(ST * D, 0.f);
+        for (int c = 0; c < NC; c++) {
+            std::vector<float> yc(ST * D, 12345.0f);  // deliberately non-zero garbage on non-resident slots!
+            for (int rk = 0; rk < R * TOPK; rk++) {
+                if (ls4[c][h_ids9[rk]] >= 0) {
+                    for (int d = 0; d < D; d++) {
+                        float v = nd(rng);
+                        yc[(size_t)rk * D + d] = v;
+                        if (c == OWN) y_owner_ref[(size_t)rk * D + d] = v;
+                    }
+                }
+            }
+            DCK(cudaMemcpy(d_y4[c], yc.data(), yc.size() * 4, cudaMemcpyHostToDevice));
+        }
+        DCK(cudaMemcpy(d_yx_ref, y_owner_ref.data(), y_owner_ref.size() * 4, cudaMemcpyHostToDevice));
+
+        std::vector<float> h_ycold(R * D), h_shy(R * D), h_h0(R * HC * D), h_fp(R * HC), h_fc(R * HC * HC);
+        for (auto& v : h_ycold) v = nd(rng);
+        for (auto& v : h_shy) v = nd(rng);
+        for (auto& v : h_h0) v = nd(rng);
+        for (auto& v : h_fp) v = nd(rng) * 0.5f;
+        for (auto& v : h_fc) v = nd(rng) * 0.25f;
+        DCK(cudaMemcpy(d_ycold, h_ycold.data(), h_ycold.size() * 4, cudaMemcpyHostToDevice));
+        DCK(cudaMemcpy(d_shy, h_shy.data(), h_shy.size() * 4, cudaMemcpyHostToDevice));
+        DCK(cudaMemcpy(d_h_ref, h_h0.data(), h_h0.size() * 4, cudaMemcpyHostToDevice));
+        DCK(cudaMemcpy(d_h_row, h_h0.data(), h_h0.size() * 4, cudaMemcpyHostToDevice));
+        DCK(cudaMemcpy(d_fpost, h_fp.data(), h_fp.size() * 4, cudaMemcpyHostToDevice));
+        DCK(cudaMemcpy(d_fcomb, h_fc.data(), h_fc.size() * 4, cudaMemcpyHostToDevice));
+        int seq1 = 7, zero0 = 0;
+        DCK(cudaMemcpy(d_yflag, &seq1, 4, cudaMemcpyHostToDevice));
+        DCK(cudaMemcpy(d_cpflag, &zero0, 4, cudaMemcpyHostToDevice));
+
+        // Reference path: k_ypush + k_ypull_n + k_moe_comb_post_v1<4, false>
+        unsigned tag1 = 101u;
+        for (int c = 0; c < NC; c++) {
+            if (c == OWN) continue;
+            k_ypush<<<R * TOPK, 256>>>(d_ids, d_ls4[c], d_y4[c], d_rx5 + (size_t)c * ST * YW, d_rx5h + (size_t)c * ST, tag1);
+        }
+        k_ypull_n<<<R * TOPK, 256>>>(d_rx5, d_rx5h, ST, NC, OWN, tag1, d_yx_ref);
+        k_moe_comb_post_v1<4, false><<<((size_t)R * D / 4 + 255) / 256, 256>>>(
+            d_yx_ref, d_ycold, d_yflag, seq1, d_shy, R, d_ao_ref, d_h_ref, d_fpost, d_fcomb, d_cpflag);
+
+        // Wave 4A per-row path: k_ypush_row + k_ypull_row_n + k_moe_comb_post_v1<4, true> (with UNZEROED d_y4[OWN]!)
+        unsigned tag2 = 202u;
+        DCK(cudaMemcpy(d_cpflag, &zero0, 4, cudaMemcpyHostToDevice));
+        for (int c = 0; c < NC; c++) {
+            if (c == OWN) continue;
+            k_ypush_row<<<R, 256>>>(d_ids, d_ls4[c], d_y4[c], d_rx5 + (size_t)c * ST * YW, d_rx5h + (size_t)c * ST, tag2);
+        }
+        k_ypull_row_n<<<R, 256>>>(d_ids, d_ls4[OWN], d_y4[OWN], d_rx5, d_rx5h, ST, NC, OWN, tag2, d_ao_row);
+        k_moe_comb_post_v1<4, true><<<((size_t)R * D / 4 + 255) / 256, 256>>>(
+            d_ao_row, d_ycold, d_yflag, seq1, d_shy, R, d_ao_row, d_h_row, d_fpost, d_fcomb, d_cpflag);
+        DCK(cudaDeviceSynchronize());
+
+        std::vector<float> ao_r(R * D), ao_n(R * D), h_r(R * HC * D), h_n(R * HC * D);
+        DCK(cudaMemcpy(ao_r.data(), d_ao_ref, ao_r.size() * 4, cudaMemcpyDeviceToHost));
+        DCK(cudaMemcpy(ao_n.data(), d_ao_row, ao_n.size() * 4, cudaMemcpyDeviceToHost));
+        DCK(cudaMemcpy(h_r.data(), d_h_ref, h_r.size() * 4, cudaMemcpyDeviceToHost));
+        DCK(cudaMemcpy(h_n.data(), d_h_row, h_n.size() * 4, cudaMemcpyDeviceToHost));
+        check_eq_f32("9a. x5_row ao vs choice X5 (R=6)", ao_r, ao_n, 1e-6f);
+        check_eq_f32("9b. x5_row h  vs choice X5 (R=6)", h_r, h_n, 1e-6f);
+
+        for (int c = 0; c < NC; c++) { DCK(cudaFree(d_ls4[c])); DCK(cudaFree(d_y4[c])); }
+        DCK(cudaFree(d_rx5)); DCK(cudaFree(d_rx5h)); DCK(cudaFree(d_ao_ref)); DCK(cudaFree(d_ao_row));
+        DCK(cudaFree(d_ycold)); DCK(cudaFree(d_shy)); DCK(cudaFree(d_h_ref)); DCK(cudaFree(d_h_row));
+        DCK(cudaFree(d_fpost)); DCK(cudaFree(d_fcomb)); DCK(cudaFree(d_yflag)); DCK(cudaFree(d_cpflag));
     }
 
     DCK(cudaFree(d_canon)); DCK(cudaFree(d_frag)); DCK(cudaFree(d_rt));

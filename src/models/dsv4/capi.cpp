@@ -341,7 +341,8 @@ void* dsv4_create(const char* args) {
     qe_diag::install_fatal_handler();  // a native backtrace on SIGSEGV & co. (issue #3, #83), then Python's faulthandler
     H* h = new H();
     h->o.dspark = 1;
-    h->o.dspark_tau = 0.5f;    // measured best (R16-R23 duel config)
+    const char* tau_env = getenv("DSV4_DSPARK_TAU");
+    h->o.dspark_tau = (tau_env && *tau_env) ? (float)atof(tau_env) : 0.5f;    // measured best (R16-R23 duel config)
     h->o.car_margin = -1.f;    // cache-aware routing off with DSpark (measured)
     // [dsv4-dec7-mg] user 11-17: opt-in routing margin (approximates the routing: a cold expert choice within the
     // margin of a resident one is swapped for it, so a different expert runs); DSV4_ROUTE_MARGIN=<value>, --car-margin

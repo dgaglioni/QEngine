@@ -233,14 +233,18 @@ struct DsparkOpt {
                     cum_p *= pj;
                     exp_toks += std::pow(std::max(1e-6, cum_p), cal_eff);
                 } else {
-                    const double scale = std::clamp(cal_num[k - 1] / std::max(1e-6, cal_den[k - 1]), 0.40, 1.00);
+                    const double scale = std::clamp(cal_num[k - 1] / std::max(1e-6, cal_den[k - 1]), 0.55, 1.15);
                     const double pj = std::clamp((double)raw_p[k - 1] * scale, 0.0, 0.995);
                     cum_p *= pj;
                     exp_toks += cum_p;
                 }
             }
             if (k < lo_k) continue;
-            const double t_ms = std::max(0.5, a + b * (double)(k + 1));
+            // Wave 4F/4G: Blend measured per-R bin latency only once >= 8 samples observed (prevents 1-sample outlier poisoning).
+            const double lin_ms = std::max(0.5, a + b * (double)(k + 1));
+            const double bw = bin_w[k + 1];
+            const double alpha = (bw >= 8.0) ? std::min(1.0, (bw - 4.0) / 8.0) : 0.0;
+            const double t_ms = std::max(0.5, alpha * bin_t[k + 1] + (1.0 - alpha) * lin_ms);
             const double rate = exp_toks / t_ms;
             if (rate > best_rate) {
                 best_rate = rate;

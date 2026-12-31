@@ -511,7 +511,7 @@ inline int probe_l3_mb(const std::vector<int>& cpus) {
     const double dram_bw = std::max(1.0, bw[9]);
     int detected = 16;
     for (int i = 0; i < 9; i++) {
-        if (bw[i] >= 1.35 * dram_bw) detected = sizes_mb[i];
+        if (bw[i] >= 1.18 * dram_bw) detected = sizes_mb[i];
     }
     return std::max(16, detected);
 }

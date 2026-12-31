@@ -20,12 +20,14 @@ __global__ void k_comp_pool2(const float* kv, const float* sc, int g, float* lat
 // S [nb][32][T] (q.k), w [nb][32] -> score [nb][T] = sum_h relu(S) w_h, -inf where t >= vis(i) = (p + 1) / r
 // [dsv4-rel2-p1b] j0: the first key of this tile of T keys (S [nb * IH][T], score columns j0 .. via the pointer)
 __global__ void k_idx_reduce(const float* S, const float* w, int nb, int T, int pos0, int r, float* score, int lds,
-                             int j0 = 0) {
+                             int j0 = 0, const int* p_T = nullptr, const int* p_pos = nullptr) {
     size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= (size_t)nb * T) return;
     int i = (int)(t / T), j = (int)(t % T);
-    int vis = (pos0 + i + 1) / r;
-    if (j0 + j >= vis) {   // [dsv4-pf5-idx] masked: S not read (the hoisted score GEMM stops at the block's visible count)
+    const int Tl = p_T ? *p_T : T;
+    const int p0 = p_pos ? *p_pos : pos0;
+    int vis = (p0 + i + 1) / r;
+    if (j >= Tl || j0 + j >= vis) {   // [dsv4-pf5-idx] masked: S not read (the hoisted score GEMM stops at the block's visible count)
         score[(size_t)i * lds + j] = -INFINITY;
         return;
     }
@@ -35,13 +37,21 @@ __global__ void k_idx_reduce(const float* S, const float* w, int nb, int T, int 
     score[(size_t)i * lds + j] = s;
 }
 // candidate source (layer 20): block scores (max over 8), newest visible block pinned +inf -> bscore [nb][nbk]
-__global__ void k_cand_blocks(const float* score, int lds, int nb, int T, int pos0, int r, float* bs, int nbk) {
+__global__ void k_cand_blocks(const float* score, int lds, int nb, int T, int pos0, int r, float* bs, int nbk,
+                              const int* p_T = nullptr, const int* p_pos = nullptr) {
     size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= (size_t)nb * nbk) return;
     int i = (int)(t / nbk), b = (int)(t % nbk);
+    const int Tl = p_T ? *p_T : T;
+    const int p0 = p_pos ? *p_pos : pos0;
+    const int nbk_l = (Tl + CAND_BS - 1) / CAND_BS;
+    if (b >= nbk_l) {
+        bs[t] = -INFINITY;
+        return;
+    }
     float m = -INFINITY;
-    for (int j = b * CAND_BS; j < min(T, b * CAND_BS + CAND_BS); j++) m = fmaxf(m, score[(size_t)i * lds + j]);
-    int vis = (pos0 + i + 1) / r;
+    for (int j = b * CAND_BS; j < min(Tl, b * CAND_BS + CAND_BS); j++) m = fmaxf(m, score[(size_t)i * lds + j]);
+    int vis = (p0 + i + 1) / r;
     int last = max((vis - 1) / CAND_BS, 0);
     bs[t] = b == last ? INFINITY : m;
 }
@@ -97,7 +107,8 @@ __device__ __forceinline__ uint32_t fkey(float f) {
 // candidates; row stride T / CAND_BS). idx_order=true writes selected indices in strict ascending index order
 // (bit-identical to mask + k_cand_list).
 __global__ void __launch_bounds__(1024) k_topk(const float* sc, int lds, int T, int k, int* out, int ldo,
-                                               uint8_t* mask, int ldm, const int* bmap = nullptr, bool idx_order = false) {
+                                               uint8_t* mask, int ldm, const int* bmap = nullptr, bool idx_order = false,
+                                               const int* p_k = nullptr) {
     __shared__ unsigned hist[256];
     __shared__ uint32_t pref_s, need_s;
     __shared__ int cnt_s[1024];
@@ -115,7 +126,8 @@ __global__ void __launch_bounds__(1024) k_topk(const float* sc, int lds, int T, 
     }
     int total = cnt_s[0];
     __syncthreads();
-    int kk = min(k, total);
+    const int kl = p_k ? *p_k : k;
+    int kk = min(kl, total);
     uint32_t thr = 0;   // take keys > thr and up to (kk - count(> thr)) keys == thr
     int need_eq = 0;
     // R20 [dsv4-r20-idxskip]: every finite entry taken (kk == total): all of them in index order (the threshold's equal

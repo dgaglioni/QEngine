@@ -363,7 +363,7 @@ def _detect_visible_cards(a):
             return n
     except Exception:
         pass
-    return 3
+    return None
 
 
 def engine_args(a):
@@ -373,6 +373,7 @@ def engine_args(a):
         nc = _detect_visible_cards(a)
         if nc in (2, 3, 4):
             os.environ["DSV4_NC"] = str(nc)
+        # If None (e.g., runtime image without torch), leave DSV4_NC unset so C++ cudaGetDeviceCount auto-detects 2..4 GPUs!
     flag = "--gguf" if is_gguf else "--ckpt"
     args = f"{flag} {a.model} --ctx {a.max_ctx} --dspark {0 if a.no_dspark else 1}"
     if getattr(a, "ctx_static", 0):   # [dsv4-rel8-ctxdef] the default context with the static reservation (equal to the lazy one since 11-19)

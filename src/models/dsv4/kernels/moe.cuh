@@ -75,7 +75,8 @@ __global__ void k_moe_glu_q(const float* gu, const float* w, const int* ids, con
 __global__ void __launch_bounds__(256) k_kv_tail(const float* kv, int ldkv, const float* w, int rkind,
                                                  int pos0, bf16* out, int n = 0,
                                                  const float* qa = nullptr, const float* qw = nullptr, float* qr = nullptr,
-                                                 bf16* qrb = nullptr, int orow = 0, int omask = -1) {
+                                                 bf16* qrb = nullptr, int orow = 0, int omask = -1,
+                                                 const int* p_pos = nullptr) {
     // [dsv4-rel2-p1] the window row of block i goes to out row (orow + i) & omask (a ring; defaults: row i)
     __shared__ float red[32];
     __shared__ float y[HD];
@@ -122,8 +123,10 @@ __global__ void __launch_bounds__(256) k_kv_tail(const float* kv, int ldkv, cons
     const float r = red[0];
     for (int k = t; k < HD; k += 256) y[k] = xr[k] * r * w[k];
     __syncthreads();
+    const int ps0 = p_pos ? *p_pos : pos0;
+    const int orw0 = p_pos ? *p_pos : orow;
     if (t < 32) {
-        const int p = pos0 + i;
+        const int p = ps0 + i;
         float* q = y + (HD - RD) + 2 * t;
         float c, sn;
         dsv4_rope_sc(rkind, p, t, c, sn);
@@ -136,7 +139,7 @@ __global__ void __launch_bounds__(256) k_kv_tail(const float* kv, int ldkv, cons
         float v = y[k];
         float am = fmaxf(warp_max(fabsf(v)), 1e-4f);
         float s8 = pow2ceil_f(am * (1.f / 448.f));
-        out[(size_t)((orow + i) & omask) * HD + k] = __float2bfloat16(e4m3_rne(fminf(fmaxf(v / s8, -448.f), 448.f)) * s8);
+        out[(size_t)((orw0 + i) & omask) * HD + k] = __float2bfloat16(e4m3_rne(fminf(fmaxf(v / s8, -448.f), 448.f)) * s8);
     }
 }
 // down GEMV: hq [R][6][2304] FP8-rounded -> y [R][6][5120]; grid (5120 / 8, 6 R)
@@ -652,6 +655,14 @@ __global__ void k_moe_comb(const float* y, const float* ycold, const float* shar
     for (int k = 0; k < TOPK; k++) s += y[((size_t)r * TOPK + k) * D + d];
     out[t] = s + ycold[t] + shared[t];
 }
+// Wave 4O: DSpark drafter MoE combine (TOPK_D = 3 all-resident experts, no cold/zero stream -> -57% HBM traffic!)
+__global__ void k_moe_comb_d(const float* __restrict__ y, const float* __restrict__ shared, int R, float* __restrict__ out) {
+    size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (size_t)R * D) return;
+    const int r = (int)(t / D), d = (int)(t % D);
+    const size_t base = (size_t)r * TOPK * D + d;
+    out[t] = (y[base] + y[base + D] + y[base + 2 * D]) + shared[t];
+}
 
 
 // run-ahead decode handshake (round 3): the GPU raises a host-mapped flag when a layer's routing pack has reached
@@ -664,10 +675,11 @@ __global__ void k_pub_ids(const int* ids, int n, volatile int* hids, volatile in
     __threadfence_system();
 }
 // R10 step graph: wait (one thread) for a host-mapped flag set by the decode thread (Engram rows staged), ~60 s bound
-__global__ void k_hwait(const volatile int* f, int seq) {
+__global__ void k_hwait(const volatile int* f, int seq, const int* p_seq = nullptr) {
+    const int sq = p_seq ? *p_seq : seq;
     uint64_t t0, t;
     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t0));
-    for (unsigned it = 0; *f != seq; it++) {
+    for (unsigned it = 0; *f != sq; it++) {
         __nanosleep(100);
         if ((it & 4095) == 4095) {
             asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
@@ -682,11 +694,12 @@ __global__ void k_flag(volatile int* f, int seq) {
     __threadfence_system();
 }
 __global__ void k_moe_comb_wait(const float* y, const volatile float* ycold, const volatile int* yflag, int seq,
-                                const float* shared, int R, float* out) {
+                                const float* shared, int R, float* out, const int* p_seq = nullptr) {
+    const int sq = p_seq ? *p_seq : seq;
     if (threadIdx.x == 0) {   // review r9 M4: a lane that never answers traps after ~60 s of %globaltimer
         uint64_t t0, t;
         asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t0));
-        for (unsigned it = 0; *yflag != seq; it++) {
+        for (unsigned it = 0; *yflag != sq; it++) {
             __nanosleep(200);
             if ((it & 4095) == 4095) {
                 asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
@@ -706,11 +719,13 @@ __global__ void k_moe_comb_wait(const float* y, const volatile float* ycold, con
 // R10: k_moe_comb_wait + k_hc_post in one launch (elementwise, the same arithmetic): out = experts + lane + shared,
 // then h = post * out + comb^T h for the row
 __global__ void k_moe_comb_post(const float* y, const volatile float* ycold, const volatile int* yflag, int seq,
-                                const float* shared, int R, float* out, float* h, const float* post, const float* comb) {
+                                const float* shared, int R, float* out, float* h, const float* post, const float* comb,
+                                const int* p_seq = nullptr) {
+    const int sq = p_seq ? *p_seq : seq;
     if (threadIdx.x == 0) {
         uint64_t t0, t;
         asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t0));
-        for (unsigned it = 0; *yflag != seq; it++) {
+        for (unsigned it = 0; *yflag != sq; it++) {
             __nanosleep(200);
             if ((it & 4095) == 4095) {
                 asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
@@ -739,11 +754,13 @@ __global__ void k_moe_comb_post(const float* y, const volatile float* ycold, con
 // post-flag time grew ~10 us per row); the per-element expression is the old one (bit-identical)
 template <int C>
 __global__ void k_moe_comb_post_v(const float* y, const volatile float* ycold, const volatile int* yflag, int seq,
-                                  const float* shared, int R, float* out, float* h, const float* post, const float* comb) {
+                                  const float* shared, int R, float* out, float* h, const float* post, const float* comb,
+                                  const int* p_seq = nullptr) {
+    const int sq = p_seq ? *p_seq : seq;
     if (threadIdx.x == 0) {
         uint64_t t0, t;
         asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t0));
-        for (unsigned it = 0; *yflag != seq; it++) {
+        for (unsigned it = 0; *yflag != sq; it++) {
             __nanosleep(200);
             if ((it & 4095) == 4095) {
                 asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
@@ -784,15 +801,16 @@ __global__ void k_moe_comb_post_v(const float* y, const volatile float* ycold, c
 // device flag (dflag, this card's, per layer) with a fence; the other blocks' thread 0 spin on dflag (device memory,
 // no PCIe). All blocks of the launch are co-resident in practice (R x 5 blocks of 256 threads); the 60 s trap stays.
 // Per element: k_moe_comb_post_v's expression (bit-identical).
-template <int C>
+template <int C, bool SINGLE_Y = false>
 __global__ void k_moe_comb_post_v1(const float* y, const volatile float* ycold, const volatile int* yflag, int seq,
                                    const float* shared, int R, float* out, float* h, const float* post, const float* comb,
-                                   volatile int* dflag) {
+                                   volatile int* dflag, const int* p_seq = nullptr) {
+    const int sq = p_seq ? *p_seq : seq;
     if (threadIdx.x == 0) {
         uint64_t t0, t;
         asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t0));
         const volatile int* f = blockIdx.x == 0 ? yflag : dflag;
-        for (unsigned it = 0; *f != seq; it++) {
+        for (unsigned it = 0; *f != sq; it++) {
             if ((it & 4095) == 4095) {
                 asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
                 if (t - t0 > 60000000000ull) __trap();
@@ -800,7 +818,7 @@ __global__ void k_moe_comb_post_v1(const float* y, const volatile float* ycold, 
         }
         if (blockIdx.x == 0) {
             __threadfence_system();   // review dsv4_defaults L5: the host's lane rows ordered before the device flag
-            *dflag = seq;
+            *dflag = sq;
         } else {
             __threadfence();   // (acquire side of dflag before this block reads ycold)
         }
@@ -822,7 +840,11 @@ __global__ void k_moe_comb_post_v1(const float* y, const volatile float* ycold, 
         const size_t t = t0 + q;
         const int d = (int)(t % D);
         float s = 0.f;
-        for (int k = 0; k < TOPK; k++) s += y[((size_t)r * TOPK + k) * D + d];
+        if constexpr (SINGLE_Y) {
+            s = y[t];
+        } else {
+            for (int k = 0; k < TOPK; k++) s += y[((size_t)r * TOPK + k) * D + d];
+        }
         const float o = s + yc[q] + shared[t];
         out[t] = o;
         float* hi = h + (size_t)r * HC * D + d;
@@ -867,6 +889,21 @@ __global__ void k_glu_rows(const float* H, const float* wt, int m, float* h) {
     float g = fminf(H[(size_t)i * 2 * INTER + c], CLAMP);
     float u = fminf(fmaxf(H[(size_t)i * 2 * INTER + INTER + c], -CLAMP), CLAMP);
     h[t] = wt[i] * (siluf_(g) * u);
+}
+// Wave 4G: Fused k_glu_rows + k_q_fp8 -> bf16[m][INTER] (bit-exact; eliminates 43 k_q_fp8 launches/pass on shared expert)
+__global__ void k_glu_rows_q(const float* __restrict__ H, const float* __restrict__ wt, int m, bf16* __restrict__ ob) {
+    const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    constexpr int NB = INTER / 32;
+    if (gw >= m * NB) return;
+    const int i = gw / NB, c = (gw % NB) * 32 + lane;
+    const float g = fminf(H[(size_t)i * 2 * INTER + c], CLAMP);
+    const float u = fminf(fmaxf(H[(size_t)i * 2 * INTER + INTER + c], -CLAMP), CLAMP);
+    const float v = wt[i] * (siluf_(g) * u);
+    const float am = fmaxf(warp_max(fabsf(v)), 1e-4f);
+    const float s = pow2ceil_f(am * (1.f / 448.f));
+    const float y = e4m3_rne(fminf(fmaxf(v / s, -448.f), 448.f)) * s;
+    ob[(size_t)i * INTER + c] = __float2bfloat16(y);
 }
 // out[rows[i]] += Y[i] (one expert at a time in stream order: no two rows of an expert share a token)
 __global__ void k_scatter_add(const float* Y, const int* rows, int m, float* out) {

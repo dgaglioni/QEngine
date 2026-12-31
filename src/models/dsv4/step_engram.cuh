@@ -45,6 +45,23 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         Engine* E; int l; clk::time_point t0;
         ~EgXrEnd() { if (E->xray.on) E->xray.layers[l].engram_ms += ms_since(t0); }
     } eg_xr_end{E, l, t_eg_xr};
+    if (tl_mr_cap) {   // Wave 4C: static parameterized multi-R graph: zero-H2D mapped h_egdz + dynamic seq pointer
+        DCHECK(E->eg_nvme && E->h_egdz && n <= MAXR, "mrgraph engram needs NVMe + h_egdz + n <= MAXR");
+        float* emb = (float*)c.phase;
+        float* kv = emb + (size_t)1024 * EG_ROWS * EG_HD;
+        k_hwait<<<1, 1, 0, c.st>>>(E->d_egflag + li * 16, 0, &c.d_sctx->seq);
+        uint8_t* stg = E->h_egdz + (size_t)li * MAXR * 24 * 264;
+        if (!E->eg_q6k && !W.e_wkv.si && !W.e_wkv.sq && !E_fuse_off) {
+            k_eg_decode_fp8_hq<<<n * 24, 256, 0, c.st>>>(stg, n * 24, c.xb);
+            linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D, 0, c.xb);
+        } else {
+            if (E->eg_q6k) k_eg_decode_q6k_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
+            else k_eg_decode_fp8_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
+            linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D);
+        }
+        k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h);
+        return;
+    }
     if (tl_cap) {   // R10 step graph (one row, NVMe rows): the decode thread stages the rows after the launch and raises
                     // egflag[li]; the graph waits for it, copies the 24 rows from the pinned staging and decodes them
         DCHECK(E->eg_nvme && n == 1, "graph engram needs NVMe rows and one row");
@@ -96,10 +113,16 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
                 for (int j = 0; j < 24; j++)
                     memcpy(stg + ((size_t)i * 24 + j) * 264,
                            E->h_egraw + (size_t)E->eg_map[((size_t)i * 2 + li) * 24 + j] * 264, 264);
-            if (E->eg_q6k) k_eg_decode_q6k_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
-            else k_eg_decode_fp8_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
-            DCK(cudaEventRecord(ev, c.st));
-            linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D);
+            if (!E->eg_q6k && !W.e_wkv.si && !W.e_wkv.sq && !E_fuse_off) {
+                k_eg_decode_fp8_hq<<<n * 24, 256, 0, c.st>>>(stg, n * 24, c.xb);
+                DCK(cudaEventRecord(ev, c.st));
+                linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D, 0, c.xb);
+            } else {
+                if (E->eg_q6k) k_eg_decode_q6k_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
+                else k_eg_decode_fp8_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
+                DCK(cudaEventRecord(ev, c.st));
+                linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D);
+            }
             k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h, img_mask(E, c, 0));
             return;
         }

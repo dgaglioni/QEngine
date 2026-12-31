@@ -27,7 +27,7 @@ __global__ void __launch_bounds__(256) k_attn_o(const float* q, int pos0, const 
                                               const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                               int nsplit, float* part, int ratio, int kend, int wlen, int hg0 = 0,
                                               int kmask = -1, int rkind = -1,
-                                              bf16* oq = nullptr) {
+                                              bf16* oq = nullptr, const int* p_pos = nullptr, const int* p_nsel = nullptr) {
     // R10 (rcos != null): q rope on load and the inverse rope on the output (nsplit == 1), the same expressions as
     // k_rope (bit-identical); the caller drops its two k_rope launches
     // hg0 (R8 attention split): this launch covers head groups hg0 .. hg0 + gridDim.y - 1; kmask: kvw is a ring of
@@ -42,11 +42,13 @@ __global__ void __launch_bounds__(256) k_attn_o(const float* q, int pos0, const 
     __shared__ float alpha_s[AT_HG];
     const int i = blockIdx.x, hg = blockIdx.y + hg0, sp = blockIdx.z;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    const int p = pos0 + i;
-    const int pe = kend >= 0 ? kend : p;
+    const int p0 = p_pos ? *p_pos : pos0;
+    const int p = p0 + i;
+    const int pe = kend >= 0 ? (p_pos ? p0 + kend : kend) : p;
     const int nw = min(kend >= 0 ? wlen : WIN, pe + 1);
     const int* si = sel ? sel + (size_t)i * ldsel : nullptr;
-    const int nsr = si ? (ratio > 0 ? min(nsel, (p + 1) / ratio) : nsel) : 0;
+    const int nsl = p_nsel ? *p_nsel : nsel;
+    const int nsr = si ? (ratio > 0 ? min(nsl, (p + 1) / ratio) : nsl) : 0;
     const int nk = nw + nsr;
     const int ntile = (nk + AT_KT - 1) / AT_KT;
     // the row's own split (what a one-row launch would use); extra splits of the grid write empty partials
@@ -180,7 +182,7 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, int pos0, const bf
                                               const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                               int nsplit, float* part, int ratio, int kend, int wlen, int hg0 = 0,
                                               int kmask = -1, int rkind = -1,
-                                              bf16* oq = nullptr) {
+                                              bf16* oq = nullptr, const int* p_pos = nullptr, const int* p_nsel = nullptr) {
     // R10 (rcos != null): q rope on load and the inverse rope on the output (nsplit == 1), the same expressions as
     // k_rope (bit-identical); the caller drops its two k_rope launches
     // hg0 (R8 attention split): this launch covers head groups hg0 .. hg0 + gridDim.y - 1; kmask: kvw is a ring of
@@ -195,11 +197,13 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, int pos0, const bf
     __shared__ float alpha_s[AT_HG];
     const int i = blockIdx.x, hg = blockIdx.y + hg0, sp = blockIdx.z;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    const int p = pos0 + i;
-    const int pe = kend >= 0 ? kend : p;
+    const int p0 = p_pos ? *p_pos : pos0;
+    const int p = p0 + i;
+    const int pe = kend >= 0 ? (p_pos ? p0 + kend : kend) : p;
     const int nw = min(kend >= 0 ? wlen : WIN, pe + 1);
     const int* si = sel ? sel + (size_t)i * ldsel : nullptr;
-    const int nsr = si ? (ratio > 0 ? min(nsel, (p + 1) / ratio) : nsel) : 0;
+    const int nsl = p_nsel ? *p_nsel : nsel;
+    const int nsr = si ? (ratio > 0 ? min(nsl, (p + 1) / ratio) : nsl) : 0;
     const int nk = nw + nsr;
     const int ntile = (nk + AT_KT - 1) / AT_KT;
     // the row's own split (what a one-row launch would use); extra splits of the grid write empty partials
@@ -342,7 +346,7 @@ __global__ void __launch_bounds__(256, 2) k_attn_s(const float* q, int pos0, con
                                               const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                               int nsplit, float* part, int ratio, int kend, int wlen, int hg0 = 0,
                                               int kmask = -1, int rkind = -1,
-                                              bf16* oq = nullptr) {
+                                              bf16* oq = nullptr, const int* p_pos = nullptr, const int* p_nsel = nullptr) {
     // R10 (rcos != null): q rope on load and the inverse rope on the output (nsplit == 1), the same expressions as
     // k_rope (bit-identical); the caller drops its two k_rope launches
     // hg0 (R8 attention split): this launch covers head groups hg0 .. hg0 + gridDim.y - 1; kmask: kvw is a ring of
@@ -358,11 +362,13 @@ __global__ void __launch_bounds__(256, 2) k_attn_s(const float* q, int pos0, con
     float* alpha_s = (float*)at_sm + AT_HG * AT_KT;
     const int i = blockIdx.x, hg = blockIdx.y + hg0, sp = blockIdx.z;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    const int p = pos0 + i;
-    const int pe = kend >= 0 ? kend : p;
+    const int p0 = p_pos ? *p_pos : pos0;
+    const int p = p0 + i;
+    const int pe = kend >= 0 ? (p_pos ? p0 + kend : kend) : p;
     const int nw = min(kend >= 0 ? wlen : WIN, pe + 1);
     const int* si = sel ? sel + (size_t)i * ldsel : nullptr;
-    const int nsr = si ? (ratio > 0 ? min(nsel, (p + 1) / ratio) : nsel) : 0;
+    const int nsl = p_nsel ? *p_nsel : nsel;
+    const int nsr = si ? (ratio > 0 ? min(nsl, (p + 1) / ratio) : nsl) : 0;
     const int nk = nw + nsr;
     const int ntile = (nk + AT_KT - 1) / AT_KT;
     // the row's own split (what a one-row launch would use); extra splits of the grid write empty partials

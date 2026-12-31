@@ -67,6 +67,106 @@ __global__ void __launch_bounds__(kSelThreads) topk_kernel(const float* __restri
     }
 }
 
+// Wave 4O: Fast warp-bitonic top-64 kernel (512 threads = 16 warps):
+// Each warp reduces its 128 candidates (4/lane) to exact top-64 in registers (0 __syncthreads),
+// then 16 warps merge 1024 already-sorted 64-element runs from size=128 (28 barriers vs 78, 1/4 elements).
+// Tie-break: higher logit wins, smaller index wins on exact tie (matches topk_kernel).
+__device__ __forceinline__ bool topk_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+__device__ __forceinline__ void warp_bitonic32(float& v, int& idx, bool dir) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool desc_pair = (((lane & size) == 0) == dir);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, stride);
+            const int oi = __shfl_xor_sync(0xffffffffu, idx, stride);
+            const bool is_hi = (lane & stride) != 0;
+            const bool want_better = (is_hi != desc_pair);
+            if (topk_better(ov, oi, v, idx) == want_better) { v = ov; idx = oi; }
+        }
+    }
+}
+__device__ __forceinline__ void warp_bitonic_merge32(float& v, int& idx, bool dir) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, stride);
+        const int oi = __shfl_xor_sync(0xffffffffu, idx, stride);
+        const bool is_hi = (lane & stride) != 0;
+        const bool want_better = (is_hi != dir);
+        if (topk_better(ov, oi, v, idx) == want_better) { v = ov; idx = oi; }
+    }
+}
+__global__ void __launch_bounds__(512) topk_fast_kernel(const float* __restrict__ logits, int v,
+                                                        int off, float* __restrict__ pairs) { QE_IDLE_PROBE_SITE;
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    const int mi = blockIdx.x, tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const float* row = logits + (size_t)mi * v;
+    float bv[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+    int bi[4] = {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff};
+    for (int i = tid; i < v; i += 512) {
+        float x = row[i];
+        int xi = i;
+        if (!topk_better(x, xi, bv[3], bi[3])) continue;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (topk_better(x, xi, bv[j], bi[j])) {
+                const float tv = bv[j]; const int ti = bi[j];
+                bv[j] = x; bi[j] = xi;
+                x = tv; xi = ti;
+            }
+        }
+    }
+    float a0 = bv[0], a1 = bv[1];
+    int i0 = bi[0], i1 = bi[1];
+    warp_bitonic32(a0, i0, true);
+    warp_bitonic32(a1, i1, false);
+    if (topk_better(a1, i1, a0, i0)) { float tf = a0; a0 = a1; a1 = tf; int ti = i0; i0 = i1; i1 = ti; }
+    warp_bitonic_merge32(a0, i0, true);
+    warp_bitonic_merge32(a1, i1, true);
+#pragma unroll
+    for (int r = 2; r < 4; r++) {
+        float x = bv[r]; int ix = bi[r];
+        warp_bitonic32(x, ix, false);
+        if (topk_better(x, ix, a1, i1)) { a1 = x; i1 = ix; }
+        warp_bitonic_merge32(a1, i1, false);
+        if (topk_better(a1, i1, a0, i0)) { float tf = a0; a0 = a1; a1 = tf; int ti = i0; i0 = i1; i1 = ti; }
+        warp_bitonic_merge32(a0, i0, true);
+        warp_bitonic_merge32(a1, i1, true);
+    }
+    const int base = warp * 64;
+    if ((warp & 1) == 0) {
+        sv[base + lane] = a0; si[base + lane] = i0;
+        sv[base + 32 + lane] = a1; si[base + 32 + lane] = i1;
+    } else {
+        sv[base + 63 - lane] = a0; si[base + 63 - lane] = i0;
+        sv[base + 31 - lane] = a1; si[base + 31 - lane] = i1;
+    }
+    __syncthreads();
+    for (int size = 128; size <= 1024; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int lo = 2 * tid - (tid & (stride - 1)), hi = lo + stride;
+            const bool desc = (lo & size) == 0;
+            const float a = sv[lo], b = sv[hi];
+            const int ia = si[lo], ib = si[hi];
+            const bool do_swap = desc ? topk_better(b, ib, a, ia) : topk_better(a, ia, b, ib);
+            if (do_swap) { sv[lo] = b; sv[hi] = a; si[lo] = ib; si[hi] = ia; }
+            __syncthreads();
+        }
+    }
+    if (tid < kTopK) {
+        const float val = sv[tid];
+        const int id = (val == -FLT_MAX && si[tid] == 0x7fffffff) ? 0 : si[tid];
+        pairs[((size_t)mi * kTopK + tid) * 2] = val;
+        pairs[((size_t)mi * kTopK + tid) * 2 + 1] = __int_as_float(id + off);
+    }
+}
+
 __device__ __forceinline__ float uniform(const SampleParams& p, int row, int salt) {
     return sample_uniform(p.seed, p.counter, row, salt);
 }
@@ -598,7 +698,9 @@ void mask_logits(float* logits, int v, int vocab_off, const unsigned* bits, int 
 }
 
 void topk_local(const float* logits, int v, int m, int vocab_off, float* pairs, cudaStream_t st) {
-    topk_kernel<<<m, kSelThreads, 0, st>>>(logits, v, vocab_off, pairs);
+    static const bool fast_topk = env_int("QE_FAST_TOPK", 1) != 0;
+    if (fast_topk) topk_fast_kernel<<<m, 512, 0, st>>>(logits, v, vocab_off, pairs);
+    else topk_kernel<<<m, kSelThreads, 0, st>>>(logits, v, vocab_off, pairs);
 }
 
 void sample_rows_slots(const float* gathered, int ngpu, int m, SampleParams* base, const int* rowslot,

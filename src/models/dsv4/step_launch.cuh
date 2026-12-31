@@ -4,18 +4,20 @@
 // ---------------------------------------------------------------- small launch helpers
 
 static void q_fp8(cudaStream_t s, const float* x, int ldx, int n, int K, float* o, int ldo, bf16* ob, int ldb,
-                  int brow = 0, int bmask = -1) {
+                  int brow = 0, int bmask = -1, const int* p_brow = nullptr) {
     size_t warps = (size_t)n * (K / 32);
-    k_q_fp8<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, o, ldo, ob, ldb, brow, bmask);
+    k_q_fp8<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, o, ldo, ob, ldb, brow, bmask, p_brow);
 }
-static void q_fp4(cudaStream_t s, float* x, int ldx, int n, int K, int blk, int e4, bf16* ob, int ldb) {
+static void q_fp4(cudaStream_t s, float* x, int ldx, int n, int K, int blk, int e4, bf16* ob, int ldb,
+                  const int* p_row0 = nullptr) {
     size_t warps = (size_t)n * (K / 32);
-    k_q_fp4<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, blk, e4, ob, ldb);
+    k_q_fp4<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, blk, e4, ob, ldb, p_row0);
 }
 // [dsv4-kvpack] the packed writer (k_q_fp4_pk)
-static void q_fp4_pk(cudaStream_t s, float* x, int ldx, int n, int K, int blk, int e4, uint8_t* ob, int ob_rb) {
+static void q_fp4_pk(cudaStream_t s, float* x, int ldx, int n, int K, int blk, int e4, uint8_t* ob, int ob_rb,
+                     const int* p_row0 = nullptr) {
     size_t warps = (size_t)n * (K / 32);
-    k_q_fp4_pk<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, blk, e4, ob, ob_rb);
+    k_q_fp4_pk<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, blk, e4, ob, ob_rb, p_row0);
 }
 // [dsv4-kvpack] the kernels that read the compressed rows, in the form the pool holds (launches and function attributes)
 static const auto KR_attn_o = E_kvpk ? k_attn_o<true> : k_attn_o<false>;
@@ -36,8 +38,9 @@ static const auto KR_idx_pf_cand = E_kvpk ? k_idx_pf_cand<true> : k_idx_pf_cand<
 static void rms(cudaStream_t s, const float* x, int ldx, const float* w, float* y, int ldy, int n, int K) {
     if (n > 0) k_rms<<<n, 256, 0, s>>>(x, ldx, w, y, ldy, K);
 }
-static void rope(cudaStream_t s, float* x, int ldx, int n, int nh, int hd, int rkind, int pos0, int pstride, int inv) {
-    if (n > 0) k_rope<<<n, 256, 0, s>>>(x, ldx, n, nh, hd, rkind, pos0, pstride, inv);
+static void rope(cudaStream_t s, float* x, int ldx, int n, int nh, int hd, int rkind, int pos0, int pstride, int inv,
+                 const int* p_pos = nullptr) {
+    if (n > 0) k_rope<<<n, 256, 0, s>>>(x, ldx, n, nh, hd, rkind, pos0, pstride, inv, p_pos);
 }
 // [dsv4-pf3-lazy] debug DSV4_BLASLOG=1: cuBLAS calls whose host enqueue took > 5 ms (lazy kernel loads), logged
 static const bool g_blaslog = getenv("DSV4_BLASLOG") != nullptr;
@@ -143,12 +146,17 @@ static const int g_st_max = getenv("DSV4_SEEDTIER_MAX") ? std::max(0, atoi(geten
 static const bool g_st_local = seedtier::env_switch(getenv("DSV4_SEEDTIER_LOCAL"), true);
 static const bool g_st_chk = g_seedtier && seedtier::env_on(getenv("DSV4_SEEDTIER_CHK"));
 static const bool g_st_log = g_seedtier && seedtier::env_on(getenv("DSV4_SEEDTIER_LOG"));
-// P0-1.2 DualEMA (fast 0.85 + 0.50 * slow 0.999) — keeps steady-state hot experts protected while adapting to domain shifts
-// (overridable via DSV4_DUAL_FAST / DSV4_DUAL_SW / DSV4_ADM_MINAGE / DSV4_ADM_CAP_L)
-static bool g_dual_ema = seedtier::env_switch(getenv("DSV4_DUAL_EMA"), true);
-static const float g_dual_fast = getenv("DSV4_DUAL_FAST") ? std::clamp((float)atof(getenv("DSV4_DUAL_FAST")), 0.50f, 0.999f) : 0.85f;
-static const float g_dual_sw = getenv("DSV4_DUAL_SW") ? std::clamp((float)atof(getenv("DSV4_DUAL_SW")), 0.0f, 2.0f) : 0.50f;
-static const int g_adm_cap_l = getenv("DSV4_ADM_CAP_L") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_L")), 0, 16) : 0;
+// Wave 4N: Slow-EMA (0.999) + dyn_margin=1.5f (zero-swap FP4) cuts steady-state H2D churn by -58% (38->15.8 GB/1K tok),
+// lifting both Narrative (77.6 -> 79.2+ tok/s) and Code (-0.43 ms/p) by eliminating DDR4/PCIe bandwidth theft.
+// DualEMA remains opt-in via DSV4_DUAL_EMA=1 for rapid domain-shift testing.
+static bool g_dual_ema = seedtier::env_switch(getenv("DSV4_DUAL_EMA"), false);
+static float g_dual_fast = getenv("DSV4_DUAL_FAST") ? std::clamp((float)atof(getenv("DSV4_DUAL_FAST")), 0.50f, 0.999f) : 0.85f;
+static float g_dual_sw = getenv("DSV4_DUAL_SW") ? std::clamp((float)atof(getenv("DSV4_DUAL_SW")), 0.0f, 2.0f) : 0.50f;
+static int g_adm_cap_l = getenv("DSV4_ADM_CAP_L") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_L")), 0, 16) : 1;
+static int g_adm_cap_pass = getenv("DSV4_ADM_CAP_PASS") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_PASS")), 0, 256) : 0;
+static int g_adm_cap_card = getenv("DSV4_ADM_CAP_CARD") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_CARD")), 0, 64) : 0;
+static float g_dyn_margin_ov = getenv("DSV4_DYN_MARGIN") ? (float)atof(getenv("DSV4_DYN_MARGIN")) : -1.f;
+static int g_dyn_win_ov = getenv("DSV4_DYN_WINDOW") ? atoi(getenv("DSV4_DYN_WINDOW")) : -1;
 static inline int dyn_minage(const Engine* E) {
     static const int ov = getenv("DSV4_ADM_MINAGE") ? std::clamp(atoi(getenv("DSV4_ADM_MINAGE")), 1, 4) : 0;
     if (ov > 0) return ov;
@@ -201,6 +209,7 @@ static bool E_hcf_off = getenv("DSV4_NOHCF") != nullptr;      // R10: fused mHC 
 static const bool E_hcfr_off = getenv("DSV4_NOHCFR") != nullptr;   // R20 [dsv4-r20-hcfr]: fused mHC for 2 .. MAXR rows off
 static bool hcfr_on(int n) { return n > 1 && n <= MAXR && !E_hcfr_off && !E_hcf_off; }
 static const bool E_hcfr4_off = getenv("DSV4_NOHCFR4") != nullptr;   // [dsv4-dec2-hcfr2] off: k_hc_fused_r (rows in a loop)
+static const bool E_hcfr6_off = getenv("DSV4_NOHCFR6") != nullptr;   // Wave 4K: 4-block/row pre_rms + split-K dots
 static bool E_rf_off = getenv("DSV4_NOROPEF") != nullptr;     // R10: ropes inside the split attention kernels off
 static bool E_kvt_off = getenv("DSV4_NOKVT") != nullptr;      // R10: fused window-KV tail off
 static bool E_wqkv_off = getenv("DSV4_NOWQKV") != nullptr;    // R10: wq_a + wkv as one GEMV off
@@ -733,7 +742,7 @@ static inline void PP(int l, int k, cudaStream_t st) {
 // same input, e.g. wq_a and wkv): the GEMV stages it with 16 B copies instead of quantizing in every block (same values)
 // returns whether the bf16 input xq was used (review r15 N5: callers that need it check this, not a copy of the rule)
 static bool linq(Card& c, const F8& W, const float* x, int ldx, int n, float* y, int ldy, int grp = 0,
-                 const bf16* xq = nullptr, cudaStream_t sx = nullptr) {
+                 const bf16* xq = nullptr, cudaStream_t sx = nullptr, int xq_ld = 0) {
     cudaStream_t s = sx ? sx : c.st;   // R17: sx = a side stream (the shared expert beside the routed experts)
     if (W.sq) {   // release prep [dsv4-rel-q8]: a GGUF Q8_0 weight (int8 + fp16 per 32)
         const int Kx = grp ? W.K * (W.N / grp) : W.K;
@@ -780,16 +789,18 @@ static bool linq(Card& c, const F8& W, const float* x, int ldx, int n, float* y,
                                 (n >= 2 || (n == 1 && xq && !E_fuse_off && W.N >= 2560));
         if (use_f8_mma) {
             const bf16* xbin = nullptr;
+            int xld = Kx;
             bool used = false;
             if (xq && !E_fuse_off) {
                 used = true;
                 xbin = xq;
+                xld = xq_ld ? xq_ld : Kx;
             } else {
                 q_fp8(s, x, ldx, n, Kx, nullptr, 0, xbt, Kx);
                 xbin = xbt;
             }
             // Never use Split-K globals on side stream (sx != nullptr) so concurrent main/side calls stay race-free!
-            f8_mma2_launch(n, W.w, W.s, W.N, W.K, xbin, Kx, y, ldy, grp, sx == nullptr, s);
+            f8_mma2_launch(n, W.w, W.s, W.N, W.K, xbin, xld, y, ldy, grp, sx == nullptr, s);
             if (DSV4_XRAY_UNLIKELY(g_xray_any)) g_f8_mma_calls.fetch_add(1, std::memory_order_relaxed);
             return used;
         }
@@ -805,7 +816,7 @@ static bool linq(Card& c, const F8& W, const float* x, int ldx, int n, float* y,
         if (xq && smem && !E_fuse_off && Kx % 8 == 0) {
             used = true;
             xin = (const float*)xq;
-            lx = Kx;
+            lx = xq_ld ? xq_ld : Kx;
             qx = 2;
         } else if (!smem || E_fuse_off) {
             q_fp8(s, x, ldx, n, Kx, ft, Kx, nullptr, 0);

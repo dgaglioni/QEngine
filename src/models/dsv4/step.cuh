@@ -82,7 +82,7 @@ static void led_pass(const Engine* E, const std::string& kind, int l, int k, flo
 }
 
 // R18 (review r17 L2): from_spec = called by decode_spec after its own mem_guard / ns_tick (counted once)
-static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
+static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec, bool need_logits) {
     kv_reserve(E, E->pos + 1);   // [dsv4-rel4-p2]
     DCHECK(E->pos + 1 <= E->o.maxctx, "context %d reached maxctx %d", E->pos + 1, E->o.maxctx);   // review H1
     E->sv_pass = -1;   // [dsv4-srv-stop] a one-row step (graph captures may have set sv ahead)
@@ -113,7 +113,7 @@ static int decode_i(Engine* E, int t, StepTimes* tm, bool from_spec) {
     g_pon = E_dprof && (E->seq % 8 == 0);
     forward(E, E->pos, 1);
     t1 = clk::now();
-    head_rows(E, 0, 1, &out, nullptr, nullptr);
+    head_rows(E, 0, 1, &out, nullptr, nullptr, /*allow_shard=*/!need_logits);
     }
     if (g_pon) {
         const std::string lk = qe_ledger::on() ? qe_ledger::get().k("plain") : std::string();   // [r3-ledger] one-row step
@@ -163,7 +163,7 @@ int decode(Engine* E, int t, StepTimes* tm) {
 // step's start anyway), then copies on the stream the head ran on
 int decode_logits(Engine* E, int t, float* out) {
     xcone_flush(E, "decode");   // [dsv4-xcall]
-    const int r = decode(E, t, nullptr);
+    const int r = decode_i(E, t, nullptr, false, /*need_logits=*/true);
     cap_wait(E);
     const int NC = (int)E->cards.size(), last = NC - 1;
     if (E->graph && E->hsplit) {   // the graph's head split: each card keeps its logits slice (only the argmax travels)
@@ -206,6 +206,9 @@ void set_dump_step(Engine* E, int s) { E->dump_step = s; }
 static void opt_changed(Engine* E) {
     cap_wait(E);
     E->nfwd++;
+    E->mrg_gen++;
+    mrgraph_clear(E);
+    dgraph_clear(E);
 }
 // [dsv4-steer]
 std::string set_steer_vectors(Engine* E, const float* w, int nvec) {
@@ -233,6 +236,9 @@ void set_steer(Engine* E, int vec, int mode, int lo, int hi, float scale) {
     cap_wait(E);
     E->cap_spec = false;
     E->nfwd++;
+    E->mrg_gen++;
+    mrgraph_clear(E);
+    dgraph_clear(E);
     E->st_vec = vec;
     E->st_mode = mode;
     E->st_lo = std::max(0, lo);
@@ -315,7 +321,7 @@ int verify_fixed_r(Engine* E, int t, int R) {
     E->spec_defer = false;
     auto t1 = clk::now();
     int g[MAXR] = {};
-    head_rows(E, 0, R, g, nullptr, nullptr);
+    head_rows(E, 0, R, g, nullptr, nullptr, /*allow_shard=*/true);
     auto t2 = clk::now();
     if (E->o.dyn && !E->xray.tier_freeze) spec_commit(E, 1);
     rollback(E, s + 1);
@@ -343,6 +349,10 @@ void reload_knobs(Engine* E) {
         E->lane.set_l3_cap_bytes((size_t)std::max(8, E->xray.l3_mb) * (size_t)(768 * 1024));
         E->xray.l3_cap_bytes = E->lane.l3_cap_bytes();
     }
+    if (const char* dt = getenv("DSV4_DSPARK_TAU"); dt && *dt) {
+        const float tv = strtof(dt, nullptr);
+        if (tv >= 0.f && tv <= 1.f) E->o.dspark_tau = tv;
+    }
     if (const char* pf = getenv("DSV4_PREFETCH"); pf && *pf) { opt_changed(E); E->o.prefetch = std::clamp(atoi(pf), 0, 12); }
     if (const char* pe = getenv("DSV4_PF_EARLY"); pe && *pe) { opt_changed(E); E->o.pf_early = std::clamp(atoi(pe), 0, 12); }
     if (const char* em = getenv("DSV4_EARLYMR"); em && *em) { opt_changed(E); g_early_mr = (atoi(em) != 0); }
@@ -350,7 +360,14 @@ void reload_knobs(Engine* E) {
     else E->lane.set_bar_touch(true);
     if (const char* pp = getenv("DSV4_PPROF"); pp && *pp) g_pprof = atoi(pp);
     g_swapchk = getenv("DSV4_SWAPCHK") && atoi(getenv("DSV4_SWAPCHK")) != 0;
-    g_dual_ema = seedtier::env_switch(getenv("DSV4_DUAL_EMA"), true);
+    g_dual_ema = seedtier::env_switch(getenv("DSV4_DUAL_EMA"), false);
+    g_dual_fast = getenv("DSV4_DUAL_FAST") ? std::clamp((float)atof(getenv("DSV4_DUAL_FAST")), 0.50f, 0.999f) : 0.85f;
+    g_dual_sw = getenv("DSV4_DUAL_SW") ? std::clamp((float)atof(getenv("DSV4_DUAL_SW")), 0.0f, 2.0f) : 0.50f;
+    g_adm_cap_l = getenv("DSV4_ADM_CAP_L") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_L")), 0, 16) : 1;
+    g_adm_cap_pass = getenv("DSV4_ADM_CAP_PASS") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_PASS")), 0, 256) : 0;
+    g_adm_cap_card = getenv("DSV4_ADM_CAP_CARD") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_CARD")), 0, 64) : 0;
+    g_dyn_margin_ov = getenv("DSV4_DYN_MARGIN") ? (float)atof(getenv("DSV4_DYN_MARGIN")) : -1.f;
+    g_dyn_win_ov = getenv("DSV4_DYN_WINDOW") ? atoi(getenv("DSV4_DYN_WINDOW")) : -1;
     if (E->egr.scale_ram.active) {
         const char* esr = getenv("DSV4_EG_SCALE_RAM");
         E->egr.use_scale_ram = !esr || atoi(esr) != 0;
@@ -375,6 +392,13 @@ void destroy(Engine* E) {
     fut_dump();
     if (E->g_upd + E->g_inst) logf_("step graph: %ld updates, %ld instantiations, %ld captures ahead of a draft, %ld cancelled\n",
                                      E->g_upd, E->g_inst, E->g_ahead, E->g_cancel);
+    if (E->mrg_caps + E->mrg_hits + E->dg_caps + E->dg_hits)
+        logf_("Wave 4B/4C static graphs: mrgraph %ld hits / %ld caps (cache %zu), dgraph %ld hits / %ld caps\n",
+              E->mrg_hits, E->mrg_caps, E->mrg.size(), E->dg_hits, E->dg_caps);
+    mrgraph_clear(E);
+    dgraph_clear(E);
+    if (E->h_sctx) { cudaFreeHost(E->h_sctx); E->h_sctx = nullptr; }
+    if (E->h_dctx) { cudaFreeHost(E->h_dctx); E->h_dctx = nullptr; }
     if (g_swapchk || g_chk_n > 0) logf_("SWAPCHK: %ld checks, %ld mismatches\n", g_chk_n, g_chk_bad);
     if (E->swap) logf_("swap tier: %ld swaps (victims without a host copy), %ld host buffers recycled, %zu free homes\n",
                        E->nswap, E->nrecyc, E->hfree.size());

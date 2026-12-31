@@ -337,6 +337,9 @@ inline void f8_mma2_launch(int R, const uint8_t* W, const uint8_t* S, int N, int
         warps = 8;
     } else if (tiles <= 320 && NG >= 48) {
         warps = 8;
+    } else if (NG >= 128) {
+        // Wave 4K: large-K shapes (e.g. Engram e_wkv N=25600, K=6144 -> NG=192) run 17% faster with 8 warps
+        warps = 8;
     } else {
         warps = 4;
     }

@@ -277,7 +277,7 @@ struct Options {
                                  // expert frees its host buffer once resident (same bytes; 0 = off)
     float swap_cap = 0.f;        // R13: swaps (victims without a host copy) per token, engine-wide, burst 4 tokens; 0 = no cap
     bool dyn_margin_set = false; // given on the command line (re-review N5: warn when the swap tier is off)
-    float dyn_margin = 1.f;      // R13 default 1.0 (R13-5): admit only when the candidate's score beats the victim's by more than this
+    float dyn_margin = 1.f;      // R13 default 1.0: preserves low PCIe H2D churn so CPU lane keeps 150 GB/s DDR4 BW
     void (*reload_without_dspark)() = nullptr;   // R13: host RAM short with DSpark: restart the load without it
     bool ram_reserve_off = false;  // issue #11 rule (no env writes): the re-exec'd load ignores DSV4_RAM_RESERVE_GIB
     int xsplit = 1;              // R9: every layer's resident FP4 experts spread over the cards (traffic-balanced per

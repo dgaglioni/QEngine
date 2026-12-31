@@ -4,9 +4,11 @@
 // indexer scores for a few query rows in a fixed order (does not depend on the number of rows, unlike a cuBLAS
 // GEMM): S[q][t] = q_b [q][128] . k [t][128] (bf16 in, fp32 sums); warp per key, lane = 4 dims, tree sum
 template <bool PK>
-__global__ void k_idx_score(const bf16* __restrict__ qb, int nq, const bf16* __restrict__ ik, int T, float* S) {
+__global__ void k_idx_score(const bf16* __restrict__ qb, int nq, const bf16* __restrict__ ik, int T, float* S,
+                            const int* p_T = nullptr) {
     const int t = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (t >= T) return;
+    const int Tl = p_T ? *p_T : T;
+    if (t >= Tl) return;
     float k0, k1, k2, k3;
     if constexpr (PK) {   // [dsv4-kvpack]
         float f[4];
@@ -39,11 +41,14 @@ constexpr int IDXSR_NT = 128;
 template <bool CAND, bool PK>
 __global__ void __launch_bounds__(IDXSR_NT) k_idx_sr(const bf16* __restrict__ qb, const float* __restrict__ w, int nb,
                                                      const bf16* __restrict__ ik, int T, int pos0, int r, float* score,
-                                                     int lds, const int* __restrict__ blist, int ldb) {
+                                                     int lds, const int* __restrict__ blist, int ldb,
+                                                     const int* p_T = nullptr, const int* p_pos = nullptr) {
     __shared__ __align__(16) float qs[IH * IDIM];
     __shared__ float ws[IH];
     const int c = blockIdx.x * IDXSR_NT + threadIdx.x;
     const int i0 = CAND ? blockIdx.y : 0, i1 = CAND ? i0 + 1 : nb;
+    const int Tl = p_T ? *p_T : T;
+    const int p0 = p_pos ? *p_pos : pos0;
     float kf[IDIM];
     int have = -1;
     for (int i = i0; i < i1; i++) {
@@ -56,11 +61,11 @@ __global__ void __launch_bounds__(IDXSR_NT) k_idx_sr(const bf16* __restrict__ qb
             if (c >= ldb * CAND_BS) continue;
             const int b = blist[(size_t)i * ldb + c / CAND_BS];
             t = b < 0 ? -1 : b * CAND_BS + c % CAND_BS;
-        } else if (c >= T) {
+        } else if (c >= lds) {
             continue;
         }
-        const int vis = (pos0 + i + 1) / r;
-        if (t < 0 || t >= T || t >= vis) {
+        const int vis = (p0 + i + 1) / r;
+        if (t < 0 || t >= Tl || t >= vis) {
             score[(size_t)i * lds + c] = -INFINITY;
             continue;
         }

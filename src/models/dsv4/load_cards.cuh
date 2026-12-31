@@ -217,9 +217,17 @@
         if (bw) E->borrow_bytes = borrow_need(C, o.maxctx);
         c.h = (float*)dmalloc(CB * HC * D * 4);
         for (float** p : {&c.pre, &c.apre, &c.apost, &c.fpre, &c.fpost}) *p = (float*)dmalloc(C * HC * 4);
+        c.pre_base = c.pre;
+        c.fpre_base = c.fpre;
+        c.d_sctx = (StepCtx*)dmalloc(sizeof(StepCtx));
+        if (k == NC - 1) c.d_dctx = (DraftCtx*)dmalloc(sizeof(DraftCtx));
+        if (k == 0) {
+            DCK(cudaHostAlloc(&E->h_sctx, 4 * sizeof(StepCtx), cudaHostAllocPortable));
+            DCK(cudaHostAlloc(&E->h_dctx, 4 * sizeof(DraftCtx), cudaHostAllocPortable));
+        }
         c.acomb = (float*)dmalloc(C * 16 * 4);
         c.fcomb = (float*)dmalloc(C * 16 * 4);
-        c.mix = (float*)dmalloc(C * NMIX * 4);
+        c.mix = (float*)dmalloc(std::max<size_t>(C * NMIX, 2048) * 4);
         c.ss = (float*)dmalloc(C * 4);
         c.x = (float*)dmalloc(CB * D * 4);
         c.ao = (float*)dmalloc(CB * D * 4);
@@ -292,10 +300,10 @@
         {
             size_t rb = (size_t)MAXR * TOPK * 8 + (size_t)MAXR * D * 4;
             c.d_rpack = (char*)dmalloc(rb);
-            c.d_cnt = (int*)dmalloc(64);
-            c.d_xqs = (bf16*)dmalloc((size_t)D * 2);
-            c.d_obf = (bf16*)dmalloc((size_t)NH * HD * 2);
-            DCK(cudaMemset(c.d_cnt, 0, 64));
+            c.d_cnt = (int*)dmalloc(256);   // 64 ints: [0..3] route/misc + [4..23] k_hc_fused_r6 barriers
+            c.d_xqs = (bf16*)dmalloc((size_t)MAXR * D * 2);
+            c.d_obf = (bf16*)dmalloc((size_t)MAXR * NH * HD * 2);
+            DCK(cudaMemset(c.d_cnt, 0, 256));
             DCK(cudaHostAlloc(&c.h_rpack, rb, cudaHostAllocPortable));
         }
         DCK(cudaHostAlloc(&c.h_x, (size_t)MAXR * D * 4, cudaHostAllocPortable));
@@ -316,11 +324,11 @@
             xzero(E, c.rx2, (size_t)NC * MAXR * x2w_of(NC) * 16);
             xzero(E, c.rx3, (size_t)NC * MAXR * x3w_of(NC) * 16);
             c.d_ysl = (float*)dmalloc((size_t)MAXR * wob_max(NC) * 4);   // [dsv4-nc2] was MAXR * 1728 * 4
-            c.rxh = (uint4*)xalloc(E, (size_t)7008 * 16);   // (20480 + 4 + 512 + 2) / 3 words
-            c.rxc = (uint4*)xalloc(E, ((size_t)CAND_K + 3) / 3 * 16 + 64);
+            c.rxh = (uint4*)xalloc(E, (size_t)MAXR * 7008 * 16);   // Wave 4C: MAXR rows for multi-R static graph hand-off
+            c.rxc = (uint4*)xalloc(E, (size_t)MAXR * ((size_t)(CAND_K + 2) / 3) * 16 + 64);
             c.rxx = (uint4*)xalloc(E, (size_t)((D + 2) / 3) * 16);
-            xzero(E, c.rxh, (size_t)7008 * 16);
-            xzero(E, c.rxc, ((size_t)CAND_K + 3) / 3 * 16 + 64);
+            xzero(E, c.rxh, (size_t)MAXR * 7008 * 16);
+            xzero(E, c.rxc, (size_t)MAXR * ((size_t)(CAND_K + 2) / 3) * 16 + 64);
             xzero(E, c.rxx, (size_t)((D + 2) / 3) * 16);
             if (E->xsplit || E->psplit) {
                 const size_t w4 = (size_t)MAXR * ((D + 2 * TOPK + 2) / 3), w5 = (size_t)NC * MAXR * TOPK;

@@ -809,7 +809,7 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc5(const float* q, int pos0, c
 
 // combine split partials: block per (query, head), 256 threads (2 dims each)
 __global__ void k_attn_comb(const float* part, int nsplit, const float* sink, float* o, int h0 = 0, int pos0 = 0,
-                            int rkind = -1, bf16* oq = nullptr) {
+                            int rkind = -1, bf16* oq = nullptr, const int* p_pos = nullptr) {
     int i = blockIdx.x, hh = blockIdx.y + h0, t = threadIdx.x;
     const float* pp = part + ((size_t)i * NH + hh) * nsplit * (HD + 2);
     float m = -INFINITY;
@@ -826,7 +826,7 @@ __global__ void k_attn_comb(const float* part, int nsplit, const float* sink, fl
     float* op = o + ((size_t)i * NH + hh) * HD + 2 * t;
     float a = a0 / den, b = a1 / den;
     if (rkind >= 0 && 2 * t >= HD - RD) {   // R10: inverse rope (k_rope, inverse = 1)
-        const int jj = t - (HD - RD) / 2, p = pos0 + i;
+        const int jj = t - (HD - RD) / 2, p = (p_pos ? *p_pos : pos0) + i;
         float c, sn;
         dsv4_rope_sc(rkind, p, jj, c, sn);
         sn = -sn;

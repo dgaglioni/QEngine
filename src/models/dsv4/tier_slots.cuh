@@ -192,11 +192,20 @@ static void dyn_apply(Engine* E, Card& c, Layer& W, int ahead = 0, int minage = 
             if (E->tm) E->tm->host_bytes += XB;
             continue;
         } else {
-            // R10 graph: dyn_apply runs at the step boundary, right after the step whose tier update issued the copy
-            // (it starts when that step's graph ends): visible one step later, so the boundary never waits on a copy
-            // review r10 M1: the same 2-pass rule without the graph (DSV4_NOGRAPH=1 stays an exact reference)
-            if (E->pass_clock + ahead - W.pend_t[i] < minage) continue;
-            DCK(cudaEventSynchronize(W.pend_ev[i]));   // done long ago (one token later); waiting keeps runs deterministic
+            // Wave 4E: in zero-swap mode, non-blocking cudaEventQuery promotes finished copies at age>=1 with 0.00 ms stall
+            // and never blocks the compute stream on a backed-up copy queue until age>=4 (frozen-tier keeps deterministic age>=minage).
+            const int age = E->pass_clock + ahead - W.pend_t[i];
+            if (E->dyn_fp4 && !E->swap && !E->xray.tier_freeze) {
+                if (age < 1) continue;
+                if (age < 4) {
+                    if (cudaEventQuery(W.pend_ev[i]) != cudaSuccess) continue;
+                } else {
+                    DCK(cudaEventSynchronize(W.pend_ev[i]));
+                }
+            } else {
+                if (age < minage) continue;
+                DCK(cudaEventSynchronize(W.pend_ev[i]));
+            }
         }
         W.pend_e[i] = -1;
         W.dyn_e[i] = e;
@@ -303,6 +312,14 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
             return a.mc != b.mc ? a.mc > b.mc : a.first_i < b.first_i;
         });
     }
+    // Wave 4H: reset per-pass/per-card H2D admission counters on pass boundary
+    if (E->adm_pass_clock != E->pass_clock) {
+        E->adm_pass_clock = E->pass_clock;
+        E->adm_pass_cnt = 0;
+        for (int k = 0; k < MAXCARDS; k++) E->adm_card_cnt[k] = 0;
+    }
+    const bool zswap_cap = E->dyn_fp4 && !E->swap;
+    const int dyn_win = (g_dyn_win_ov >= 0) ? g_dyn_win_ov : E->o.dyn_window;
     int nadm_layer = 0;
     for (int ci = 0; ci < nmc; ci++) {
         const int e = mcands[ci].e;
@@ -323,10 +340,13 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
         bool pending = false;
         for (int pe : W.pend_e) pending |= pe == e;
         if (pending) continue;
-        const bool second = (t - W.miss_t[e] <= E->o.dyn_window);
+        const bool second = (t - W.miss_t[e] <= dyn_win);
         W.miss_t[e] = t;
         if (!second) continue;
-        if (g_adm_cap_l > 0 && E->dyn_fp4 && !E->swap && nadm_layer >= g_adm_cap_l) continue;
+        if (zswap_cap) {
+            if (g_adm_cap_l > 0 && nadm_layer >= g_adm_cap_l) continue;
+            if (g_adm_cap_pass > 0 && E->adm_pass_cnt >= g_adm_cap_pass) continue;
+        }
         if (nv && E->o.nv_cap > 0) {   // rate cap (NVMe bandwidth, R7 plan), burst of 4 tokens; split evenly over the
             // cards so that the first layers do not spend the whole engine's credit (review r7 M3)
             const float cap = E->o.nv_cap / (float)E->cards.size();
@@ -351,6 +371,7 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
         float best = 1e30f;
         for (size_t j = 0; j < W.dpool.size(); j++) {
             if (W.pend_e[j] != -1) continue;   // copying, or borrowed (-2)
+            if (zswap_cap && g_adm_cap_card > 0 && E->adm_card_cnt[gs_card(W.dpool[j])] >= g_adm_cap_card) continue;
             int ve = W.dyn_e[j];
             if (ve < 0) { v = (int)j; break; }
             // [dsv4-rel-ram]: a GGUF victim without a copy falls back to the file, except the seeds that never had one
@@ -363,12 +384,10 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
             float s2 = sc(ve);
             if (s2 < best) { best = s2; v = (int)j; }
         }
-        // replace only a colder resident: always replacing (the G2' simulation's rule) thrashed: 1.7 admissions per
-        // token-layer, 13.8 MB each, and the copies cost more than the hits saved (R2-6)
-        // Wave 1c: preserve full dyn_margin hysteresis (1.0f) in zero-swap FP4 mode so steady-state decode keeps
-        // PCIe admission traffic low (~1.2 GB/s/card instead of ~4 GB/s/card churn), while still allowing env override.
-        static const float mg_ov = getenv("DSV4_DYN_MARGIN") ? (float)atof(getenv("DSV4_DYN_MARGIN")) : -1.f;
-        const float mg = mg_ov >= 0.f ? mg_ov
+        // Wave 4N: slow-EMA + dyn_margin=1.5f in zero-swap FP4 cuts H2D churn -58% (38 -> 15.8 GB/1K tok) for fastest
+        // pass_ms, route_ms, lane_ms, and lane GB/s across both Narrative and Code (overridable via DSV4_DYN_MARGIN).
+        const float mg = g_dyn_margin_ov >= 0.f ? g_dyn_margin_ov
+                       : (zswap_cap && !E->o.dyn_margin_set) ? 1.5f
                        : (E->swap || E->dyn_fp4 || (E->gg && E->o.dyn_margin_set)) ? E->o.dyn_margin : 0.f;
         if (v < 0 || (W.dyn_e[v] >= 0 && best + mg >= sc(e))) continue;
         if (W.dyn_e[v] >= 0 && !W.hx[W.dyn_e[v]] && E->gm && gh && homes) {   // [dsv4-rel-xswap]: GGUF pool swap
@@ -536,6 +555,10 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
         W.pend_job[v] = -1;   // review rel H1 (guard): a host-copy admission never inherits a stale re-pack job
         W.pend_t[v] = E->pass_clock;
         nadm_layer++;
+        if (zswap_cap && !lkv) {
+            E->adm_pass_cnt++;
+            E->adm_card_cnt[gs_card(W.dpool[v])]++;
+        }
         if (g_admlog) logf_("adm issue %s pc %d l %d e %d slot %d\n", lkv ? "vram" : "ram", E->pass_clock, W.lid, e, v);
         if (E->tm) {
             E->tm->nadmit++;

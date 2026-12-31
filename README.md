@@ -1,7 +1,7 @@
 # Multi-GPU HPC Fork of QEngine
 
-> **HPC-focused fork of [`bpx03/QEngine`](https://github.com/bpx03/QEngine)** engineered for multi-GPU Linux workstations and servers with **4× RTX 3090 (96 GB VRAM) or larger**, targeting **unquantized (native MXFP4/FP8/BF16) or INT6–INT8 quantized models** for peak throughput and numerical accuracy on **NVIDIA Ampere (`sm_86` / `sm_80`)**, while remaining portable and compatible across **Ada (`sm_89`)**, **Hopper (`sm_90`)**, and **Blackwell (`sm_120` + forward PTX)**.
->
+ **HPC-focused fork of [`bpx03/QEngine`](https://github.com/bpx03/QEngine)** engineered for multi-GPU Linux workstations and servers with **4× RTX 3090 (96 GB VRAM) or larger**, targeting **unquantized (native MXFP4/FP8/BF16) or INT6–INT8 quantized models** for peak throughput and numerical accuracy on **NVIDIA Ampere (`sm_86` / `sm_80`)**, while remaining portable and compatible across **Ada (`sm_89`)**, **Hopper (`sm_90`)**, and **Blackwell (`sm_120` + forward PTX)**.
+
 > Upstream `bpx03/QEngine`'s original README is preserved intact below the divider (`---`).
 
 ## Highlights & Improvements Over Upstream QEngine

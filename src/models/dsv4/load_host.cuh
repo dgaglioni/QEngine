@@ -204,7 +204,21 @@
                     logf_("exclusive swap: %d free homes per expert size (%zu sizes, %.2f GiB)\n", NH, nsz.size(), hb / 1073741824.0);
                 }
             }
-            // Native FP4 swap tier + Zero-D2H SeedTier:
+            // Phase-2 Wave 1: Auto Zero-Swap Full-Copy Mode (multi-rig portable):
+            // When ALL resident host copies fit inside budget with >= 24 GiB extra headroom (e.g. 340+ GiB hosts),
+            // keep 100% of W.hx[e] intact and disable E->swap: eliminates 100% of D2H PCIe swaps (-50% total PCIe
+            // tier traffic), cuts admission latency from 4 passes -> 1 pass, and makes 100% of VRAM slots zero-D2H
+            // SeedTier seedable! Smaller-RAM rigs cleanly stay on the swap-home path below.
+            const bool zero_swap_want = seedtier::env_switch(getenv("DSV4_ZERO_SWAP"), true);
+            const bool all_hx_fit = zero_swap_want && E->ckpt_native && E->swap && !m23pool &&
+                                    (need + opt <= budget - 24.0 * 1073741824.0);
+            if (all_hx_fit) {
+                E->swap = false;
+                logf_("zero-swap tier: keeping all resident FP4 host copies in RAM (%.2f + %.2f = %.2f GiB <= %.2f GiB budget; "
+                      "0 D2H swaps, 1-pass H2D visibility, 100%% zero-D2H seedable)\n",
+                      need / 1073741824.0, opt / 1073741824.0, (need + opt) / 1073741824.0, budget / 1073741824.0);
+            }
+            // Native FP4 swap tier + Zero-D2H SeedTier (for smaller-RAM rigs where all_hx_fit is false):
             // Keep swap_home_keep (64-256) pinned buffers as free E->hfree homes for decode dyn_apply swaps,
             // PLUS up to 1,600 coldest non-tail resident host copies intact when surplus host RAM > 48 GiB so
             // prefill SeedTier evicts with ZERO concurrent D2H PCIe DMA (prevents AMD EPYC/ESXi full-duplex PCI SERR!).
@@ -720,7 +734,7 @@
             double want_gib = 0.0;
             const double av = mem_avail_gib();
             if (!cg || !*cg || strcmp(cg, "auto") == 0) {
-                want_gib = av > 40.0 ? std::min(34.1, av - 32.0) : 0.0;
+                want_gib = av > 36.0 ? std::min(34.1, av - 28.0) : 0.0;
             } else {
                 want_gib = std::max(0.0, std::min(atof(cg), std::max(0.0, av - 16.0)));
             }

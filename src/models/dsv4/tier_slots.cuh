@@ -124,7 +124,7 @@ static void dyn_apply(Engine* E, Card& c, Layer& W, int ahead = 0, int minage = 
                     DCK(cudaMemcpyAsync(dst + o2, J.buf + J.boff[j] + J.delta[j], J.len[j], cudaMemcpyHostToDevice, sc.cp));
                     o2 += J.len[j];
                 }
-                if (E->fp4_mma) mxfp4_to_frag_launch(sc.fp4_tmp_h2d, slot_ptr(E, W.dpool[i]), sc.cp);
+                if (E->fp4_mma) mxfp4_to_frag_launch(sc.fp4_tmp_h2d, slot_ptr(E, W.dpool[i]), sc.cp, true);
                 DCK(cudaEventRecord(W.pend_ev[i], sc.cp));
                 J.state.store(3, std::memory_order_release);
                 continue;
@@ -182,7 +182,7 @@ static void dyn_apply(Engine* E, Card& c, Layer& W, int ahead = 0, int minage = 
             DCK(cudaStreamWaitEvent(sc.cp, sc.ev_dyn, 0));
             if (E->fp4_mma) {
                 DCK(cudaMemcpyAsync(sc.fp4_tmp_h2d, W.hx[e], XB, cudaMemcpyHostToDevice, sc.cp));
-                mxfp4_to_frag_launch(sc.fp4_tmp_h2d, slot_ptr(E, W.dpool[i]), sc.cp);
+                mxfp4_to_frag_launch(sc.fp4_tmp_h2d, slot_ptr(E, W.dpool[i]), sc.cp, true);
             } else {
                 DCK(cudaMemcpyAsync(slot_ptr(E, W.dpool[i]), W.hx[e], XB, cudaMemcpyHostToDevice, sc.cp));
             }
@@ -285,9 +285,27 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
     }
     if (W.dpool.empty()) return;
     if (!W.st_q.empty()) st_host_one(E, c, W, ids, n);   // [d14-200-seedtier] review L4 (empty unless DSV4_SEEDTIER_HOST)
+    // Wave 1c: Deduplicate misses in this pass and sort by per-pass hit count desc so the hottest repeated miss
+    // wins the single per-layer admission slot (g_adm_cap_l=1) without triggering steady-state PCIe/DDR4 thrash.
+    struct MissCand { int e; int mc; int first_i; };
+    MissCand mcands[MAXR * TOPK];
+    int nmc = 0;
     for (int i = 0; i < n; i++) {
         int e = ids[i];
         if (e < 0) continue;
+        int k = 0;
+        while (k < nmc && mcands[k].e != e) k++;
+        if (k < nmc) mcands[k].mc++;
+        else if (nmc < MAXR * TOPK) mcands[nmc++] = {e, 1, i};
+    }
+    if (nmc > 1) {
+        std::sort(mcands, mcands + nmc, [](const MissCand& a, const MissCand& b) {
+            return a.mc != b.mc ? a.mc > b.mc : a.first_i < b.first_i;
+        });
+    }
+    int nadm_layer = 0;
+    for (int ci = 0; ci < nmc; ci++) {
+        const int e = mcands[ci].e;
         const XFmt pf = E->dyn_fp4 ? XF_FP4 : pool_fmt(E, W.lid);   // format of the pool slots (review r16 L1)
         // [dsv4-rel-ram]: a GGUF expert without a host copy is admitted from the file (re-packed by a reader thread)
         const bool ngg = E->gm && !W.hx[e] && W.hfmt[e] >= 0;
@@ -302,15 +320,13 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
                 if (c.xj[j].state.load(std::memory_order_acquire) == 0) { jf = j; break; }
             if (jf < 0) continue;   // all checkpoint reads of this card busy: stays on the lane
         }
-        bool dup = false;   // rows of one pass that share an expert are one miss (review r6 M1)
-        for (int k = 0; k < i; k++) dup |= ids[k] == e;
-        if (dup) continue;
         bool pending = false;
         for (int pe : W.pend_e) pending |= pe == e;
         if (pending) continue;
-        bool second = t - W.miss_t[e] <= E->o.dyn_window;
+        const bool second = (t - W.miss_t[e] <= E->o.dyn_window);
         W.miss_t[e] = t;
         if (!second) continue;
+        if (E->dyn_fp4 && !E->swap && nadm_layer >= g_adm_cap_l) continue;
         if (nv && E->o.nv_cap > 0) {   // rate cap (NVMe bandwidth, R7 plan), burst of 4 tokens; split evenly over the
             // cards so that the first layers do not spend the whole engine's credit (review r7 M3)
             const float cap = E->o.nv_cap / (float)E->cards.size();
@@ -349,9 +365,11 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
         }
         // replace only a colder resident: always replacing (the G2' simulation's rule) thrashed: 1.7 admissions per
         // token-layer, 13.8 MB each, and the copies cost more than the hits saved (R2-6)
-        // review r13 L10: the cb3 / non-swap tiers keep the old rule. R20 [dsv4-r20-ggmargin]: the GGUF pool (every expert
-        // has a host copy, no swap needed) takes the margin when --dyn-margin is given (A/B; default unchanged until measured)
-        const float mg = E->swap || (E->gg && E->o.dyn_margin_set) ? E->o.dyn_margin : 0.f;
+        // Wave 1c: preserve full dyn_margin hysteresis (1.0f) in zero-swap FP4 mode so steady-state decode keeps
+        // PCIe admission traffic low (~1.2 GB/s/card instead of ~4 GB/s/card churn), while still allowing env override.
+        static const float mg_ov = getenv("DSV4_DYN_MARGIN") ? (float)atof(getenv("DSV4_DYN_MARGIN")) : -1.f;
+        const float mg = mg_ov >= 0.f ? mg_ov
+                       : (E->swap || E->dyn_fp4 || (E->gg && E->o.dyn_margin_set)) ? E->o.dyn_margin : 0.f;
         if (v < 0 || (W.dyn_e[v] >= 0 && best + mg >= sc(e))) continue;
         if (W.dyn_e[v] >= 0 && !W.hx[W.dyn_e[v]] && E->gm && gh && homes) {   // [dsv4-rel-xswap]: GGUF pool swap
             const int ve = W.dyn_e[v];
@@ -397,7 +415,7 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
             Card& vc = E->cards[gs_card(W.dpool[v])];
             DevGuard dg(vc.dev);
             if (E->fp4_mma) {
-                mxfp4_from_frag_launch(slot_ptr(E, W.dpool[v]), vc.fp4_tmp_d2h, vc.cpd);
+                mxfp4_from_frag_launch(slot_ptr(E, W.dpool[v]), vc.fp4_tmp_d2h, vc.cpd, true);
                 DCK(cudaMemcpyAsync(hh.first, vc.fp4_tmp_d2h, expert_bytes(XF_FP4), cudaMemcpyDeviceToHost, vc.cpd));
             } else {
                 DCK(cudaMemcpyAsync(hh.first, slot_ptr(E, W.dpool[v]), expert_bytes(XF_FP4), cudaMemcpyDeviceToHost, vc.cpd));
@@ -507,7 +525,7 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
         DCK(cudaStreamWaitEvent(sc.cp, sc.ev_dyn, 0));
         if (E->dyn_fp4 && E->fp4_mma) {
             DCK(cudaMemcpyAsync(sc.fp4_tmp_h2d, W.hx[e], PB, cudaMemcpyHostToDevice, sc.cp));
-            mxfp4_to_frag_launch(sc.fp4_tmp_h2d, dst, sc.cp);
+            mxfp4_to_frag_launch(sc.fp4_tmp_h2d, dst, sc.cp, true);
         } else {
             DCK(cudaMemcpyAsync(dst, W.hx[e], PB, cudaMemcpyHostToDevice, sc.cp));
             if (!E->dyn_fp4) gq8_in(E, W.lid, sc, dst, sc.cp, "W10 admission", W.hx[e]);   // [d14-200-i2a-wire]
@@ -517,6 +535,7 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
         W.pend_e[v] = e;
         W.pend_job[v] = -1;   // review rel H1 (guard): a host-copy admission never inherits a stale re-pack job
         W.pend_t[v] = E->pass_clock;
+        nadm_layer++;
         if (g_admlog) logf_("adm issue %s pc %d l %d e %d slot %d\n", lkv ? "vram" : "ram", E->pass_clock, W.lid, e, v);
         if (E->tm) {
             E->tm->nadmit++;

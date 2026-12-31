@@ -400,7 +400,7 @@ static void st_copy(Engine* E, Layer& W, Card& sc, cudaStream_t s, int j, const 
         if (!sc.ev_stf) DCK(cudaEventCreateWithFlags(&sc.ev_stf, cudaEventDisableTiming));
         DCK(cudaEventRecord(sc.ev_stf, s));
         DCK(cudaStreamWaitEvent(sc.cpd, sc.ev_stf, 0));
-        if (E->fp4_mma) mxfp4_to_frag_launch(src, dst, sc.cpd);
+        if (E->fp4_mma) mxfp4_to_frag_launch(src, dst, sc.cpd, true);
         else DCK(cudaMemcpyAsync(dst, src, XB, cudaMemcpyDeviceToDevice, sc.cpd));
         for (int i = 0; i < nf; i++) DCK(cudaEventRecord(frees[i], sc.cpd));
         return;
@@ -429,22 +429,45 @@ static void st_copy(Engine* E, Layer& W, Card& sc, cudaStream_t s, int j, const 
 // never a slot with a copy in flight, a borrowed / lent / spare slot (pend_e != -1)
 static std::vector<seedtier::Slot> st_slots(Engine* E, Layer& W, const int* busy) {
     std::vector<seedtier::Slot> sl(W.dpool.size());
+    if (E->dyn_fp4) {
+        // Protect the top 60% hottest slow-EMA decode core slots from prefill SeedTier eviction:
+        // in Zero-Swap mode every resident keeps W.hx[ve] != nullptr, so without core protection a multi-chunk
+        // 90K haystack prefill would overwrite core thinking/decode experts (cnt==0 in haystack) and tank decode @ 90K!
+        std::vector<std::pair<float, size_t>> occ;
+        occ.reserve(W.dpool.size());
+        const int t = E->dyn_clock;
+        for (size_t j = 0; j < W.dpool.size(); j++) {
+            const int ve = W.dyn_e[j];
+            sl[j].e = ve;
+            sl[j].card = gs_card(W.dpool[j]);
+            const bool prot = in_tail(E, W.dpool[j]) || in_lzone(E, W.dpool[j]);
+            if (W.pend_e[j] != -1) { sl[j].ok = false; continue; }
+            if (ve < 0) { sl[j].ok = true; continue; }
+            if (prot || W.hx[ve] == nullptr || (busy && busy[ve]) || (!W.bor.empty() && W.bor[ve])) {
+                sl[j].ok = false;
+                continue;
+            }
+            const float slow = W.score[ve] * powf(E->o.dyn_decay, (float)(t - W.score_t[ve]));
+            occ.push_back({slow, j});
+        }
+        // Only the coldest 40% of occupied pool slots (at most) may be repurposed by prefill SeedTier.
+        static const int keep_pct = getenv("DSV4_SEEDTIER_CORE_PCT") ? std::clamp(atoi(getenv("DSV4_SEEDTIER_CORE_PCT")), 0, 95) : 60;
+        const size_t n_prot = (W.dpool.size() * (size_t)keep_pct) / 100;
+        std::sort(occ.begin(), occ.end(), [&](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            const int ea = sl[a.second].e, eb = sl[b.second].e;
+            return W.rank[ea] > W.rank[eb];   // higher global rank = colder profile expert -> evict first
+        });
+        const size_t allow = occ.size() > n_prot ? occ.size() - n_prot : 0;
+        for (size_t i = 0; i < allow; i++) sl[occ[i].second].ok = true;
+        return sl;
+    }
     for (size_t j = 0; j < W.dpool.size(); j++) {
         const int ve = W.dyn_e[j];
         sl[j].e = ve;
-        if (E->dyn_fp4) {
-            sl[j].card = gs_card(W.dpool[j]);
-            const bool prot = in_tail(E, W.dpool[j]) || in_lzone(E, W.dpool[j]);
-            // Zero-D2H invariant: during moe_prefill only evict free slots or residents that ALREADY have a
-            // pinned host copy W.hx[ve] != nullptr (never issue concurrent D2H alongside r.cp H2D + cross-NBIO P2P!)
-            sl[j].ok = W.pend_e[j] == -1 &&
-                       (ve < 0 || (!prot && W.hx[ve] != nullptr && (!busy || !busy[ve]) &&
-                                   (W.bor.empty() || !W.bor[ve])));
-        } else {
-            sl[j].card = E->psplit ? gs_card(W.dpool[j]) : W.card;
-            sl[j].ok = W.pend_e[j] == -1 &&
-                       (ve < 0 || (W.hx[ve] && (W.pin.empty() || !W.pin[ve]) && (!busy || !busy[ve]) && (W.bor.empty() || !W.bor[ve])));
-        }
+        sl[j].card = E->psplit ? gs_card(W.dpool[j]) : W.card;
+        sl[j].ok = W.pend_e[j] == -1 &&
+                   (ve < 0 || (W.hx[ve] && (W.pin.empty() || !W.pin[ve]) && (!busy || !busy[ve]) && (W.bor.empty() || !W.bor[ve])));
     }
     return sl;
 }

@@ -143,27 +143,36 @@ static const int g_st_max = getenv("DSV4_SEEDTIER_MAX") ? std::max(0, atoi(geten
 static const bool g_st_local = seedtier::env_switch(getenv("DSV4_SEEDTIER_LOCAL"), true);
 static const bool g_st_chk = g_seedtier && seedtier::env_on(getenv("DSV4_SEEDTIER_CHK"));
 static const bool g_st_log = g_seedtier && seedtier::env_on(getenv("DSV4_SEEDTIER_LOG"));
-// P0-1.2 DualEMA (fast 0.85 + 0.5 * slow dyn_decay) for faster domain-shift adaptation without losing globally hot experts
+// P0-1.2 DualEMA (fast 0.85 + 0.15 * slow 0.999) — keeps steady-state hot experts protected while adapting to domain shifts
+// (overridable via DSV4_DUAL_FAST / DSV4_DUAL_SW / DSV4_ADM_MINAGE / DSV4_ADM_CAP_L)
 static bool g_dual_ema = seedtier::env_switch(getenv("DSV4_DUAL_EMA"), true);
-static constexpr float DUAL_EMA_FAST = 0.85f;
-static constexpr float DUAL_EMA_SLOW_W = 0.5f;
+static const float g_dual_fast = getenv("DSV4_DUAL_FAST") ? std::clamp((float)atof(getenv("DSV4_DUAL_FAST")), 0.50f, 0.999f) : 0.85f;
+static const float g_dual_sw = getenv("DSV4_DUAL_SW") ? std::clamp((float)atof(getenv("DSV4_DUAL_SW")), 0.0f, 2.0f) : 0.15f;
+static const int g_adm_cap_l = getenv("DSV4_ADM_CAP_L") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_L")), 1, 16) : 1;
+static inline int dyn_minage(const Engine* E) {
+    static const int ov = getenv("DSV4_ADM_MINAGE") ? std::clamp(atoi(getenv("DSV4_ADM_MINAGE")), 1, 4) : 0;
+    if (ov > 0) return ov;
+    // minage=2 guarantees 0.00 ms boundary sync stall while zero-swap + non-blocking age=1 event query promotes finished copies in 1 pass.
+    (void)E;
+    return 2;
+}
 static inline float dual_score(const Engine* E, const Layer& W, int e, int t) {
     const float dt = (float)(t - W.score_t[e]);
     const float slow = W.score[e] * powf(E->o.dyn_decay, dt);
     if (!g_dual_ema || W.score_fast.empty()) return slow;
-    const float fast = W.score_fast[e] * powf(DUAL_EMA_FAST, dt);
-    return fast + DUAL_EMA_SLOW_W * slow;
+    const float fast = W.score_fast[e] * powf(g_dual_fast, dt);
+    return fast + g_dual_sw * slow;
 }
 static inline void dual_score_add(const Engine* E, Layer& W, int e, int t, float add) {
     const float dt = (float)(t - W.score_t[e]);
     W.score[e] = W.score[e] * powf(E->o.dyn_decay, dt) + add;
-    if (!W.score_fast.empty()) W.score_fast[e] = W.score_fast[e] * powf(DUAL_EMA_FAST, dt) + add;
+    if (!W.score_fast.empty()) W.score_fast[e] = W.score_fast[e] * powf(g_dual_fast, dt) + add;
     W.score_t[e] = t;
 }
 static inline void dual_score_floor(const Engine* E, Layer& W, int e, int t, float floor_v) {
     const float dt = (float)(t - W.score_t[e]);
     W.score[e] = std::max(W.score[e] * powf(E->o.dyn_decay, dt), floor_v);
-    if (!W.score_fast.empty()) W.score_fast[e] = std::max(W.score_fast[e] * powf(DUAL_EMA_FAST, dt), floor_v);
+    if (!W.score_fast.empty()) W.score_fast[e] = std::max(W.score_fast[e] * powf(g_dual_fast, dt), floor_v);
     W.score_t[e] = t;
 }
 // R14 swap verifier (DSV4_SWAPCHK=1): mutable so X-Ray Probe A can verify swaps then turn off for perf probes

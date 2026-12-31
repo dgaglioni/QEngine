@@ -208,13 +208,15 @@ static int decode_graph(Engine* E, int t) {
     for (int i = 0; i < 4 && same; i++) same = G.tc0[i] == E->tc[i] && G.tn0[i] == E->tail_n[i];
     if (!same) cap_step(E, s, false);   // first step after a prefill, or the state changed: capture here
     else cap_inst(E, G);
-    if (E->o.dyn && !E->dyn_early)
+    if (E->o.dyn && (!E->dyn_early || dyn_minage(E) < 2)) {
+        const int ma = dyn_minage(E);
         for (int l = 0; l < NL; l++) {
             Layer& W = E->L[l];
             Card& c = E->cards[W.card];
             DevGuard dg(c.dev);
-            dyn_apply(E, c, W);
+            dyn_apply(E, c, W, 0, ma);
         }
+    }
     E->dyn_early = false;
     for (int i = 0; i < 4; i++) { E->tc[i] = G.tc1[i]; E->tail_n[i] = G.tn1[i]; }
     E->seq = G.seq;

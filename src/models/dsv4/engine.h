@@ -229,8 +229,8 @@ struct Options {
     double reserve_gb = 0.6;     // per card, left free after the slots
     int attn_tc = 1;             // prefill attention on tensor cores (fp16 q / P); 0 = fp32 SIMT kernel
     int dyn = 1;                 // dynamic expert tier (cb3 copies admitted into VRAM at decode); 0 = off
-    int dyn_window = 16;         // admit an expert on its second miss within this many tokens (R13 default 16, was 64)
-    float dyn_decay = 0.999f;    // LFU score decay per token
+    int dyn_window = 16;         // admit an expert on its second miss within this many tokens (anti-thrash hysteresis)
+    float dyn_decay = 0.999f;    // LFU slow-EMA decay per token (protects steady-state hot experts over long streams)
     float car_margin = 0.02f;    // R8 default 0.02 (KL noise, R8-7 / R8-12); cache-aware routing at decode (R7): swap a cold choice for a resident expert within
                                  // this choice-score margin; < 0 = off (exact routing)
     float drop_w = 0.f;          // adaptive top-k at decode (R8): the 6th / 5th choice with a weight (of 1.5) below this is left out

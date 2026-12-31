@@ -426,11 +426,12 @@ static void forward(Engine* E, int s, int n) {
             const bool bndm = E->o.dyn && n > 1;
             if (bnd || bndm) {
                 const auto tbd = clk::now();
-                if (!dyn_was_early)
+                const int ma = dyn_minage(E);
+                if (!dyn_was_early || ma < 2)
                     for (int l = 0; l < NL; l++) {
                         Layer& W = E->L[l];
                         DevGuard dg(E->cards[W.card].dev);
-                        dyn_apply(E, E->cards[W.card], W, 0, 2);
+                        dyn_apply(E, E->cards[W.card], W, 0, ma);
                     }
                 if (E->tm) E->tm->bnd += ms_since(tbd);
                 E->dyn_bnd.store(true, std::memory_order_relaxed);

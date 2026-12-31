@@ -119,13 +119,17 @@
     for (int k = 0; k < NC; k++) {
         Card& c = E->cards[k];
         DCK(cudaSetDevice(c.dev));
-        DCK(cudaStreamCreateWithFlags(&c.st, cudaStreamNonBlocking));
-        DCK(cudaStreamCreateWithFlags(&c.cp, cudaStreamNonBlocking));
-        DCK(cudaStreamCreateWithFlags(&c.cpd, cudaStreamNonBlocking));
-        DCK(cudaStreamCreateWithFlags(&c.st2, cudaStreamNonBlocking));
+        // Common Pitfall #28: strictly prioritize compute streams (hi) over background DMA/relayout streams (lo)
+        // so async admission/seedtip repacks on c.cp/c.cpd never preempt latency-critical decode attention/MoE SMs.
+        int prio_lo = 0, prio_hi = 0;
+        cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+        DCK(cudaStreamCreateWithPriority(&c.st, cudaStreamNonBlocking, prio_hi));
+        DCK(cudaStreamCreateWithPriority(&c.cp, cudaStreamNonBlocking, prio_lo));
+        DCK(cudaStreamCreateWithPriority(&c.cpd, cudaStreamNonBlocking, prio_lo));
+        DCK(cudaStreamCreateWithPriority(&c.st2, cudaStreamNonBlocking, prio_hi));
         c.est = c.st;
-        DCK(cudaStreamCreateWithFlags(&c.cst, cudaStreamNonBlocking));
-        DCK(cudaStreamCreateWithFlags(&c.cst2, cudaStreamNonBlocking));
+        DCK(cudaStreamCreateWithPriority(&c.cst, cudaStreamNonBlocking, prio_hi));
+        DCK(cudaStreamCreateWithPriority(&c.cst2, cudaStreamNonBlocking, prio_hi));
         DCK(cudaEventCreateWithFlags(&c.ev_p0, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_p1, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_e0, cudaEventDisableTiming));

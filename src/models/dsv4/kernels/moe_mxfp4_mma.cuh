@@ -660,11 +660,29 @@ __global__ void __launch_bounds__(128) k_fx_fp4_w2(const uint8_t* __restrict__ w
 }
 
 // Host launch wrappers for fragment relayout & decode / verify / draft MXFP4 MMA pass.
-inline void mxfp4_to_frag_launch(const uint8_t* src, uint8_t* dst, cudaStream_t st) {
-    k_mxfp4_exp_to_frag<<<2048, 256, 0, st>>>(src, dst);
+// Common Pitfall #28: when bg=true (async decode admissions / seed copies on low-priority cp/cpd),
+// cap the grid to clamp(sm_count / 5, 8, 24) CTAs (~16 on RTX 3090, ~24 on 4090/5090/6000 Pro) so
+// background relayout never saturates all SMs and preempts high-priority compute streams!
+inline int mxfp4_bg_blocks() {
+    static int bg_per_dev[8] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 8 && bg_per_dev[dev] > 0) return bg_per_dev[dev];
+    int sms = 80;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    int b = sms / 5;
+    if (b < 8) b = 8;
+    if (b > 24) b = 24;
+    if (dev >= 0 && dev < 8) bg_per_dev[dev] = b;
+    return b;
 }
-inline void mxfp4_from_frag_launch(const uint8_t* src, uint8_t* dst, cudaStream_t st) {
-    k_mxfp4_exp_from_frag<<<2048, 256, 0, st>>>(src, dst);
+inline void mxfp4_to_frag_launch(const uint8_t* src, uint8_t* dst, cudaStream_t st, bool bg = false) {
+    const int grid = bg ? mxfp4_bg_blocks() : 2048;
+    k_mxfp4_exp_to_frag<<<grid, 256, 0, st>>>(src, dst);
+}
+inline void mxfp4_from_frag_launch(const uint8_t* src, uint8_t* dst, cudaStream_t st, bool bg = false) {
+    const int grid = bg ? mxfp4_bg_blocks() : 2048;
+    k_mxfp4_exp_from_frag<<<grid, 256, 0, st>>>(src, dst);
 }
 
 inline void mxfp4_decode_w13(const Mxfp4Plan* d_plan, const int* ids, const int* ls,

@@ -320,12 +320,16 @@ struct Card {
     std::vector<cudaEvent_t> ev_hr;   // [dsv4-pf15-hsred] chunks of the helpers' combined sum done (its exchange stream)
     cudaEvent_t ev_cxq = nullptr, ev_cy = nullptr, ev_q = nullptr;   // [dsv4-pf2-cpu]: xq D2H done / the CPU rows' adds done (owner)
     cudaEvent_t ev = nullptr, ev_route = nullptr, ev_emb = nullptr;
+    cudaEvent_t ev_h2d0 = nullptr, ev_h2d1 = nullptr;   // Wave 3b: non-blocking live prefill H2D BW calibration on cp
+    size_t h2d_pend_b = 0;
+    bool h2d_pend = false;
     cudaEvent_t ev_brw = nullptr;                // R19: the borrowed slots' copy-back done (table updates wait on the GPU)
     cudaEvent_t ev_dyn = nullptr;                // R9: admissions' "after the victim's reads" (own event: the enqueue thread
                                                  // records ev at the hand-offs concurrently)
     cudaEvent_t tp0 = nullptr, tp1 = nullptr;
     cudaEvent_t ev_eg1 = nullptr;                // [dsv4-dec5-egz] decode: last read of layer 14's mapped staging
-    cudaEvent_t ev_eg = nullptr;                 // last copy out of the pinned Engram staging    // timing (GPU attention half per decode layer)
+    cudaEvent_t ev_eg = nullptr;                 // last copy out of the pinned Engram staging
+    cudaEvent_t ev_eg_buf[2] = {};               // Wave 3.3: double-buffered prefill Engram pinned host staging events
     cudaEvent_t ev_idx0 = nullptr, ev_idx1 = nullptr;   // 4M multi-GPU query-sharded prefill indexer fork/join events
     // decode host-mapped exchange
     char* d_rpack = nullptr;  // decode routing pack: ids [MAXR*6] | w [MAXR*6] | xq [MAXR][5120] (one D2H)
@@ -1042,6 +1046,7 @@ public:
     bool pf_adapt = true;      // P1-2.2 closed-loop adaptive pfcpu (DSV4_PF_ADAPT=1)
     double pf_cpu_bw_est = 0.0; // Live EMA-calibrated effective CPU prefill BW (GB/s)
     double pcie_h2d_gbs[MAXCARDS] = {}; // P1-2.3 loaded concurrent H2D PCIe BW per card (GB/s)
+    double pcie_live_gbs[MAXCARDS] = {}; // Wave 3b: live EMA-calibrated prefill H2D PCIe BW per card (GB/s)
     bool pcie_bal_active = false;       // true when asymmetric PCIe H2D >= 1.20x detected
     XrayState xray;            // X-Ray diagnostic telemetry & adaptive DSpark optimizer
     bool m23conv = false;   // R16: host copies converted from the checkpoint at load (pack.json "convert": "m23")

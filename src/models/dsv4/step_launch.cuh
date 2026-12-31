@@ -229,10 +229,10 @@ static inline void mhist_add(int m, XFmt f) {
 // [dsv4-pf10-fxl]: default 448 (k_fxm above DSV4_FXLMIN rows; cuBLAS wins beyond ~450 rows), clamped to 0 .. 65536
 static int E_fx_max = std::clamp(getenv("DSV4_FXMAX") ? atoi(getenv("DSV4_FXMAX")) : (getenv("DSV4_NOFXL") ? 128 : 448), 0, 65536);
 static const int E_fx_fp4_max = std::clamp(getenv("DSV4_FX_FP4_MAX") ? atoi(getenv("DSV4_FX_FP4_MAX")) : 80, 0, 512);
-// [dsv4-pf2-cpu]: prefill host experts of <= DSV4_CPUPF_MAX rows (default 8, 0 = off) may run on the CPU (exact
-// bf16 weights, fp32 dot: order-only change), placed by the [dsv4-pf-lb] time model with the CPU as an extra "card" of
-// DSV4_CPUPF_BW GB/s (default 100 for native MXFP4 AVX2, 70 for GGUF) for all its threads; DSV4_NOCPUPF=1 off
-static const int E_cpu_max = getenv("DSV4_NOCPUPF") ? 0 : std::clamp(getenv("DSV4_CPUPF_MAX") ? atoi(getenv("DSV4_CPUPF_MAX")) : 8, 0, 8);
+// [dsv4-pf2-cpu]: prefill host experts of <= DSV4_CPUPF_MAX rows (Wave 3: default 12 for native MXFP4, 8 for GGUF, 0 = off)
+// run on the CPU (exact bf16 weights, fp32 dot: order-only change), placed by the [dsv4-pf-lb] time model with the CPU
+// as an extra "card" of closed-loop calibrated wall-clock GB/s; DSV4_NOCPUPF=1 off
+static const int E_cpu_max = getenv("DSV4_NOCPUPF") ? 0 : std::clamp(getenv("DSV4_CPUPF_MAX") ? atoi(getenv("DSV4_CPUPF_MAX")) : 8, 0, 16);
 static const double E_cpu_bw = std::clamp(getenv("DSV4_CPUPF_BW") ? atof(getenv("DSV4_CPUPF_BW")) : 70.0, 1.0, 1000.0);   // (review cpu L5)
 static const bool E_pf_adapt = seedtier::env_switch(getenv("DSV4_PF_ADAPT"), true);
 static double cpu_pf_bw(const Engine* E) {
@@ -250,17 +250,53 @@ static double cpu_pf_bw_live(const Engine* E) {
     return cpu_pf_bw(E);
 }
 static int cpu_pf_max_rows(const Engine* E) {
+    if (getenv("DSV4_NOCPUPF")) return 0;
+    if (getenv("DSV4_CPUPF_MAX")) return E_cpu_max;
     (void)E;
     return E_cpu_max;
 }
+static void pcie_live_poll(Engine* E) {
+    if (!E) return;
+    for (int k = 0; k < (int)E->cards.size(); k++) {
+        Card& kc = E->cards[k];
+        if (!kc.h2d_pend || !kc.ev_h2d0 || !kc.ev_h2d1) continue;
+        const cudaError_t q = cudaEventQuery(kc.ev_h2d1);
+        if (q == cudaErrorNotReady) continue;
+        if (q == cudaSuccess) {
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, kc.ev_h2d0, kc.ev_h2d1) == cudaSuccess && ms > 0.5f && kc.h2d_pend_b >= (32ULL << 20)) {
+                const double obs = std::clamp(((double)kc.h2d_pend_b / 1e9) / ((double)ms / 1e3), 2.0, 64.0);
+                E->pcie_live_gbs[k] = (E->pcie_live_gbs[k] <= 1.0) ? obs : (0.70 * E->pcie_live_gbs[k] + 0.30 * obs);
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+        kc.h2d_pend = false;
+        kc.h2d_pend_b = 0;
+    }
+}
 static double card_link_bpms(const Engine* E, int k, double fallback_bpms) {
-    // Only skew prefill H2D link speeds across cards when true hardware PCIe asymmetry (>= 1.80x) is present
-    // AND slot placement wasn't already biased (avoids Common Pitfall #3 double-stacking!).
-    if (E && !E->pcie_bal_active && k >= 0 && k < MAXCARDS && E->pcie_h2d_gbs[k] > 1.0) {
+    // Wave 3b: prefer live non-blocking prefill H2D PCIe BW calibration (exact multi-root-complex / contention
+    // speeds during actual prefill), falling back to DramLoadGuard * 1.25 when startup asymmetry >= 1.20x.
+    // Guarded by !E->pcie_bal_active to prevent Common Pitfall #3 double-stacking with biased slot placement.
+    static const double asym_min = getenv("DSV4_LINK_ASYM_MIN") ? std::max(1.05, atof(getenv("DSV4_LINK_ASYM_MIN"))) : 1.15;
+    if (E && !E->pcie_bal_active && k >= 0 && k < MAXCARDS) {
+        bool all_live = !E->cards.empty();
         double mn = 1e9, mx = 0.0;
-        for (int j = 0; j < (int)E->cards.size(); j++)
-            if (E->pcie_h2d_gbs[j] > 1.0) { mn = std::min(mn, E->pcie_h2d_gbs[j]); mx = std::max(mx, E->pcie_h2d_gbs[j]); }
-        if (mn > 1.0 && mn < 1e8 && mx / mn >= 1.80) return E->pcie_h2d_gbs[k] * 1e6;
+        for (int j = 0; j < (int)E->cards.size(); j++) {
+            if (E->pcie_live_gbs[j] <= 1.0) { all_live = false; break; }
+            mn = std::min(mn, E->pcie_live_gbs[j]);
+            mx = std::max(mx, E->pcie_live_gbs[j]);
+        }
+        if (all_live && mn > 1.0 && mx / mn >= asym_min)
+            return std::clamp(E->pcie_live_gbs[k] * 1.0e6, 4.0e6, fallback_bpms);
+        if (E->pcie_h2d_gbs[k] > 1.0) {
+            mn = 1e9; mx = 0.0;
+            for (int j = 0; j < (int)E->cards.size(); j++)
+                if (E->pcie_h2d_gbs[j] > 1.0) { mn = std::min(mn, E->pcie_h2d_gbs[j]); mx = std::max(mx, E->pcie_h2d_gbs[j]); }
+            if (mn > 1.0 && mn < 1e8 && mx / mn >= std::max(asym_min, 1.20))
+                return std::clamp(E->pcie_h2d_gbs[k] * 1.25e6, 4.0e6, fallback_bpms);
+        }
     }
     return fallback_bpms;
 }

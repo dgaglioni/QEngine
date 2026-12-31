@@ -313,7 +313,7 @@ static int pfx_slots(Engine* E, int l, int n) {
 // (kc.pf_ns from pfx_slots = capacity; afterwards the slots that hold an expert)
 static bool st_on(Engine* E, Layer& W);   // [d14-200-seedtier]
 static void pfx_schedule(Engine* E, int l, int n) {
-    (void)n;
+    pcie_live_poll(E);
     Layer& W = E->L[l];
     const int NC = (int)E->cards.size();
     std::fill(E->pfx_card.begin(), E->pfx_card.end(), -1);
@@ -344,36 +344,64 @@ static void pfx_schedule(Engine* E, int l, int n) {
             cand.swap(keep);
         }
     }
-    // the cards other than the owner first (the owner adds every expert's rows and computes its residents), round robin
+    // Wave 3: assign prefetched experts to helper cards first (owner last), weighted by each card's live
+    // calibrated PCIe H2D link speed (min projected link-finish time) without dropping prefetch slots.
     std::vector<int> used(NC, 0), seq;
+    std::vector<double> lk_ms(NC, 0.0), bw_k(NC, IlvModel::LBW);
+    for (int k = 0; k < NC; k++) bw_k[k] = card_link_bpms(E, k, IlvModel::LBW);
     for (int k = 1; k < NC; k++) seq.push_back((W.card + k) % NC);
     seq.push_back(W.card);
+    size_t h2d_b[MAXCARDS] = {};
+    bool h2d_arm[MAXCARDS] = {};
     size_t ci = 0;
-    for (int pass = 0; pass < 2 && ci < cand.size(); pass++)
-        for (bool any = true; any && ci < cand.size();) {
-            any = false;
+    for (int pass = 0; pass < 2 && ci < cand.size(); pass++) {
+        while (ci < cand.size()) {
+            const int e = cand[ci];
+            const double eb = (double)expert_bytes((XFmt)W.hfmt[e]);
+            int best_k = -1;
+            double best_t = 1e30;
             for (int k : seq) {
-                if (ci >= cand.size()) break;
                 if (pass == 0 && k == W.card) continue;   // the owner's slots only after the others are full
-                Card& kc = E->cards[k];
-                if (used[k] >= kc.pf_ns) continue;
-                const int e = cand[ci++], j = used[k]++;
-                any = true;
-                E->pfx_card[e] = k;
-                E->pfx_j[e] = j;
-                DevGuard dg(kc.dev);
-                DCK(cudaStreamWaitEvent(kc.cp, kc.pf_fre[j], 0));
-                // the attention shares (P2P staging on the owner's critical path) go first: every card's copies wait for
-                // them (owner only: 2nd gitlog 2.175 s; all cards: 2.135 s)
-                // ([dsv4-pf12-pfxb]: starting them after the split's exchanges instead was slower, 10K 5.40 s; review pf12 L2)
-                if (j == 0) DCK(cudaStreamWaitEvent(kc.cp, c.ev_stg, 0));
-                if (pf_on()) pf_rec(E, k, 1, kc.cp, l, PK_CPWAIT);   // [dsv4-pf6-link]: the copy interval = the DMA only
-                DCK(cudaMemcpyAsync(pfx_slot(kc, xb, j), W.hx[e], expert_bytes((XFmt)W.hfmt[e]), cudaMemcpyHostToDevice, kc.cp));
-                if (pf_on()) pf_rec(E, k, 1, kc.cp, l, PK_COPY, -1, (double)expert_bytes((XFmt)W.hfmt[e]), -7, 1);   // sid -7: prefetch copy [dsv4-pf15-pfx]
-                DCK(cudaEventRecord(kc.pf_rdy[j], kc.cp));
+                if (used[k] >= E->cards[k].pf_ns) continue;
+                const double t = lk_ms[k] + eb / bw_k[k];
+                if (t < best_t - 1e-9) { best_t = t; best_k = k; }
             }
+            if (best_k < 0) break;
+            ci++;
+            const int k = best_k, j = used[k]++;
+            lk_ms[k] = best_t;
+            Card& kc = E->cards[k];
+            E->pfx_card[e] = k;
+            E->pfx_j[e] = j;
+            DevGuard dg(kc.dev);
+            DCK(cudaStreamWaitEvent(kc.cp, kc.pf_fre[j], 0));
+            // the attention shares (P2P staging on the owner's critical path) go first: every card's copies wait for
+            // them (owner only: 2nd gitlog 2.175 s; all cards: 2.135 s)
+            // ([dsv4-pf12-pfxb]: starting them after the split's exchanges instead was slower, 10K 5.40 s; review pf12 L2)
+            if (j == 0) {
+                DCK(cudaStreamWaitEvent(kc.cp, c.ev_stg, 0));
+                if (!kc.h2d_pend && kc.ev_h2d0 && kc.ev_h2d1 && n >= 2048) {
+                    DCK(cudaEventRecord(kc.ev_h2d0, kc.cp));
+                    h2d_arm[k] = true;
+                }
+            }
+            if (pf_on()) pf_rec(E, k, 1, kc.cp, l, PK_CPWAIT);   // [dsv4-pf6-link]: the copy interval = the DMA only
+            DCK(cudaMemcpyAsync(pfx_slot(kc, xb, j), W.hx[e], (size_t)eb, cudaMemcpyHostToDevice, kc.cp));
+            h2d_b[k] += (size_t)eb;
+            if (pf_on()) pf_rec(E, k, 1, kc.cp, l, PK_COPY, -1, eb, -7, 1);   // sid -7: prefetch copy [dsv4-pf15-pfx]
+            DCK(cudaEventRecord(kc.pf_rdy[j], kc.cp));
         }
-    for (int k = 0; k < NC; k++) E->cards[k].pf_ns = used[k];   // the slots holding experts (moe_prefill keeps them)
+    }
+    for (int k = 0; k < NC; k++) {
+        Card& kc = E->cards[k];
+        if (h2d_arm[k] && used[k] >= 3 && h2d_b[k] >= (32ULL << 20)) {
+            DevGuard dg(kc.dev);
+            DCK(cudaEventRecord(kc.ev_h2d1, kc.cp));
+            kc.h2d_pend = true;
+            kc.h2d_pend_b = h2d_b[k];
+        }
+        kc.pf_ns = used[k];   // the slots holding experts (moe_prefill keeps them)
+    }
     DCK(cudaSetDevice(c.dev));
 }
 // [d14-200-seedtier] W13: the staged bytes src (stage buffer or prefetch slot, GGUF order, on card sc) of a planned

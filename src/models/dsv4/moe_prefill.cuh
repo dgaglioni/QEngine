@@ -234,6 +234,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     // read in place by the owner's scatter-add)
     // [dsv4-pd2] two cards too (engine.h E_pd2); DSV4_PD2=0 keeps the three-card era's NC >= 3
     const bool pd = E->o.pdist && E->asplit && NC >= (E_pd2 ? 2 : 3);
+    pcie_live_poll(E);
     static const bool pdchk = getenv("DSV4_PDCHK") != nullptr;   // check: the owner computes all, remote results compared
     std::vector<int> asg(order.size(), W.card);
     double gpu_plan_ms = 0.0;
@@ -284,8 +285,9 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             }
             if (cpu_l && m <= pf_cmax && W.hx[e] && PfCpu::fmt_ok(W.hfmt[e])) {
                 // per worker: the aggregate rate / threads (closed-loop calibrated via DSV4_PF_ADAPT=1)
-                const double tcpu = xb_e * (double)cpl.size() /
-                                    (pf_cbw * 1e6 * (m <= 2 ? 1.0 : m <= 4 ? 0.88 : m <= 8 ? 0.66 : 0.48));
+                // m > 8 runs in two 8-row chunks (2x weight reads -> 0.36 efficiency), only offloaded when CPU still beats PCIe!
+                const double m_eff = (m <= 2 ? 1.0 : m <= 4 ? 0.88 : m <= 8 ? 0.66 : 0.36);
+                const double tcpu = xb_e * (double)cpl.size() / (pf_cbw * 1e6 * m_eff);
                 auto it = std::min_element(cpl.begin(), cpl.end());
                 if (*it + tcpu < fb - 1e-9) {
                     asg[oi] = NC;
@@ -406,7 +408,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     if (!cjobs.empty()) {
         if (!hxq_host) {
             DCK(cudaStreamWaitEvent(c.cxs, c.ev_q, 0));
-            if (xqh)   // [dsv4-pf8-xqh] the packed rows (after the pushes: same stream)
+            if (xqh)   // [dsv4-pf8-xqh] the packed rows (after the pushes so owner PCIe TX never stalls helper ev_xqd)
                 DCK(cudaMemcpyAsync(E->h_cxq, opk, pkb, cudaMemcpyDeviceToHost, c.cxs));
             else
                 DCK(cudaMemcpyAsync(E->h_cxq, xq, (size_t)n * D * 2, cudaMemcpyDeviceToHost, c.cxs));
@@ -1444,19 +1446,23 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         double eff_by = 0.0;
         for (const auto& J : cjobs) {
             const size_t eb = expert_bytes((XFmt)J.fmt);
-            const double m_eff = (J.m <= 2 ? 1.0 : J.m <= 4 ? 0.88 : J.m <= 8 ? 0.66 : 0.48);
+            const double m_eff = (J.m <= 2 ? 1.0 : J.m <= 4 ? 0.88 : J.m <= 8 ? 0.66 : 0.36);
             rows += J.m;
             by += eb;
             eff_by += (double)eb / m_eff;
         }
-        if (E_pf_adapt && n >= 2048 && cjobs.size() >= 8 && E->pfcpu.busy_ms > 1.0 && eff_by > 0.0) {
+        // Wave 3.1: use true parallel wall-clock compute duration (wall_ms), NOT 27x summed-thread busy_ms!
+        const double cpu_wall_ms = E->pfcpu.wall_ms > 0.05
+                                 ? E->pfcpu.wall_ms
+                                 : (E->pfcpu.busy_ms / (double)std::max(1, E->pfcpu.threads()));
+        if (E_pf_adapt && n >= 2048 && cjobs.size() >= 8 && cpu_wall_ms > 0.5 && eff_by > 0.0) {
             const double base_bw = cpu_pf_bw(E);
             if (E->pf_cpu_bw_est <= 10.0) E->pf_cpu_bw_est = base_bw;
             // Normalize observed bytes by the planner's m-efficiency factor so obs_bw is in identical units to pf_cbw
-            const double obs_bw = std::clamp((eff_by / 1e9) / (E->pfcpu.busy_ms / 1e3), 20.0, 260.0);
+            const double obs_bw = std::clamp((eff_by / 1e9) / (cpu_wall_ms / 1e3), 20.0, 260.0);
             const double lo_bw = std::max(20.0, base_bw * 0.70);
-            const double hi_bw = std::min(250.0, base_bw * 1.35);
-            if (gpu_plan_ms > 2.0 && E->pfcpu.busy_ms > 1.10 * gpu_plan_ms && cpu_wait_ms > 0.5) {
+            const double hi_bw = std::min(250.0, base_bw * 1.50);
+            if (gpu_plan_ms > 2.0 && cpu_wall_ms > 1.10 * gpu_plan_ms && cpu_wait_ms > 0.5) {
                 // CPU genuinely stalled GPU prefill: step down gently so CPU stops bottlenecking
                 E->pf_cpu_bw_est = std::clamp(std::min(E->pf_cpu_bw_est * 0.90, obs_bw * 0.95), 20.0, hi_bw);
             } else {
@@ -1464,8 +1470,8 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             }
         }
         if (pf) {
-            logf_("pfcpu layer %d: %zu experts, %zu rows, %.2f GB, CPU busy %.1f ms (wait %.1f ms, gpu_plan %.1f ms, est %.0f GB/s), done %.1f ms\n",
-                  l, cjobs.size(), rows, by / 1e9, E->pfcpu.busy_ms, cpu_wait_ms, gpu_plan_ms, cpu_pf_bw_live(E), ms_since(cpu_t0));
+            logf_("pfcpu layer %d: %zu experts, %zu rows, %.2f GB, CPU wall %.1f ms (sum %.1f ms, wait %.1f ms, gpu_plan %.1f ms, est %.0f GB/s), done %.1f ms\n",
+                  l, cjobs.size(), rows, by / 1e9, cpu_wall_ms, E->pfcpu.busy_ms, cpu_wait_ms, gpu_plan_ms, cpu_pf_bw_live(E), ms_since(cpu_t0));
         }
     }
     if (E->pfx_l == l) {   // [dsv4-pf3-pfx] unused slots (mispredicted, CPU, seeded, sent back): their copy done before

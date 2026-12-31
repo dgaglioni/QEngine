@@ -267,10 +267,14 @@
         if (E->has_images()) c.d_img = (uint8_t*)dmalloc((size_t)std::max(o.chunk, MAXR));   // [dsv4-images]
         DCK(cudaEventCreateWithFlags(&c.ev_eg, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_eg1, cudaEventDisableTiming));
+        DCK(cudaEventCreateWithFlags(&c.ev_eg_buf[0], cudaEventDisableTiming));
+        DCK(cudaEventCreateWithFlags(&c.ev_eg_buf[1], cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_idx0, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_idx1, cudaEventDisableTiming));
         DCK(cudaEventCreate(&c.tp0));
         DCK(cudaEventCreate(&c.tp1));
+        DCK(cudaEventCreate(&c.ev_h2d0));
+        DCK(cudaEventCreate(&c.ev_h2d1));
         // (review pf3 L5: pfx_bound mirrors these layouts: change both together)
         // phase region: max of attention (sub 512 queries: q, o 2 x 512 x 32768 x 4, o2 512 x 8192 x 4),
         // indexer (64 x 32 x maxctx x 4 + 64 x maxctx x 4 x 2), MoE (C x (5120 x 2 + 4608 x 4 + 2304 x 4 + 2304 x 2 +

@@ -103,20 +103,26 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h, img_mask(E, c, 0));
             return;
         }
-        for (int i0 = 0; i0 < n; i0 += SUB) {
+        const size_t eg_slice_bytes = (size_t)SUB * 24 * 264;
+        for (int i0 = 0, bi = 0; i0 < n; i0 += SUB, bi ^= 1) {
             int m = std::min(SUB, n - i0);
             const auto tev = g_egprof ? clk::now() : clk::time_point{};
-            // pinned staging reuse: the previous copy out of it (never the stream: in run-ahead decode the stream waits on
-            // the host); review dec5 M1: the copy may sit on another card's stream (layers 1 and 14 on different cards)
-            for (auto& k : E->cards) DCK(cudaEventSynchronize(k.ev_eg));
+            // Wave 3.3: double-buffered pinned host staging overlaps the 6.5 MB host gather memcpy with GPU
+            // k_eg_decode + linq(e_wkv) + k_eg_gate of the prior slice (0 B extra VRAM; eliminates ~795 ms 90K host bubble).
+            // Sync ev_eg_buf[bi] across all cards (layers 1 and 14 sit on different cards).
+            for (auto& k : E->cards) DCK(cudaEventSynchronize(k.ev_eg_buf[bi]));
+            if (bi == 0 && i0 == 0)
+                for (auto& k : E->cards) DCK(cudaEventSynchronize(k.ev_eg));   // order after any decode/non-NVMe slice-0 use
             if (g_egprof && n <= MAXR) g_egq[li][0] += ms_since(tw), g_egq[li][1] += ms_since(tev), g_egq[li][3] += 1;
             const auto tcp = g_egprof ? clk::now() : clk::time_point{};
+            uint8_t* dst_h = E->h_egrows + (size_t)bi * eg_slice_bytes;
             for (int i = 0; i < m; i++)
                 for (int j = 0; j < 24; j++)
-                    memcpy(E->h_egrows + ((size_t)i * 24 + j) * 264,
+                    memcpy(dst_h + ((size_t)i * 24 + j) * 264,
                            E->h_egraw + (size_t)E->eg_map[((size_t)(i0 + i) * 2 + li) * 24 + j] * 264, 264);
-            DCK(cudaMemcpyAsync(c.d_egrows, E->h_egrows, (size_t)m * 24 * 264, cudaMemcpyHostToDevice, c.st));
-            DCK(cudaEventRecord(c.ev_eg, c.st));
+            DCK(cudaMemcpyAsync(c.d_egrows, dst_h, (size_t)m * 24 * 264, cudaMemcpyHostToDevice, c.st));
+            DCK(cudaEventRecord(c.ev_eg_buf[bi], c.st));
+            if (i0 + SUB >= n) DCK(cudaEventRecord(c.ev_eg, c.st));
             if (g_egprof && n <= MAXR) g_egq[li][2] += ms_since(tcp);
             if (E->eg_q6k) k_eg_decode_q6k<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);
             else k_eg_decode_fp8<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);

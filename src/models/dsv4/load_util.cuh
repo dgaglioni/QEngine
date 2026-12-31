@@ -1514,13 +1514,32 @@ static int blas_warm_buf(Engine* E, Card& c, uint8_t* p, size_t pb, int lvl) {
         sg(D, NE, n, NE, D);                         // router
         gb((const bf16*)X, D, NE, n, NE, D);         // [dsv4-pf3-pfx] predictor
     }
-    // routed experts on the cuBLAS path (> DSV4_FXMAX rows): w1 / w3 and w2
+    // routed experts on the cuBLAS path (> DSV4_FX_FP4_MAX / DSV4_FXMAX rows): w1 / w3 and w2
+    // Wave 3.4: include small m (32, 64, 96, 112), indexer tails (i_wq_b, i_wproj), and grouped wo_a so first prefill has 0 BLASLOG stalls!
     std::vector<int> ms;
     if (lvl == 1) ms = {256};
-    else for (int m = 129; m <= std::min(nmax, 4096); m = m < 512 ? m + 64 : m * 3 / 2) ms.push_back(m);
+    else {
+        ms = {32, 56, 64, 96, 112};
+        for (int m = 129; m <= std::min(nmax, 4096); m = m < 512 ? m + 64 : m * 3 / 2) ms.push_back(m);
+    }
     for (int m : ms) {
         gb((const bf16*)X, D, 2 * INTER, m, 2 * INTER, D);
         gb((const bf16*)X, INTER, D, m, D, INTER);
+    }
+    if (lvl >= 2) {
+        for (int n : {10, 16, 64, 512}) {
+            if (n <= nmax) gb((const bf16*)X, QLR, IH * IDIM, n, IH * IDIM, QLR);   // i_wq_b tails
+        }
+        for (int n : {10, 64}) {
+            if (n <= nmax) sg(D, IH, n, IH, D);                                     // i_wproj
+        }
+        if (512 <= nmax) {
+            float al = 1.f, be = 0.f;
+            if (ok) ok = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, OLR, 512, 4096, &al, Wb, CUDA_R_16BF, 4096,
+                                      (const bf16*)X, CUDA_R_16BF, NH * HD, &be, Y, CUDA_R_32F, OG * OLR,
+                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+            ncall += ok;
+        }
     }
     const cudaError_t se = cudaStreamSynchronize(c.st);
     if (!ok || se != cudaSuccess) {

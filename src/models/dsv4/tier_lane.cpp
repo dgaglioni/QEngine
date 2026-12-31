@@ -588,13 +588,16 @@ void PfCpu::wait_all() {
     for (int sp = 0; fin_.load(std::memory_order_acquire) < (int)th_.size(); sp++)
         if (sp < 4096) __builtin_ia32_pause(); else std::this_thread::yield();
     busy_ms = busy_ns_.exchange(0) / 1e6;
+    wall_ms = wall_ns_.exchange(0) / 1e6;
 }
 
-// Scalar / AVX2 INT16 vpmaddwd prefill job for native XF_FP4 (m <= 8 rows per expert)
-static void pf_job_fp4(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe, bool scalar_mode,
-                       uint16_t* xg, float* h13) {
-    const int M = std::min(8, J.m);
+// Scalar / AVX2 INT16 vpmaddwd prefill chunk for native XF_FP4 (1..8 rows per chunk)
+static void pf_job_fp4_chunk(const PfCpu::Job& J, int row0, int M, const uint16_t* xq, const int8_t* xe,
+                             bool scalar_mode, uint16_t* xg, float* h13) {
     if (M <= 0) return;
+    const int* rows = J.rows + row0;
+    const float* wt = J.wt + row0;
+    float* y_out = J.y + (size_t)row0 * D;
     // Gather input rows to BF16 xg[M][D]
     if (xe) {
         static const std::array<float, 256> g_e4 = [] {
@@ -609,8 +612,8 @@ static void pf_job_fp4(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe
         }();
         const uint8_t* pc = (const uint8_t*)xq;
         for (int i = 0; i < M; i++) {
-            const uint8_t* cr = pc + (size_t)J.rows[i] * D;
-            const int8_t* er = xe + (size_t)J.rows[i] * (D / 32);
+            const uint8_t* cr = pc + (size_t)rows[i] * D;
+            const int8_t* er = xe + (size_t)rows[i] * (D / 32);
             uint16_t* o = &xg[(size_t)i * D];
             for (int b = 0; b < D / 32; b++) {
                 const float sc = std::ldexp(1.f, er[b]);
@@ -623,7 +626,7 @@ static void pf_job_fp4(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe
             }
         }
     } else {
-        for (int i = 0; i < M; i++) memcpy(&xg[(size_t)i * D], xq + (size_t)J.rows[i] * D, (size_t)D * 2);
+        for (int i = 0; i < M; i++) memcpy(&xg[(size_t)i * D], xq + (size_t)rows[i] * D, (size_t)D * 2);
     }
 
     MatView mv[3];
@@ -634,7 +637,7 @@ static void pf_job_fp4(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe
     for (int i = 0; i < M; i++) {
         yg[i] = h13 + (size_t)i * 2 * INTER;
         yu[i] = yg[i] + INTER;
-        y2[i] = J.y + (size_t)i * D;
+        y2[i] = y_out + (size_t)i * D;
     }
 
     if (scalar_mode) {
@@ -650,7 +653,7 @@ static void pf_job_fp4(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe
         std::vector<float> he_f((size_t)M * (INTER / 2)), ho_f((size_t)M * (INTER / 2)), htmp(INTER);
         const float *hep[8], *hop[8];
         for (int i = 0; i < M; i++) {
-            const float w = J.wt[i];
+            const float w = wt[i];
             for (int c = 0; c < INTER; c++) {
                 const float g_ = std::min(yg[i][c], CLAMP);
                 const float u_ = std::min(std::max(yu[i][c], -CLAMP), CLAMP);
@@ -684,7 +687,7 @@ static void pf_job_fp4(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe
     const int16_t* hep[8];
     const float* hscp[8];
     for (int i = 0; i < M; i++) {
-        const float w = J.wt[i];
+        const float w = wt[i];
         for (int c = 0; c < INTER; c++) {
             const float g_ = std::min(yg[i][c], CLAMP);
             const float u_ = std::min(std::max(yu[i][c], -CLAMP), CLAMP);
@@ -696,6 +699,13 @@ static void pf_job_fp4(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe
         mxfp4_cpu::quant_row_f32_i16_avx2(htmp, INTER, (int16_t*)hep[i], (float*)hscp[i]);
     }
     mxfp4_cpu::matvec_i16_avx2(mv[2].q, (const uint8_t*)mv[2].s, INTER, 0, D, hep, hscp, M, y2, D);
+}
+
+static void pf_job_fp4(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe, bool scalar_mode,
+                       uint16_t* xg, float* h13) {
+    for (int i0 = 0; i0 < J.m; i0 += 8) {
+        pf_job_fp4_chunk(J, i0, std::min(8, J.m - i0), xq, xe, scalar_mode, xg, h13);
+    }
 }
 
 void PfCpu::worker(int id) {
@@ -715,6 +725,9 @@ void PfCpu::worker(int id) {
         int ps = 0;
         if (prep_st_.compare_exchange_strong(ps, 1, std::memory_order_acq_rel)) {
             if (prep_) prep_();
+            const int64_t t0_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            t_comp0_ns_.store(t0_ns, std::memory_order_release);
             prep_st_.store(2, std::memory_order_release);
         }
         while (prep_st_.load(std::memory_order_acquire) != 2) __builtin_ia32_pause();
@@ -733,7 +746,12 @@ void PfCpu::worker(int id) {
             ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         }
         busy_ns_.fetch_add(ns, std::memory_order_relaxed);
-        fin_.fetch_add(1, std::memory_order_acq_rel);
+        if (fin_.fetch_add(1, std::memory_order_acq_rel) + 1 == (int)th_.size()) {
+            const int64_t t1_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            wall_ns_.store(std::max<long>(0L, (long)(t1_ns - t_comp0_ns_.load(std::memory_order_acquire))),
+                           std::memory_order_release);
+        }
     }
 }
 

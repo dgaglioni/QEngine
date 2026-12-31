@@ -182,6 +182,7 @@ public:
     bool done(int j) const { return dn_[j].load(std::memory_order_acquire) != 0; }
     void wait_all();
     double busy_ms = 0;
+    double wall_ms = 0;
     int isa() const { return isa_; }
     void set_isa(int v);
 private:
@@ -199,6 +200,8 @@ private:
     const int8_t* xe_ = nullptr;
     std::function<void()> prep_;
     std::atomic<long> busy_ns_{0};
+    std::atomic<int64_t> t_comp0_ns_{0};
+    std::atomic<long> wall_ns_{0};
 };
 
 namespace cpu_avx512 {

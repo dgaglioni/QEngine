@@ -745,7 +745,7 @@
                 logf_("engram: hot-row FP8 weight cache off (MemAvailable %.1f GiB)\n", av);
             }
         }
-        DCK(cudaHostAlloc(&E->h_egrows, (size_t)1024 * EG_ROWS * 264, cudaHostAllocPortable));
+        DCK(cudaHostAlloc(&E->h_egrows, (size_t)2 * 1024 * EG_ROWS * 264, cudaHostAllocPortable));   // Wave 3.3: double-buffered prefill staging (+6.5 MB)
         DCK(cudaHostAlloc(&E->h_egdz, (size_t)2 * MAXR * 24 * 264, cudaHostAllocPortable | cudaHostAllocMapped));
         DCK(cudaHostAlloc(&E->h_egoff, (size_t)1024 * EG_ROWS * 4, cudaHostAllocPortable));
         DCK(cudaHostAlloc(&E->h_egbits, (size_t)1024 * EG_ROWS, cudaHostAllocPortable));

@@ -8,10 +8,17 @@
 // Wave 2: DSV4_HEAD_MMA_TGT=1 (opt-in) also uses tensor-core head MMA for target verify passes (m >= 2)
 static const bool g_hmma = getenv("DSV4_NOHMMA") == nullptr;
 static const bool g_hmma_tgt = seedtier::env_switch(getenv("DSV4_HEAD_MMA_TGT"), true);
+static inline int head_mma_min_r_val() {
+    if (active_wisdom().active) return std::clamp(active_wisdom().p.head_mma_min_r, 2, 7);
+    return 5;
+}
+static inline bool head_mma_draft_on() {
+    if (active_wisdom().active) return active_wisdom().p.head_mma_draft;
+    return true;
+}
 static void head_gemv(Engine* E, const float* x, int m, bool draft) {
     Card& c = E->cards.back();
-    // Wave 4I: k_gemv_bf16(t) wins at R=1..4 (0.64-0.75 ms vs 0.92/0.76 ms); contiguous 8-warp k_head_mma wins at R>=5 & drafter (0.77/0.56 ms)!
-    const bool tc = g_hmma && m >= 2 && m <= MAXR && (draft || (g_hmma_tgt && m >= 5));
+    const bool tc = g_hmma && m >= 2 && m <= MAXR && ((draft && head_mma_draft_on()) || (g_hmma_tgt && m >= head_mma_min_r_val()));
     HProf* hq = nullptr;   // R23 DSV4_HPROF
     if (E_hprof && !tl_cap && E->hsplit) {
         hq = &g_hp[g_hpi];
@@ -173,12 +180,16 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
 // Wave 4O: Multi-GPU sharded head + local top-64 (or greedy argmax) on every card!
 // Eliminates the 0.8-2.3 MB P2P/host logit copy AND runs topk/argmax 4x-parallel over V/NC per card (copies only 1-3 KB
 // pairs for sampling or 16-48 B for greedy!). Bit-for-bit identical probabilities/draws/argmax; works on P2P & non-P2P.
-static const bool E_noshardtopk = getenv("DSV4_NOSHARDTOPK") != nullptr;
+static inline bool shard_topk_enabled() {
+    if (getenv("DSV4_NOSHARDTOPK") != nullptr) return false;
+    if (active_wisdom().active) return active_wisdom().p.use_sharded_head;
+    return true;
+}
 static void head_gemv_sharded(Engine* E, const float* x, int m, bool topk_mode, float* dst_pairs) {
     Card& c = E->cards.back();
     const int NC = (int)E->cards.size(), last = NC - 1;
     const bool q8 = E->head_q.sq || E->head_qk[0].sq;
-    const bool tc = !q8 && g_hmma && g_hmma_tgt && m >= 5 && m <= MAXR;
+    const bool tc = !q8 && g_hmma && g_hmma_tgt && m >= head_mma_min_r_val() && m <= MAXR;
     const size_t pair_floats = topk_mode ? (size_t)m * 64 * 2 : (size_t)m * 2;
     const size_t pair_bytes = pair_floats * 4;
     static const bool nohosthead = getenv("DSV4_NOHOSTHEAD") != nullptr;
@@ -225,7 +236,7 @@ static void head_rows(Engine* E, int row0, int n, int* argmax_out, const int* tg
     Card& c = E->cards.back();
     DCK(cudaSetDevice(c.dev));
     const int NC = (int)E->cards.size();
-    const bool can_shard = allow_shard && E->hsplit && NC >= 2 && NC <= 8 && !E_noshardtopk && !nll &&
+    const bool can_shard = allow_shard && E->hsplit && NC >= 2 && NC <= 8 && shard_topk_enabled() && !nll &&
                            !E->xray.beh_on && !E_hprof && argmax_out && c.d_hpairs;
     for (int i0 = 0; i0 < n; i0 += MAXR) {
         int m = std::min(MAXR, n - i0);
@@ -271,7 +282,7 @@ static void head_rows_accept(Engine* E, int R, const int* in_tokens, int nd, int
     const int NC = (int)E->cards.size();
     float* xx = c.f32tmp2;
     k_hc_pre_rms<<<R, 1024, 0, c.st>>>(c.h, c.pre, E->fnorm, R, xx);
-    const bool can_shard = E->hsplit && NC >= 2 && NC <= 8 && !E_noshardtopk && !E->xray.beh_on && !E_hprof && c.d_hpairs;
+    const bool can_shard = E->hsplit && NC >= 2 && NC <= 8 && shard_topk_enabled() && !E->xray.beh_on && !E_hprof && c.d_hpairs;
     if (can_shard) {
         head_gemv_sharded(E, xx, R, true, samp_pairs_ptr(E->samp));
         samp_accept_sharded(E->samp, NC, in_tokens, nd, pos, EOS, -1, E->h_emit, c.st);

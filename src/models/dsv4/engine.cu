@@ -58,6 +58,8 @@
 #include "engram_cache.h"             // Wave 1: EgScaleRam (5.72 GiB) + lock-free 2-way EgRowCache
 #include "xray_dsv4.h"                // X-Ray telemetry + adaptive Huber RLS DSpark optimizer
 #include "sample.h"  // release prep [dsv4-rel-sample]
+#include "../../common/perf_tuner/hw_probe_cuda.cuh" // Perf-Tuner L1: Hardware Profile (shared)
+#include "dsv4_wisdom.h"              // Perf-Tuner L2: Model Wisdom (MW_DSV4.1_1214)
 #include "format_gguf_iq.h"
 #include "load_gguf.h"
 #include "format_gguf_xfmt.h"   // [d14-200-ud-types] gg_layer_fmt
@@ -101,6 +103,7 @@ static void logf_(const char* fmt, ...) {
 #include "step_launch.cuh"
 #include "xray_dsv4_gpu.cuh"
 #include "load_util.cuh"
+#include "dsv4_wisdom_tune.cuh"
 #include "step_vision.cuh"
 #include "load.cuh"
 #include "tier.cuh"

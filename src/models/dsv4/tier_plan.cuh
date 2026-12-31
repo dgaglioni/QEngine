@@ -20,8 +20,13 @@ static const bool E_pfcov = getenv("DSV4_PFCOV") != nullptr;   // [dsv4-dec1-pfm
 // host prefetch, so the model output is unchanged
 // [dsv4-dec1-plate] Wave 4D: default ON (200/200 bit-exact, -0.7 to -2.1 ms/pass route_ms; DSV4_PREDLATE=0 off)
 static const bool g_plate = seedtier::env_switch(getenv("DSV4_PREDLATE"), true);
+static bool early_mr_on() {
+    if (const char* e = getenv("DSV4_EARLYMR"); e && *e) return seedtier::env_switch(e, true);
+    if (active_wisdom().active) return active_wisdom().p.early_mr;
+    return g_early_mr;
+}
 static bool early_on(const Engine* E, int l, int R) {
-    return E->o.pf_early > 0 && (R == 1 || (g_early_mr && R <= PRED_ROWS)) && pred_on(E, 1) && l > 0 && l < NL && E->L[l].card == E->L[l - 1].card;
+    return E->o.pf_early > 0 && (R == 1 || (early_mr_on() && R <= PRED_ROWS)) && pred_on(E, 1) && l > 0 && l < NL && E->L[l].card == E->L[l - 1].card;
 }
 // predicted cold experts of a pass, most rows first (an expert several rows share is read once and used by all)
 static int pred_pick(Engine* E, Layer& W, int l, int R, CpuJob* xs, std::vector<int>& pref,
@@ -132,12 +137,26 @@ static const bool E_hsum_off = getenv("DSV4_NOHSUM") != nullptr;   // [dsv4-pf9-
 // end). Order-only: the owner adds (S_a + S_b) once instead of S_a, then S_b. DSV4_NOHSRED=1 off; DSV4_HSRED_NCH chunks
 // per half (8)
 static const bool E_hsred_off = getenv("DSV4_NOHSRED") != nullptr;
-static const int E_hsred_nch = std::clamp(getenv("DSV4_HSRED_NCH") ? atoi(getenv("DSV4_HSRED_NCH")) : 8, 1, 64);
-// P2-3.3: Zero-extra-VRAM double-buffered pipelined SM-posted FP32 peer-write hsred (1.30-1.34x faster than peer-read
-// on 4x RTX 3090 P2P, bit-exact FP32 diff 6e-8; DSV4_HSRED_PUSH=0 falls back to legacy peer-read).
-static const bool E_hsred_push = seedtier::env_switch(getenv("DSV4_HSRED_PUSH"), true);
-static const double E_hsum_tail = std::clamp(getenv("DSV4_HSUM_TAIL") ? atof(getenv("DSV4_HSUM_TAIL")) : 0.12, 0.0, 0.9);
-static const int E_hsum_tmaxn = getenv("DSV4_HSUM_TMAXN") ? atoi(getenv("DSV4_HSUM_TMAXN")) : 4096;
+static inline int hsred_nch_val() {
+    if (const char* e = getenv("DSV4_HSRED_NCH"); e && *e) return std::clamp(atoi(e), 1, 64);
+    if (active_wisdom().active) return std::clamp(active_wisdom().p.hsred_nch, 1, 64);
+    return 8;
+}
+static inline bool hsred_push_on() {
+    if (const char* e = getenv("DSV4_HSRED_PUSH"); e && *e) return seedtier::env_switch(e, true);
+    if (active_wisdom().active) return active_wisdom().p.hsred_push;
+    return true;
+}
+static inline double hsum_tail_val() {
+    if (const char* e = getenv("DSV4_HSUM_TAIL"); e && *e) return std::clamp(atof(e), 0.0, 0.9);
+    if (active_wisdom().active) return std::clamp(active_wisdom().p.hsum_tail, 0.0, 0.9);
+    return 0.12;
+}
+static inline int hsum_tmaxn_val() {
+    if (const char* e = getenv("DSV4_HSUM_TMAXN"); e && *e) return atoi(e);
+    if (active_wisdom().active) return active_wisdom().p.hsum_tmaxn;
+    return 4096;
+}
 static const bool E_lb_off = getenv("DSV4_NOLB") != nullptr;   // [dsv4-pf-lb] off: host experts balanced by bytes (R11)
 static const cpu_set_t g_init_aff = [] {   // review pf M2: the allowed CPUs at load time (before the lane pins threads)
     cpu_set_t a;
@@ -171,18 +190,23 @@ static void pf_helper_pin(const Engine* E, int i) {
     }
 }
 struct IlvModel {
-    static constexpr double LBW = 25.0e6;   // link bytes per ms (25 GB/s measured while busy)
-    static constexpr double DQ = 0.115;     // ms from an expert's start to its stage buffer free (coalesced deq: 38.5us x 3)
-    static double comp(int m) { return 0.22 + 0.00065 * m; }   // ms per expert (Wave 6 coalesced deq + cuBLAS: 230us@64, 384us@256)
-    // review pf2 M1: a fused expert holds its stage buffer until k_fx2 ends (stage free = its whole compute)
-    static double comp_fx(int m) { return 0.04 + 0.0024 * m; }
+    static double lbw() { return active_wisdom().active ? active_wisdom().p.ilv_lbw_bpms : 25.0e6; }
+    static double dq_ms() { return active_wisdom().active ? active_wisdom().p.ilv_dq_ms : 0.115; }
+    static double comp(int m) {
+        if (active_wisdom().active) return active_wisdom().p.ilv_comp_a_ms + active_wisdom().p.ilv_comp_b_ms * (double)m;
+        return 0.22 + 0.00065 * m;
+    }
+    static double comp_fx(int m) {
+        if (active_wisdom().active) return active_wisdom().p.ilv_fx_a_ms + active_wisdom().p.ilv_fx_b_ms * (double)m;
+        return 0.04 + 0.0024 * m;
+    }
     static bool fx(int m, XFmt f) {
         if (E_fx_off) return false;
-        if (f == XF_FP4) return m <= E_fx_fp4_max;
+        if (f == XF_FP4) return m <= fx_fp4_max_frag_val();
         return m <= E_fx_max && fx_ok(f);
     }
     static double cost(int m, XFmt f) { return fx(m, f) ? comp_fx(m) : comp(m); }
-    static double dq(int m, XFmt f) { return fx(m, f) ? comp_fx(m) : DQ; }
+    static double dq(int m, XFmt f) { return fx(m, f) ? comp_fx(m) : dq_ms(); }
 };
 // rows[i] = the item's rows, fm[i] = its expert format (cost model only)
 static std::vector<int> ilv_plan(const std::vector<char>& sg, const std::vector<size_t>& bytes, const std::vector<int>& rows,
@@ -190,8 +214,9 @@ static std::vector<int> ilv_plan(const std::vector<char>& sg, const std::vector<
     std::vector<int> S, R, out;
     for (int i = 0; i < (int)sg.size(); i++) (sg[i] ? S : R).push_back(i);
     std::vector<double> ready(S.size(), 0.0);
+    const double lbw_v = IlvModel::lbw();
     double lf = 0;
-    for (size_t j = 0; j < std::min<size_t>(NST, S.size()); j++) { lf += bytes[S[j]] / IlvModel::LBW; ready[j] = lf; }
+    for (size_t j = 0; j < std::min<size_t>(NST, S.size()); j++) { lf += bytes[S[j]] / lbw_v; ready[j] = lf; }
     double g = g0;
     size_t js = 0, jr = 0;
     while (js < S.size() || jr < R.size()) {
@@ -200,7 +225,7 @@ static std::vector<int> ilv_plan(const std::vector<char>& sg, const std::vector<
             const double cs = std::max(g, ready[js]);
             g = cs + IlvModel::cost(rows[i], fm[i]);
             if (js + NST < S.size()) {
-                lf = std::max(lf, cs + IlvModel::dq(rows[i], fm[i])) + bytes[S[js + NST]] / IlvModel::LBW;
+                lf = std::max(lf, cs + IlvModel::dq(rows[i], fm[i])) + bytes[S[js + NST]] / lbw_v;
                 ready[js + NST] = lf;
             }
             js++;
@@ -227,17 +252,28 @@ __global__ void k_pert_scale(float* x, size_t n, float f) {   // [dsv4-pf2] DSV4
 // (default 64); DSV4_PFX_NMAX: chunks of more rows run without it unless the borrowed arena exists (default 6144);
 // DSV4_PFXLOG=1: hits per layer
 static const bool E_pfx_off = getenv("DSV4_NOPFX") != nullptr;
-static const int E_pfx_max = std::clamp(getenv("DSV4_PFX_MAX") ? atoi(getenv("DSV4_PFX_MAX")) : 64, 0, 512);
-// [dsv4-pf12-pfxmin]: default 32 (was 9; 2.5K sweep 9 / 16 / 24 / 32 / 48: 2nd 1.615 / 1.603 / 1.572 / 1.554 / 1.594 s)
-static const int E_pfx_min = getenv("DSV4_PFX_MIN") ? atoi(getenv("DSV4_PFX_MIN")) : 32;
-static const int E_pfx_nmax = getenv("DSV4_PFX_NMAX") ? atoi(getenv("DSV4_PFX_NMAX")) : 6144;
+static inline int pfx_max_val() {
+    if (const char* e = getenv("DSV4_PFX_MAX"); e && *e) return std::clamp(atoi(e), 0, 512);
+    if (active_wisdom().active) return std::clamp(active_wisdom().p.pfx_max, 0, 512);
+    return 64;
+}
+static inline int pfx_min_val() {
+    if (const char* e = getenv("DSV4_PFX_MIN"); e && *e) return atoi(e);
+    if (active_wisdom().active) return active_wisdom().p.pfx_min;
+    return 32;
+}
+static inline int pfx_nmax_val() {
+    if (const char* e = getenv("DSV4_PFX_NMAX"); e && *e) return atoi(e);
+    if (active_wisdom().active) return active_wisdom().p.pfx_nmax;
+    return 6144;
+}
 static const bool E_pfx_log = getenv("DSV4_PFXLOG") != nullptr;
 __global__ void k_pfx_count(const int* ids, int m, int* cnt) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t < m) atomicAdd(cnt + ids[t], 1);
 }
 static bool pfx_on(const Engine* E, int n) {   // [dsv4-pf12-pfxb]: above PFX_NMAX only with the borrowed arena (100% H2D DMA: works on both P2P & non-P2P!)
-    return !E_pfx_off && E_pfx_max > 0 && n > MAXR && (n <= E_pfx_nmax || E->cards[0].pfa) && E->o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) &&   // [dsv4-pd2]
+    return !E_pfx_off && pfx_max_val() > 0 && n > MAXR && (n <= pfx_nmax_val() || E->cards[0].pfa) && E->o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) &&   // [dsv4-pd2]
            !E_lb_off && E->cards[0].big && !getenv("DSV4_PDCHK");
 }
 static uint8_t* pfx_slot(Card& k, size_t xb, int j) {   // [dsv4-pf12-pfxb]: slots past pf_np in the borrowed arena
@@ -297,11 +333,11 @@ static int pfx_slots(Engine* E, int l, int n) {
     for (int k = 0; k < (int)E->cards.size(); k++) {
         Card& kc = E->cards[k];
         const size_t b = pfx_bound(E, k, l, n);
-        kc.pf_np = kc.phase_bytes > b ? (int)std::min<size_t>(E_pfx_max, (kc.phase_bytes - b) / E->pfx_xb) : 0;
+        kc.pf_np = kc.phase_bytes > b ? (int)std::min<size_t>(pfx_max_val(), (kc.phase_bytes - b) / E->pfx_xb) : 0;
         kc.pf_ns = kc.pf_np + (kc.pfa ? (int)(kc.pfa_bytes / E->pfx_xb) : 0);
         if ((int)kc.pf_rdy.size() < kc.pf_ns) {
             DevGuard dg(kc.dev);
-            while ((int)kc.pf_rdy.size() < std::max(E_pfx_max, kc.pf_ns)) {
+            while ((int)kc.pf_rdy.size() < std::max(pfx_max_val(), kc.pf_ns)) {
                 cudaEvent_t a, f;
                 DCK(cudaEventCreateWithFlags(&a, cudaEventDisableTiming));
                 DCK(cudaEventCreateWithFlags(&f, cudaEventDisableTiming));
@@ -331,7 +367,7 @@ static void pfx_schedule(Engine* E, int l, int n) {
     const int* pc = E->h_pfcnt;
     std::vector<int> cand;
     for (int e = 0; e < NE; e++)   // (review pf3 M1: a host copy larger than the slot, e.g. a later FP4 swap copy, is skipped)
-        if (pc[e] >= E_pfx_min && W.h_slot[e] < 0 && W.h_dslot[e] < 0 && (W.bor.empty() || !W.bor[e]) && W.hx[e] &&
+        if (pc[e] >= pfx_min_val() && W.h_slot[e] < 0 && W.h_dslot[e] < 0 && (W.bor.empty() || !W.bor[e]) && W.hx[e] &&
             W.hfmt[e] >= 0 && expert_bytes((XFmt)W.hfmt[e]) <= xb)
             cand.push_back(e);
     std::sort(cand.begin(), cand.end(), [&](int a, int b) { return pc[a] != pc[b] ? pc[a] > pc[b] : a < b; });
@@ -351,8 +387,8 @@ static void pfx_schedule(Engine* E, int l, int n) {
     // Wave 3: assign prefetched experts to helper cards first (owner last), weighted by each card's live
     // calibrated PCIe H2D link speed (min projected link-finish time) without dropping prefetch slots.
     std::vector<int> used(NC, 0), seq;
-    std::vector<double> lk_ms(NC, 0.0), bw_k(NC, IlvModel::LBW);
-    for (int k = 0; k < NC; k++) bw_k[k] = card_link_bpms(E, k, IlvModel::LBW);
+    std::vector<double> lk_ms(NC, 0.0), bw_k(NC, IlvModel::lbw());
+    for (int k = 0; k < NC; k++) bw_k[k] = card_link_bpms(E, k, IlvModel::lbw());
     for (int k = 1; k < NC; k++) seq.push_back((W.card + k) % NC);
     seq.push_back(W.card);
     size_t h2d_b[MAXCARDS] = {};

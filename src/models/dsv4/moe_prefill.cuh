@@ -50,17 +50,16 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     uint8_t* opk = (xqh || hxq_pk) ? xb_tail(c) : nullptr;
     // pushed early from the owner (beside the shared expert) for chunks of >= DSV4_XQH_PUSH_MIN rows (default 4096; 10K
     // 5.895 pulled -> 5.785 s pushed), pulled by the helpers after c.ev below (2.5K: 1.711 pulled vs 1.730 pushed)
-    static const int xqh_pmin = getenv("DSV4_XQH_PUSH_MIN") ? atoi(getenv("DSV4_XQH_PUSH_MIN")) : 4096;
+    const int xqh_pmin = getenv("DSV4_XQH_PUSH_MIN") ? atoi(getenv("DSV4_XQH_PUSH_MIN"))
+                                                     : (active_wisdom().active ? active_wisdom().p.xqh_push_min : 4096);
     const bool xq_pull = E_xqh_pull || n < xqh_pmin;
     if (xqh || hxq_pk)
         k_q_fp8_pk<<<cdiv((size_t)n * D, 256), 256, 0, st>>>(c.x, D, n, D, xq, D, opk, (int8_t*)(opk + (size_t)n * D));
     else
         q_fp8(st, c.x, D, n, D, nullptr, 0, xq, D);
-    // (a chunk of < DSV4_CPUPF_MINN rows, default 512, keeps every expert on the GPUs: an 18-token prompt ran +23 ms with
-    // the CPU path, each expert being one worker's ~2-3 ms)
-    // Native FP4 uses the fast 130 GB/s multi-row AVX2 CPU lane from 128 rows up; GGUF keeps 512 default
     static const int cpu_minn_env = getenv("DSV4_CPUPF_MINN") ? atoi(getenv("DSV4_CPUPF_MINN")) : -1;
-    const int cpu_minn = cpu_minn_env >= 0 ? cpu_minn_env : (E->ckpt_native ? 128 : 512);
+    const int cpu_minn = cpu_minn_env >= 0 ? cpu_minn_env
+                       : (active_wisdom().active ? active_wisdom().p.cpu_minn : (E->ckpt_native ? 128 : 512));
     const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && n <= E->o.chunk && n >= cpu_minn &&
                        !getenv("DSV4_PDCHK");   // [dsv4-pf2-cpu]
     if (cpu_l || xqh || hxq_host) {   // xq to the host beside the shared expert (its own stream: st does not wait for the D2H)
@@ -279,14 +278,12 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             int b = 0;
             double fb = 1e30;
             for (int k = 0; k < NC; k++) {
-                const double tl = xb_e / card_link_bpms(E, k, IlvModel::LBW);
+                const double tl = xb_e / card_link_bpms(E, k, IlvModel::lbw());
                 const double f = std::max(lk[k] + tl, cp[k] + tc);
                 if (f < fb - 1e-9) { fb = f; b = k; }
             }
             if (cpu_l && m <= pf_cmax && W.hx[e] && PfCpu::fmt_ok(W.hfmt[e])) {
-                // per worker: the aggregate rate / threads (closed-loop calibrated via DSV4_PF_ADAPT=1)
-                // m > 8 runs in two 8-row chunks (2x weight reads -> 0.36 efficiency), only offloaded when CPU still beats PCIe!
-                const double m_eff = (m <= 2 ? 1.0 : m <= 4 ? 0.88 : m <= 8 ? 0.66 : 0.36);
+                const double m_eff = cpu_pf_m_eff(m);
                 const double tcpu = xb_e * (double)cpl.size() / (pf_cbw * 1e6 * m_eff);
                 auto it = std::min_element(cpl.begin(), cpl.end());
                 if (*it + tcpu < fb - 1e-9) {
@@ -296,7 +293,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 }
             }
             asg[oi] = b;
-            lk[b] += xb_e / card_link_bpms(E, b, IlvModel::LBW);
+            lk[b] += xb_e / card_link_bpms(E, b, IlvModel::lbw());
             cp[b] += tc;
         }
         gpu_plan_ms = 0.0;
@@ -332,12 +329,12 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             int b = 0;
             double fb = 1e30;
             for (int k = 0; k < NC; k++) {
-                const double tl = xb_e / card_link_bpms(E, k, IlvModel::LBW);
+                const double tl = xb_e / card_link_bpms(E, k, IlvModel::lbw());
                 const double f = std::max(lk[k] + tl, cp[k] + tc);
                 if (f < fb - 1e-9) { fb = f; b = k; }
             }
             asg[oi] = b;
-            lk[b] += xb_e / card_link_bpms(E, b, IlvModel::LBW);
+            lk[b] += xb_e / card_link_bpms(E, b, IlvModel::lbw());
             cp[b] += tc;
         }
         if (E_pfx_log) {
@@ -379,8 +376,8 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             why[e] = 4;   // staged, not (yet) chosen
         }
         const std::vector<float> sc = st_scores(E, W);
-        const int st_min = getenv("DSV4_SEEDTIER_MIN") ? g_st_min : (E->dyn_fp4 ? 2 : g_st_min);
-        const int st_max = getenv("DSV4_SEEDTIER_MAX") ? g_st_max : (E->dyn_fp4 ? 12 : g_st_max);
+        const int st_min = getenv("DSV4_SEEDTIER_MIN") ? g_st_min : (E->dyn_fp4 ? (active_wisdom().active ? active_wisdom().p.st_min : 2) : g_st_min);
+        const int st_max = getenv("DSV4_SEEDTIER_MAX") ? g_st_max : (E->dyn_fp4 ? (active_wisdom().active ? active_wisdom().p.st_max : 12) : g_st_max);
         tpairs = seedtier::plan(NE, sth, sc.data(), cand.data(), scard.data(), st_slots(E, W, cnt.data()),
                                 E->dyn_fp4 || E->hostx || g_st_local, st_min, st_max);
         for (const auto& p : tpairs) {
@@ -464,7 +461,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             size_t trows = 0;
             for (size_t oi = 0; oi < order.size(); oi++)
                 if (asg[oi] == k) trows += (size_t)cnt[order[oi]];
-            const size_t rbmax = (E->hostx || n >= E_hsum_tmaxn) ? 0 : (size_t)(E_hsum_tail * (double)trows);
+            const size_t rbmax = (E->hostx || n >= hsum_tmaxn_val()) ? 0 : (size_t)(hsum_tail_val() * (double)trows);
             const size_t fixed_hs = fixed + ((size_t)n + mmax + rbmax) * D * 4;
             if (hsum && trows - rbmax >= (size_t)n && avail >= fixed_hs) {
                 hsk[k] = 1;
@@ -648,7 +645,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 MatView mv[3];
                 expert_views(f, wb, mv);
                 const bool is_frag = E->fp4_mma && remote(e);
-                const int fx_fp4_lim = is_frag ? E_fx_fp4_max : std::min(E_fx_fp4_max, 48);
+                const int fx_fp4_lim = is_frag ? fx_fp4_max_frag_val() : fx_fp4_max_canon_val();
                 constexpr size_t MX_MB = (size_t)INTER * (D / 2 + D / 32);
                 if (f == XF_FP4 && !E_fx_off && m <= fx_fp4_lim) {   // Wave 6: fused MXFP4 prefill MMA (exact hardware crossover!)
                     float* Yo = rY + (size_t)yoff[oi] * D;
@@ -963,7 +960,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             Card* H2[2] = {&E->cards[hk[0]], &E->cards[hk[1]]};
             float* S2[2];
             for (int i = 0; i < 2; i++) S2[i] = (float*)((bf16*)H2[i]->phase + (size_t)n * D) + (size_t)mmax_k[hk[i]] * D;
-            const int hr = n / 2, nch = std::min(E_hsred_nch, std::max(1, hr));
+            const int hr = n / 2, nch = std::min(hsred_nch_val(), std::max(1, hr));
             auto rr = [&](int half, int ci, int& r0, int& r1) {   // rows of chunk ci of half 0 [0, hr) / 1 [hr, n)
                 const int a = half ? hr : 0, b = half ? n : hr;
                 r0 = a + (int)((long)(b - a) * ci / nch);
@@ -1021,7 +1018,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             // P2-3.3: Zero-extra-VRAM double-buffered pipelined SM-posted FP32 peer-write tree combine
             // Eligible when all owner & helper MoE ops are done (tail_free && n >= E_hsum_tmaxn -> rbmax == 0 ->
             // (float*)phase [0..n*D*2) is 100% free non-VMM cudaMalloc scratch on all 4 cards).
-            if (E_hsred_push && tail_free && n >= E_hsum_tmaxn && n >= 72 && phase_fit) {
+            if (hsred_push_on() && tail_free && n >= hsum_tmaxn_val() && n >= 72 && phase_fit) {
                 auto ensure_ev = [](Card& kc) {
                     DevGuard dg(kc.dev);
                     while ((int)kc.ev_hr.size() < 64) {
@@ -1109,7 +1106,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
                 if (pf) pf_rec(E, pfo, 0, st, l, PK_XSC, pf_res ? PK_MHOST : PK_MRES, 0, -9);
                 return;
             }
-            const int th_len = n / 3, nch = std::min(E_hsred_nch, std::max(1, th_len));
+            const int th_len = n / 3, nch = std::min(hsred_nch_val(), std::max(1, th_len));
             auto rr3 = [&](int part, int ci, int& r0, int& r1) {
                 const int a = (int)((long)n * part / 3), b = (int)((long)n * (part + 1) / 3);
                 r0 = a + (int)((long)(b - a) * ci / nch);
@@ -1238,7 +1235,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
         bf16* dsts[3] = {c.w13, c.w13 + (size_t)INTER * D, c.w2};
         const bool is_frag = E->fp4_mma && ((ci < 0 && pfj[oi] < 0 && W.h_slot[e] >= 0) || (ci >= 0 && remote(e)));
-        const int fx_fp4_lim = is_frag ? E_fx_fp4_max : std::min(E_fx_fp4_max, 48);
+        const int fx_fp4_lim = is_frag ? fx_fp4_max_frag_val() : fx_fp4_max_canon_val();
         constexpr size_t MX_MB = (size_t)INTER * (D / 2 + D / 32);
         const bool fx_fp4 = (f == XF_FP4 && !E_fx_off && m <= fx_fp4_lim);
         const bool fx = !fx_fp4 && !E_fx_off && m <= E_fx_max && fx_ok(f) && !r4;   // [dsv4-pf2-fx] (R4s: dequant + GEMM)
@@ -1446,7 +1443,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         double eff_by = 0.0;
         for (const auto& J : cjobs) {
             const size_t eb = expert_bytes((XFmt)J.fmt);
-            const double m_eff = (J.m <= 2 ? 1.0 : J.m <= 4 ? 0.88 : J.m <= 8 ? 0.66 : 0.36);
+            const double m_eff = cpu_pf_m_eff(J.m);
             rows += J.m;
             by += eb;
             eff_by += (double)eb / m_eff;

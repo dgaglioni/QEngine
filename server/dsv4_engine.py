@@ -397,6 +397,16 @@ def engine_args(a):
         args += f" --cpu-threads {int(a.cpu_threads)}"
     if getattr(a, "engram_ram", None) is not None:
         args += f" --engram-ram {1 if int(a.engram_ram) else 0}"
+    if getattr(a, "recalibrate", False):
+        args += " --recalibrate"
+    elif getattr(a, "recalibrate_hw", False):
+        args += " --recalibrate-hw"
+    elif getattr(a, "recalibrate_model", False):
+        args += " --recalibrate-model"
+    if getattr(a, "no_perf_tuner", False):
+        args += " --no-perf-tuner"
+    if getattr(a, "perf_cache_dir", ""):
+        args += f" --perf-cache-dir {a.perf_cache_dir}"
     disk_dir = getattr(a, "disk_cache", "") or ""
     if disk_dir:
         args += f" --disk-cache {disk_dir} --disk-cache-gb {float(getattr(a, 'disk_cache_gb', 200.0))}"

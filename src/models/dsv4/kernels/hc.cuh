@@ -832,6 +832,10 @@ __global__ void __launch_bounds__(256) k_hc_fused_r6(float* h, const float* out,
     if (lane < 16) comb_o[(size_t)i * 16 + jj] = c;
 }
 
+inline int& hc_r6_sp_cap_ref() {
+    static int sp = 4; // Perf-Tuner L2 tunable cap: 4 (SP=4), 2 (SP=2), or 0 (fallback to r4)
+    return sp;
+}
 // Multi-rig occupancy-checked launcher: guarantees 100% co-residency for the grid & 4-block row barriers on any GPU!
 template <bool POST>
 inline void hc_fused_r6_launch(float* h, const float* out, const float* post_in, const float* comb_in,
@@ -853,12 +857,13 @@ inline void hc_fused_r6_launch(float* h, const float* out, const float* post_in,
         co_sp2[di] = sms * b2 > 0 ? sms * b2 : 1;
         co_r4[di]  = sms * br > 0 ? sms * br : 1;
     }
+    const int sp_cap = hc_r6_sp_cap_ref();
     const int g4 = (NMIX + 1) * 4 + 4 * n;
     const int g2 = (NMIX + 1) * 2 + 4 * n;
-    if (allow_r6 && g4 <= co_sp4[di]) {
+    if (allow_r6 && sp_cap >= 4 && g4 <= co_sp4[di]) {
         k_hc_fused_r6<POST, 4><<<g4, 256, 0, st>>>(h, out, post_in, comb_in, fn, scale, base, mix, ssq,
                                                     pre_o, post_o, comb_o, pre_x, w, x, bar, n, xq);
-    } else if (allow_r6 && g2 <= co_sp2[di]) {
+    } else if (allow_r6 && sp_cap >= 2 && g2 <= co_sp2[di]) {
         k_hc_fused_r6<POST, 2><<<g2, 256, 0, st>>>(h, out, post_in, comb_in, fn, scale, base, mix, ssq,
                                                     pre_o, post_o, comb_o, pre_x, w, x, bar, n, xq);
     } else if ((int)hcfr4_grid(n) <= co_r4[di]) {

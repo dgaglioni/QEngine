@@ -109,9 +109,9 @@ int main(int argc, char** argv) {
         else if (a == "--dump") o.dump = nx();
         else if (a == "--placement") o.placement_out = nx();
         else if (a == "--placement-in") o.placement_in = nx();
-        else if (a == "--chunk") o.chunk = atoi(nx().c_str());
+        else if (a == "--chunk") { o.chunk = atoi(nx().c_str()); o.chunk_set = true; }
         else if (a == "--ctx") o.maxctx = atoi(nx().c_str());
-        else if (a == "--cpu-threads") o.cpu_threads = atoi(nx().c_str());
+        else if (a == "--cpu-threads") { o.cpu_threads = atoi(nx().c_str()); o.cpu_threads_set = (o.cpu_threads > 0); }
         else if (a == "--reserve-gb") o.reserve_gb = atof(nx().c_str());
         else if (a == "--dyn") o.dyn = atoi(nx().c_str());
         else if (a == "--asplit") o.asplit = atoi(nx().c_str());
@@ -124,10 +124,10 @@ int main(int argc, char** argv) {
         else if (a == "--dyn-window") o.dyn_window = atoi(nx().c_str());   // < 0: no admissions (checks)
         else if (a == "--hsplit") o.hsplit = atoi(nx().c_str());
         else if (a == "--attn-tc") o.attn_tc = atoi(nx().c_str());
-        else if (a == "--prefetch") o.prefetch = atoi(nx().c_str());
-        else if (a == "--pf-early") o.pf_early = atoi(nx().c_str());
+        else if (a == "--prefetch") { o.prefetch = atoi(nx().c_str()); o.prefetch_set = true; }
+        else if (a == "--pf-early") { o.pf_early = atoi(nx().c_str()); o.pf_early_set = true; }
         else if (a == "--prefetch-mr") o.prefetch_mr = atoi(nx().c_str());
-        else if (a == "--small-prefill") o.small_prefill = atoi(nx().c_str());
+        else if (a == "--small-prefill") { o.small_prefill = atoi(nx().c_str()); o.small_prefill_set = true; }
         else if (a == "--out") out_file = nx();
         else if (a == "--dspark") o.dspark = atoi(nx().c_str());
         else if (a == "--dspark-n") o.dspark_n = atoi(nx().c_str());
@@ -141,6 +141,11 @@ int main(int argc, char** argv) {
         else if (a == "--pool-min") o.pool_min = atoi(nx().c_str());
         else if (a == "--host-budget-gib") o.host_budget_gib = atof(nx().c_str());
         else if (a == "--engram-ram") o.engram_ram = atoi(nx().c_str()) != 0 ? 1 : 0;
+        else if (a == "--recalibrate") { o.recalibrate_hw = true; o.recalibrate_model = true; }
+        else if (a == "--recalibrate-hw") o.recalibrate_hw = true;
+        else if (a == "--recalibrate-model") o.recalibrate_model = true;
+        else if (a == "--no-perf-tuner") o.perf_tuner_off = true;
+        else if (a == "--perf-cache-dir") o.perf_cache_dir = nx();
         else if (a == "--jobs") jobs_file = nx();
         else {
             fprintf(stderr, "unknown arg %s\n", a.c_str());

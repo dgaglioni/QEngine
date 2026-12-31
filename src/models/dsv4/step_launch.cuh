@@ -237,18 +237,23 @@ static inline void mhist_add(int m, XFmt f) {
 }
 // [dsv4-pf10-fxl]: default 448 (k_fxm above DSV4_FXLMIN rows; cuBLAS wins beyond ~450 rows), clamped to 0 .. 65536
 static int E_fx_max = std::clamp(getenv("DSV4_FXMAX") ? atoi(getenv("DSV4_FXMAX")) : (getenv("DSV4_NOFXL") ? 128 : 448), 0, 65536);
-static const int E_fx_fp4_max = std::clamp(getenv("DSV4_FX_FP4_MAX") ? atoi(getenv("DSV4_FX_FP4_MAX")) : 80, 0, 512);
-// [dsv4-pf2-cpu]: prefill host experts of <= DSV4_CPUPF_MAX rows (Wave 3: default 12 for native MXFP4, 8 for GGUF, 0 = off)
-// run on the CPU (exact bf16 weights, fp32 dot: order-only change), placed by the [dsv4-pf-lb] time model with the CPU
-// as an extra "card" of closed-loop calibrated wall-clock GB/s; DSV4_NOCPUPF=1 off
+static inline int fx_fp4_max_frag_val() {
+    if (const char* e = getenv("DSV4_FX_FP4_MAX"); e && *e) return std::clamp(atoi(e), 0, 512);
+    if (active_wisdom().active) return std::clamp(active_wisdom().p.fx_fp4_max_frag, 0, 512);
+    return 80;
+}
+static inline int fx_fp4_max_canon_val() {
+    if (const char* e = getenv("DSV4_FX_FP4_MAX"); e && *e) return std::min(std::clamp(atoi(e), 0, 512), 48);
+    if (active_wisdom().active) return std::clamp(active_wisdom().p.fx_fp4_max_canon, 0, 512);
+    return 48;
+}
 static const int E_cpu_max = getenv("DSV4_NOCPUPF") ? 0 : std::clamp(getenv("DSV4_CPUPF_MAX") ? atoi(getenv("DSV4_CPUPF_MAX")) : 8, 0, 16);
 static const double E_cpu_bw = std::clamp(getenv("DSV4_CPUPF_BW") ? atof(getenv("DSV4_CPUPF_BW")) : 70.0, 1.0, 1000.0);   // (review cpu L5)
 static const bool E_pf_adapt = seedtier::env_switch(getenv("DSV4_PF_ADAPT"), true);
 static double cpu_pf_bw(const Engine* E) {
     if (getenv("DSV4_CPUPF_BW")) return E_cpu_bw;
+    if (active_wisdom().active && active_wisdom().p.cpu_pf_bw_gbs > 10.0) return active_wisdom().p.cpu_pf_bw_gbs;
     if (E && E->dram_bw_gb_s > 10.0) {
-        // Empirical scaling from unloaded multi-thread DRAM probe (~105-110 GB/s on 8ch DDR4 EPYC)
-        // to overlapped AVX2 PfCpu sharing DDR with 4-GPU H2D PCIe DMA (~95% native MXFP4, ~65% GGUF).
         return std::clamp(E->dram_bw_gb_s * (E->ckpt_native ? 0.95 : 0.65), 35.0, 250.0);
     }
     return (E && E->ckpt_native) ? 100.0 : E_cpu_bw;
@@ -261,8 +266,16 @@ static double cpu_pf_bw_live(const Engine* E) {
 static int cpu_pf_max_rows(const Engine* E) {
     if (getenv("DSV4_NOCPUPF")) return 0;
     if (getenv("DSV4_CPUPF_MAX")) return E_cpu_max;
+    if (active_wisdom().active) return std::clamp(active_wisdom().p.cpu_pf_max_rows, 0, 16);
     (void)E;
     return E_cpu_max;
+}
+static inline double cpu_pf_m_eff(int m) {
+    const double* me = active_wisdom().active ? active_wisdom().p.m_eff : nullptr;
+    if (m <= 2) return me ? me[0] : 1.0;
+    if (m <= 4) return me ? me[1] : 0.88;
+    if (m <= 8) return me ? me[2] : 0.66;
+    return me ? me[3] : 0.36;
 }
 static void pcie_live_poll(Engine* E) {
     if (!E) return;
@@ -285,10 +298,8 @@ static void pcie_live_poll(Engine* E) {
     }
 }
 static double card_link_bpms(const Engine* E, int k, double fallback_bpms) {
-    // Wave 3b: prefer live non-blocking prefill H2D PCIe BW calibration (exact multi-root-complex / contention
-    // speeds during actual prefill), falling back to DramLoadGuard * 1.25 when startup asymmetry >= 1.20x.
-    // Guarded by !E->pcie_bal_active to prevent Common Pitfall #3 double-stacking with biased slot placement.
-    static const double asym_min = getenv("DSV4_LINK_ASYM_MIN") ? std::max(1.05, atof(getenv("DSV4_LINK_ASYM_MIN"))) : 1.15;
+    const double asym_min = getenv("DSV4_LINK_ASYM_MIN") ? std::max(1.05, atof(getenv("DSV4_LINK_ASYM_MIN")))
+                          : (active_wisdom().active ? active_wisdom().p.link_asym_min : 1.15);
     if (E && !E->pcie_bal_active && k >= 0 && k < MAXCARDS) {
         bool all_live = !E->cards.empty();
         double mn = 1e9, mx = 0.0;
@@ -309,7 +320,7 @@ static double card_link_bpms(const Engine* E, int k, double fallback_bpms) {
     }
     return fallback_bpms;
 }
-static bool pfcpu_on(const Engine* E) { return E_cpu_max > 0 && (E->gg || E->ckpt_native) && E->o.cpu_threads >= 4; }
+static bool pfcpu_on(const Engine* E) { return cpu_pf_max_rows(E) > 0 && (E->gg || E->ckpt_native) && E->o.cpu_threads >= 4; }
 // Wave 2: lossless Ampere Tensor-Core FP8 dense GEMM for R=2..8 verify passes (DSV4_F8_MMA=0 disables)
 static bool E_f8_mma = !getenv("DSV4_F8_MMA") || atoi(getenv("DSV4_F8_MMA")) != 0;
 static std::atomic<long long> g_f8_mma_calls{0};

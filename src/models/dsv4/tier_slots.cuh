@@ -387,7 +387,7 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
         // Wave 4N: slow-EMA + dyn_margin=1.5f in zero-swap FP4 cuts H2D churn -58% (38 -> 15.8 GB/1K tok) for fastest
         // pass_ms, route_ms, lane_ms, and lane GB/s across both Narrative and Code (overridable via DSV4_DYN_MARGIN).
         const float mg = g_dyn_margin_ov >= 0.f ? g_dyn_margin_ov
-                       : (zswap_cap && !E->o.dyn_margin_set) ? 1.5f
+                       : (zswap_cap && !E->o.dyn_margin_set) ? (active_wisdom().active ? active_wisdom().p.dyn_margin : 1.5f)
                        : (E->swap || E->dyn_fp4 || (E->gg && E->o.dyn_margin_set)) ? E->o.dyn_margin : 0.f;
         if (v < 0 || (W.dyn_e[v] >= 0 && best + mg >= sc(e))) continue;
         if (W.dyn_e[v] >= 0 && !W.hx[W.dyn_e[v]] && E->gm && gh && homes) {   // [dsv4-rel-xswap]: GGUF pool swap

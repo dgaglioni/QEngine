@@ -725,16 +725,21 @@ inline void mxfp4_from_frag_launch(const uint8_t* src, uint8_t* dst, cudaStream_
     k_mxfp4_exp_from_frag<<<grid, 256, 0, st>>>(src, dst);
 }
 
+inline int& mxfp4_persist_mult_ref() {
+    static int mult = 4; // Perf-Tuner L2 tunable multiplier (default 4 CTAs/SM for __launch_bounds__(128, 4))
+    return mult;
+}
 inline int mxfp4_persist_blocks() {
-    static int pb_per_dev[8] = {};
+    static int sms_per_dev[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev >= 0 && dev < 8 && pb_per_dev[dev] > 0) return pb_per_dev[dev];
-    int sms = 80;
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    int b = sms * 4;  // exact 4 CTAs/SM for __launch_bounds__(128, 4) -> 100% resident wave, 0 empty-exit tail CTAs
-    if (dev >= 0 && dev < 8) pb_per_dev[dev] = b;
-    return b;
+    const int di = (dev >= 0 && dev < 64) ? dev : 0;
+    if (sms_per_dev[di] <= 0) {
+        int sms = 80;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 80;
+        sms_per_dev[di] = sms;
+    }
+    return sms_per_dev[di] * std::clamp(mxfp4_persist_mult_ref(), 2, 8);
 }
 
 inline void mxfp4_decode_w13(Mxfp4Plan* d_plan, const int* ids, const int* ls,

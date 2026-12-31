@@ -827,9 +827,16 @@
         E->hpred2 = (volatile int*)p;
         DCK(cudaHostGetDevicePointer((void**)&E->d_hpred2, p, 0));
         E->prev_ids.assign(NL * TOPK, -1);
-        const bool explicit_nt = (o.cpu_threads > 0) || (getenv("DSV4_CPU_THREADS") && atoi(getenv("DSV4_CPU_THREADS")) > 0);
+        const bool explicit_nt = o.cpu_threads_set || (getenv("DSV4_CPU_THREADS") && atoi(getenv("DSV4_CPU_THREADS")) > 0);
         E->cpu_map = build_cpu_core_map(o.cpu_threads, 1);
-        if (!(getenv("DSV4_NO_DRAM_SWEEP") && atoi(getenv("DSV4_NO_DRAM_SWEEP")) != 0)) {
+        if (active_wisdom().active && !getenv("DSV4_CPU_SPIN_US")) {
+            E->cpu_map.default_spin_us = E->cpu_map.tp_lane_shared ? 0 : active_wisdom().p.cpu_spin_us;
+        }
+        if (E->hw_profile.valid && E->hw_profile.cpu.dram_peak_gbs > 5.0) {
+            E->dram_bw_gb_s = E->hw_profile.cpu.dram_peak_gbs;
+            logf_("CPU DRAM BW (from L1 Hardware Profile): peak %.1f GB/s @ %dt (lane %zu threads)\n",
+                  E->dram_bw_gb_s, E->hw_profile.cpu.dram_optimal_threads, E->cpu_map.lane_cpus.size());
+        } else if (!(getenv("DSV4_NO_DRAM_SWEEP") && atoi(getenv("DSV4_NO_DRAM_SWEEP")) != 0)) {
             int best_nt = (int)E->cpu_map.lane_cpus.size();
             std::string sweep_rep;
             E->dram_bw_gb_s = probe_dram_bw_sweep(E->cpu_map, &best_nt, &sweep_rep);
@@ -943,8 +950,20 @@
     }
     // Portable CPU topology-aware lane start (dedicated workers, never pins caller/Python thread, scalar fallback if non-AVX2!)
     const char* l3_src = "probed";
-    const int l3_mb = detect_l3_mb(E->cpu_map, &l3_src);
+    int l3_mb = 0;
+    if (!getenv("DSV4_L3_MB") && E->hw_profile.valid && E->hw_profile.cpu.l3_effective_mib > 0) {
+        l3_mb = E->hw_profile.cpu.l3_effective_mib;
+        l3_src = E->hw_profile.loaded_from_cache ? "L1-cached" : "L1-probed";
+    } else {
+        l3_mb = detect_l3_mb(E->cpu_map, &l3_src);
+    }
     E->lane.start_mapped(E->cpu_map, l3_mb);
+    if (!getenv("DSV4_L3_MB") && active_wisdom().active && active_wisdom().p.l3_cap_mb > 0) {
+        E->lane.set_l3_cap_bytes((size_t)active_wisdom().p.l3_cap_mb << 20);
+    }
+    if (!getenv("DSV4_NOBARTOUCH") && active_wisdom().active) {
+        E->lane.set_bar_touch(active_wisdom().p.bar_touch);
+    }
     E->xray.l3_mb = l3_mb;
     E->xray.l3_src = l3_src;
     E->xray.l3_cap_bytes = E->lane.l3_cap_bytes();
@@ -959,10 +978,11 @@
     // [dsv4-pf2-cpu]: prefill CPU workers on lane CPUs (idle during prefill, futex-parked between runs)
     if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && o.chunk > MAXR) {
         std::vector<int> cpus = E->cpu_map.lane_cpus;
+        const int pf_cmax = std::max(1, cpu_pf_max_rows(E));
         if (cudaHostAlloc((void**)&E->h_cxq, (size_t)o.chunk * D * 2, cudaHostAllocPortable) == cudaSuccess &&
-            cudaHostAlloc((void**)&E->h_cy, (size_t)NE * E_cpu_max * D * 4, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+            cudaHostAlloc((void**)&E->h_cy, (size_t)NE * pf_cmax * D * 4, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
             E->pfcpu.start(cpus);
-            logf_("prefill CPU experts: <= %d rows on %d CPU threads (%.0f GB/s modelled)\n", E_cpu_max, (int)cpus.size(), cpu_pf_bw(E));
+            logf_("prefill CPU experts: <= %d rows on %d CPU threads (%.0f GB/s modelled)\n", pf_cmax, (int)cpus.size(), cpu_pf_bw(E));
         } else {
             cudaGetLastError();
             if (E->h_cxq) { cudaFreeHost(E->h_cxq); E->h_cxq = nullptr; }

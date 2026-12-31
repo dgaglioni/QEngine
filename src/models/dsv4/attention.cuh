@@ -105,7 +105,11 @@ static const bool E_idxc_off = getenv("DSV4_NOIDXC") != nullptr;
 static const bool E_idxpf_off = getenv("DSV4_NOIDXPF") != nullptr;
 // [dsv4-kvpack] the packed index rows are read by k_idx_pf / k_idx_score, not by the cuBLAS GEMM path: packed = fused
 static const bool E_idxpf_on = !E_idxpf_off || E_kvpk;
-static const int IDXSR_MINT = getenv("DSV4_IDXSR_MINT") ? std::max(0, atoi(getenv("DSV4_IDXSR_MINT"))) : 3072;
+static inline int idxsr_mint_val() {
+    if (const char* e = getenv("DSV4_IDXSR_MINT"); e && *e) return std::max(0, atoi(e));
+    if (active_wisdom().active && active_wisdom().p.idxsr_mint > 0) return active_wisdom().p.idxsr_mint;
+    return 3072;
+}
 // [dsv4-rel2-p1b] ldc_run > 0: the run writes a key tile of ldc_run columns (N's algorithm, Nrun <= ldc_run columns)
 static bool idxh_check(Card& c, int rows, int N, int K, int nref, int Nrun = 0, int ldc_run = 0) {
     if (Nrun <= 0) Nrun = N;
@@ -128,7 +132,8 @@ static inline int idx_pf_ksplit(int nb, int T) {
     if (ks_off) return 1;
     const int nq_blk = std::max(1, (nb + IPF_R - 1) / IPF_R);
     const int max_tiles = std::max(1, (T + IPF_TK - 1) / IPF_TK);
-    return std::max(1, std::min({(384 + nq_blk - 1) / nq_blk, std::max(1, max_tiles / 8), 64}));
+    const int target_ctas = active_wisdom().active ? std::clamp(active_wisdom().p.idx_ksplit_target_ctas, 192, 1024) : 384;
+    return std::max(1, std::min({(target_ctas + nq_blk - 1) / nq_blk, std::max(1, max_tiles / 8), 64}));
 }
 static const bool E_idxshard_off = getenv("DSV4_NOIDXSHARD") != nullptr;
 // returns false when the hoisted path can't run for this call (nothing enqueued)
@@ -383,7 +388,7 @@ static void indexer(Engine* E, Card& c, const Layer& W, int l, int s, int n, int
     float* wi = (float*)(qib + (size_t)QB * 4096);    // [QB][32]
     // [dsv4-ctx1-sr] / [dsv4-ctx1-cand] decode rows: fused score-reduce (no S) from IDXSR_MINT keys; layers past the
     // candidate source with more blocks than CAND_K score only their candidates directly from compact c.cand!
-    if (n <= MAXR && !E_idxsr_off && T >= IDXSR_MINT) {
+    if (n <= MAXR && !E_idxsr_off && T >= idxsr_mint_val()) {
         const bf16* iqrb = (qrb_on() && E->asplit && !W.dspark) ? c.qrb : nullptr;
         linq(c, W.i_wq_b, c.qr, QLR, n, qi, IH * IDIM, 0, iqrb);
         rope(c.st, qi, IH * IDIM, n, IH, IDIM, 1, s, 1, 0, p_pos);
@@ -927,13 +932,21 @@ static bool g_pfx_defer = false;
 static bool pfas_ok(Engine* E, const Layer& W, int n);
 static bool pfas_may(const Engine* E, int l, int n) { return pfas_ok((Engine*)E, E->L[l], n); }
 static void pfx_predict(Engine* E, Card& c, const Layer& W, int n);
-static const int E_pfas_min = getenv("DSV4_PFAS_MIN") ? std::max(MAXR + 1, atoi(getenv("DSV4_PFAS_MIN"))) : 512;
+static inline int pfas_min_val() {
+    if (const char* e = getenv("DSV4_PFAS_MIN"); e && *e) return std::max(MAXR + 1, atoi(e));
+    if (active_wisdom().active && active_wisdom().p.pfas_min > MAXR) return active_wisdom().p.pfas_min;
+    return 512;
+}
 constexpr size_t LT_WS = (size_t)4 << 20;
 static const bool E_tc5_off = getenv("DSV4_NOTC5") != nullptr;  // [dsv4-pf13-attnsrc] off: k_attn_tc3 (same values)
 static const bool E_x1b_off = getenv("DSV4_NOX1B") != nullptr;   // [dsv4-pf5-x1b] off: X1 in one piece before the shares
 // [dsv4-pf14-owb] owner-side wo_b from DSV4_PFWOB_MIN rows (DSV4_NOPFWOB=1 off: every card its wo_b rows + fp32 ao pulls)
 static const bool E_pfwob_off = getenv("DSV4_NOPFWOB") != nullptr;
-static const int E_pfwob_min = getenv("DSV4_PFWOB_MIN") ? atoi(getenv("DSV4_PFWOB_MIN")) : 2048;
+static inline int pfwob_min_val() {
+    if (const char* e = getenv("DSV4_PFWOB_MIN"); e && *e) return atoi(e);
+    if (active_wisdom().active && active_wisdom().p.pfwob_min > 0) return active_wisdom().p.pfwob_min;
+    return 2048;
+}
 // C[n][N] (ldc) = X . W^T with the algorithm for the reference shape (Nref rows; same n, K, ld's)
 // review pf4 M2: lt_algo() / lt_check() run in pfas_ok for every shape of the chunk (a failure turns the split off for it);
 // lt_gemm itself then only runs validated (algorithm, shape) pairs
@@ -1039,7 +1052,7 @@ static bool pfas_gemm(Card& k, const F8& Wsh, const bf16* wd, int grow0, int Nfu
 static bool pfas_ok(Engine* E, const Layer& W, int n) {
     // [dsv4-pd2] NC = 2 (DSV4_PD2=0: not): 2 cards' shares are 32 heads (4 groups); without tc5<32> they would fall
     // through the dispatch's tc5<24> and compute the wrong head range
-    if (E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
+    if (E_pfas_off || !E->asplit || E->hostx || W.dspark || n < pfas_min_val() || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
         E->cards.size() < (E_pd2 ? 2 : 3))   // (review pf4 M1: not in the no-P2P host-exchange mode)
         return false;
     const int NC = (int)E->cards.size();
@@ -1098,7 +1111,7 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
 // sub-range on the slice's algorithm gives the same values, tests/test_asplit_gemm.cu): validated once per (n, owner);
 // a failure keeps the per-card wo_b (the split stays on)
 static bool pfwob_ok(Engine* E, const Layer& W, int n) {
-    if (E_pfwob_off || E_x1b_off || n < E_pfwob_min) return false;   // (n <= 64 x 512: pfas_ok)
+    if (E_pfwob_off || E_x1b_off || n < pfwob_min_val()) return false;   // (n <= 64 x 512: pfas_ok)
     Card& c = E->cards[W.card];
     if (!c.stg_w[2] || !c.stg_s[2]) return false;
     for (size_t j = 0; j < E->cards.size(); j++)

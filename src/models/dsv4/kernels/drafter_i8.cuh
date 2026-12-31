@@ -535,14 +535,19 @@ __device__ __forceinline__ unsigned long long mk_key(float v, int id) {
 __device__ __forceinline__ int mk_tok(unsigned long long k) { return (int)(0xFFFFFFFFu - (uint32_t)(k & 0xFFFFFFFFu)); }
 // Wave 4O: Half-warp (16 lanes/row) int4 16-byte loads, 2 rows/warp = 16 rows/CTA, 4 shuffles instead of 5 (bit-exact!)
 // Auto-scales grid to sm_count * 6 across any NVIDIA GPU via markov8_grid(dev).
+inline int& markov8_grid_mult_ref() {
+    static int mult = 6; // Perf-Tuner L2 tunable multiplier (default 6 * sm_count)
+    return mult;
+}
 inline int markov8_grid(int dev) {
-    static int g_per_dev[64] = {};
+    static int sms_per_dev[64] = {};
     const int di = (dev >= 0 && dev < 64) ? dev : 0;
-    if (g_per_dev[di] > 0) return g_per_dev[di];
-    int sms = 82;
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 82;
-    g_per_dev[di] = sms * 6;
-    return g_per_dev[di];
+    if (sms_per_dev[di] <= 0) {
+        int sms = 82;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 82;
+        sms_per_dev[di] = sms;
+    }
+    return sms_per_dev[di] * std::clamp(markov8_grid_mult_ref(), 2, 10);
 }
 // tok = i == 0 ? dtok[0] : the argmax of row i - 1 (key[i - 1]); dtok[i] = tok; embf[i] = emb[tok] (fp32)
 __global__ void __launch_bounds__(256) k_markov8(const int8_t* __restrict__ Wq, const float* __restrict__ Ws,

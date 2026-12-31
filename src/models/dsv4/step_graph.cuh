@@ -277,7 +277,7 @@ static int decode_graph(Engine* E, int t) {
 static int mr_tcap(int T, int max_t) {
     int c;
     if (T < 512) c = 511;                             // Wave 4E: short-context bucket (ns2=8, ns1=12 -> halves empty splits!)
-    else if (T < IDXSR_MINT) c = IDXSR_MINT - 1;      // 3071: ONE single bucket for medium contexts (512..3071)
+    else if (T < idxsr_mint_val()) c = idxsr_mint_val() - 1;      // ONE single bucket for medium contexts (512..IDXSR_MINT-1)
     else if (T <= 16384) c = 16384;                   // exact CAND_K * CAND_BS boundary!
     else if (T <= 32768) c = 32768;
     else if (T <= 65536) c = 65536;
@@ -383,10 +383,11 @@ static bool mrgraph_try_forward(Engine* E, int s, int n, bool dyn_was_early) {
         if (E->mrg[i].key == key) { hit = i; break; }
     }
     if (hit < 0) {
-        // Wave 4N: 32 entries holds all active R=1..6 x odd={0,1} across both short (<=511) & medium (<=3071) buckets
-        // (~26 active entries -> ZERO mid-request LRU thrashing, while stale-gen purge above prevents opt_changed leaks!).
-        constexpr int MAX_MRG = 32;
-        if ((int)E->mrg.size() >= MAX_MRG) {
+        // Perf-Tuner L2 dynamic MAX_MRG: auto-sized from active working set (R=1..6 x odd={0,1} x tcap buckets) & free VRAM!
+        const int max_mrg = getenv("DSV4_MAX_MRG")
+                                ? std::clamp(atoi(getenv("DSV4_MAX_MRG")), 8, 128)
+                                : (active_wisdom().active ? std::clamp(active_wisdom().p.max_mrg, 16, 96) : 32);
+        if ((int)E->mrg.size() >= max_mrg) {
             int old_i = 0;
             for (int i = 1; i < (int)E->mrg.size(); i++)
                 if (E->mrg[i].last_use < E->mrg[old_i].last_use) old_i = i;

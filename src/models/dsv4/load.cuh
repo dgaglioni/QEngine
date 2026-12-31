@@ -638,7 +638,26 @@ Engine* create(const Options& opt) {
         if (!why.empty()) throw CardsRefused("DSV4_NC=" + std::to_string(NC) + " refused: " + why);
         logf_("%d cards (DSV4_NC): exchange test passed between all %d pairs (%s, %.0f ms)\n", NC, NC * (NC - 1) / 2,
               peer ? (host ? "peer access and host memory" : "peer access") : "host memory", ms_since(tx));
-        probe_pcie_and_xring(E, devs, peer, auto_xring);
+        // Performance Tunner (Level 1 Hardware Profile + Level 2 Model Wisdom MW_DSV4.1_1214)
+        const bool pt_off = o.perf_tuner_off || (getenv("QE_PERF_TUNER") && atoi(getenv("QE_PERF_TUNER")) == 0);
+        const bool pt_recal_hw = o.recalibrate_hw || (getenv("QE_RECALIBRATE") && atoi(getenv("QE_RECALIBRATE")) != 0) ||
+                                 (getenv("QE_RECALIBRATE_HW") && atoi(getenv("QE_RECALIBRATE_HW")) != 0);
+        const bool pt_recal_mw = o.recalibrate_model || pt_recal_hw ||
+                                 (getenv("QE_RECALIBRATE_MODEL") && atoi(getenv("QE_RECALIBRATE_MODEL")) != 0);
+        if (!pt_off) {
+            qe_pt::HwProfileOptions hopt;
+            hopt.cache_dir = o.perf_cache_dir.empty() ? qe_pt::default_perf_cache_dir(o.cache_dir) : o.perf_cache_dir;
+            hopt.storage_probe_dir = o.cache_dir.empty() ? hopt.cache_dir : o.cache_dir;
+            hopt.gpu_ids = devs;
+            hopt.force_recalibrate = pt_recal_hw;
+            E->hw_profile = qe_pt::load_or_probe_hw_profile_cuda(hopt);
+            E->wisdom = load_or_tune_dsv4_wisdom(E, E->hw_profile, devs, peer, hopt.cache_dir,
+                                                 pt_recal_mw || !E->hw_profile.loaded_from_cache, false);
+            apply_dsv4_wisdom(E, E->hw_profile, E->wisdom);
+            if (auto_xring && peer && E->wisdom.valid) E->xring_host = E->wisdom.plan.xring_host;
+        } else {
+            probe_pcie_and_xring(E, devs, peer, auto_xring);
+        }
         if (E->xring_host && !getenv("DSV4_NOLLGATE")) {
             const int one = 1;   // one poller per block on host words, as without P2P
             for (auto& c : E->cards) {
@@ -648,7 +667,25 @@ Engine* create(const Options& opt) {
         }
         if (E->xring_host) logf_("decode exchange rings in pinned host memory (DSV4_XRING=%s)\n", auto_xring ? "auto" : "host");
     } else if (NC >= 2) {
-        probe_pcie_and_xring(E, devs, all_can_peer && !p2p_fail, false);
+        const bool peer2 = all_can_peer && !p2p_fail;
+        const bool pt_off = o.perf_tuner_off || (getenv("QE_PERF_TUNER") && atoi(getenv("QE_PERF_TUNER")) == 0);
+        const bool pt_recal_hw = o.recalibrate_hw || (getenv("QE_RECALIBRATE") && atoi(getenv("QE_RECALIBRATE")) != 0) ||
+                                 (getenv("QE_RECALIBRATE_HW") && atoi(getenv("QE_RECALIBRATE_HW")) != 0);
+        const bool pt_recal_mw = o.recalibrate_model || pt_recal_hw ||
+                                 (getenv("QE_RECALIBRATE_MODEL") && atoi(getenv("QE_RECALIBRATE_MODEL")) != 0);
+        if (!pt_off) {
+            qe_pt::HwProfileOptions hopt;
+            hopt.cache_dir = o.perf_cache_dir.empty() ? qe_pt::default_perf_cache_dir(o.cache_dir) : o.perf_cache_dir;
+            hopt.storage_probe_dir = o.cache_dir.empty() ? hopt.cache_dir : o.cache_dir;
+            hopt.gpu_ids = devs;
+            hopt.force_recalibrate = pt_recal_hw;
+            E->hw_profile = qe_pt::load_or_probe_hw_profile_cuda(hopt);
+            E->wisdom = load_or_tune_dsv4_wisdom(E, E->hw_profile, devs, peer2, hopt.cache_dir,
+                                                 pt_recal_mw || !E->hw_profile.loaded_from_cache, false);
+            apply_dsv4_wisdom(E, E->hw_profile, E->wisdom);
+        } else {
+            probe_pcie_and_xring(E, devs, peer2, false);
+        }
     }
     if (o.asplit) {   // R8: the attention split needs direct stores between every pair of cards
         E->asplit = all_can_peer && !p2p_fail;

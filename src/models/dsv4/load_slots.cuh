@@ -154,13 +154,15 @@
             // 1.88/14 (0.134) gives owner ~10% of routed load (zero X4/X5 P2P) and balances all cards for R=2..6.
             const float sh_load = getenv("DSV4_OWNER_SH_LOAD")
                                       ? std::max(0.f, strtof(getenv("DSV4_OWNER_SH_LOAD"), nullptr))
-                                      : (1.88f / 14.0f);
+                                      : (active_wisdom().active ? active_wisdom().p.owner_sh_load : (1.88f / 14.0f));
             for (int l = 0; l < NL; l++) load[l][E->L[l].card] = sh_load;
             // P1-2.3 DSV4_PCIE_BAL=1 (default ON): only engage on genuine hardware link asymmetry (max/min >= 1.80x,
             // e.g. x16 + x4 or Gen4 + Gen3; avoids starving shared-NBIO Gen4 x16 cards or double-stacking per Pitfall #3).
             std::vector<float> pcie_scale(NC, 1.0f);
             const bool pcie_bal = seedtier::env_switch(getenv("DSV4_PCIE_BAL"), true);
-            const double pcie_thresh = getenv("DSV4_PCIE_BAL_THRESH") ? std::max(1.10, atof(getenv("DSV4_PCIE_BAL_THRESH"))) : 1.80;
+            const double pcie_thresh = getenv("DSV4_PCIE_BAL_THRESH")
+                                           ? std::max(1.10, atof(getenv("DSV4_PCIE_BAL_THRESH")))
+                                           : (active_wisdom().active ? active_wisdom().p.pcie_bal_thresh : 1.80);
             if (pcie_bal && NC >= 2) {
                 double mn = 1e9, mx = 0.0, sm = 0.0;
                 for (int k = 0; k < NC; k++) {

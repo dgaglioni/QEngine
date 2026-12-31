@@ -95,6 +95,10 @@ bool parse(const char* args, Options& o, std::string& err) {
     auto nx = [&](std::string& v) { return (bool)(is >> v); };
     while (is >> a) {
         if (a.rfind("--engram-ram=", 0) == 0) { o.engram_ram = atoi(a.c_str() + 13) != 0 ? 1 : 0; continue; }
+        if (a == "--recalibrate") { o.recalibrate_hw = true; o.recalibrate_model = true; continue; }
+        if (a == "--recalibrate-hw") { o.recalibrate_hw = true; continue; }
+        if (a == "--recalibrate-model") { o.recalibrate_model = true; continue; }
+        if (a == "--no-perf-tuner") { o.perf_tuner_off = true; continue; }
         if (a.rfind("--disk-cache=", 0) == 0 || a.rfind("--disk-cache-gb=", 0) == 0 ||
             a.rfind("--disk-min-tokens=", 0) == 0 || a.rfind("--disk-eager=", 0) == 0) continue;
         std::string v;
@@ -128,10 +132,11 @@ bool parse(const char* args, Options& o, std::string& err) {
             }
             o.drop_w = dv;
         }
-        else if (a == "--cpu-threads") o.cpu_threads = atoi(v.c_str());
+        else if (a == "--cpu-threads") { o.cpu_threads = atoi(v.c_str()); o.cpu_threads_set = (o.cpu_threads > 0); }
         else if (a == "--dyn-window") o.dyn_window = atoi(v.c_str());   // [dsv4-rel6-sched] tests: -1 = frozen tier
         else if (a == "--reserve-gb") o.reserve_gb = atof(v.c_str());
-        else if (a == "--chunk") o.chunk = atoi(v.c_str());
+        else if (a == "--chunk") { o.chunk = atoi(v.c_str()); o.chunk_set = true; }
+        else if (a == "--perf-cache-dir") o.perf_cache_dir = v;
         else if (a == "--host-budget-gib") o.host_budget_gib = atof(v.c_str());
         else if (a == "--tier-reset" || a == "--archive-gib" || a == "--disk-cache" ||
                  a == "--disk-cache-gb" || a == "--disk-min-tokens" || a == "--disk-eager") continue;   // (read by dsv4_create)

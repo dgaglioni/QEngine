@@ -446,15 +446,23 @@ static int eg_uring() { static const int v = getenv("DSV4_EGURING") ? atoi(geten
 // (2.5K), layer 1 waits 51 -> 12 ms; a repeated prompt's rows ~200 ms either way (more rings do not help: 12 / 16 slower)
 // (review pf10 L2) capped by the CPU count when unset: min(8, max(1, hardware threads / 4))
 static int eg_uthreads() {
-    static const int n = getenv("DSV4_EGUTHREADS") ? std::max(1, atoi(getenv("DSV4_EGUTHREADS")))
-                                                   : std::min(8, std::max(1, (int)std::thread::hardware_concurrency() / 4));
-    return n;
+    if (const char* e = getenv("DSV4_EGUTHREADS"); e && *e) return std::max(1, atoi(e));
+    if (active_wisdom().active && active_wisdom().p.eg_uring_threads > 0) return active_wisdom().p.eg_uring_threads;
+    return std::min(8, std::max(1, (int)std::thread::hardware_concurrency() / 4));
 }
 // [dsv4-dec5-egprof] DSV4_EGPROF=1: decode Engram batch timers (review dec5 L2-L4: every clock call behind the flag)
 static const bool g_egprof = getenv("DSV4_EGPROF") != nullptr;
 // [dsv4-dec5-egcap] reads one ring claims per submit round in a decode-sized batch (< 4096 jobs); 0 = no cap
-static int eg_ucap() { static const int n = getenv("DSV4_EGUCAP") ? atoi(getenv("DSV4_EGUCAP")) : 16; return n > 0 ? n : 1 << 30; }
-static int eg_uqd() { static const int n = getenv("DSV4_EGUQD") ? std::clamp(atoi(getenv("DSV4_EGUQD")), 1, 1024) : 128; return n; }
+static int eg_ucap() {
+    if (const char* e = getenv("DSV4_EGUCAP"); e && *e) { int n = atoi(e); return n > 0 ? n : 1 << 30; }
+    if (active_wisdom().active && active_wisdom().p.eg_uring_cap > 0) return active_wisdom().p.eg_uring_cap;
+    return 16;
+}
+static int eg_uqd() {
+    if (const char* e = getenv("DSV4_EGUQD"); e && *e) return std::clamp(atoi(e), 1, 1024);
+    if (active_wisdom().active && active_wisdom().p.eg_uring_qd > 0) return std::clamp(active_wisdom().p.eg_uring_qd, 1, 1024);
+    return 128;
+}
 struct URing {   // a minimal io_uring (raw syscalls: no liburing on the build host)
     int fd = -1;
     unsigned *shead = nullptr, *stail = nullptr, *smask = nullptr, *sarr = nullptr, *chead = nullptr, *ctail = nullptr,
@@ -1245,6 +1253,8 @@ public:
     double pcie_live_gbs[MAXCARDS] = {}; // Wave 3b: live EMA-calibrated prefill H2D PCIe BW per card (GB/s)
     bool pcie_bal_active = false;       // true when asymmetric PCIe H2D >= 1.20x detected
     XrayState xray;            // X-Ray diagnostic telemetry & adaptive DSpark optimizer
+    qe_pt::HwProfile hw_profile; // Performance Tunner Level 1: Hardware Profile (shared across all QEngine models)
+    ModelWisdom wisdom;          // Performance Tunner Level 2: Model Wisdom (MW_DSV4.1_1214)
     bool m23conv = false;   // R16: host copies converted from the checkpoint at load (pack.json "convert": "m23")
     XFmt pfmt = XF_CB3;   // R16: format of the non-FP4 dynamic pool (cb3, or M23 for a Maya-budget pack)
     GgState* gg = nullptr;   // R16 [dsv4-gguf-iq]: --gguf-experts (expert bytes from Maya-S's GGUF), else null

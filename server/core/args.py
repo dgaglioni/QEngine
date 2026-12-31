@@ -103,7 +103,7 @@ def resolve_model_args(args):
     d = prof.defaults
     if prof.family == "dsv4":  # [shared-srv] the DSV4 server's own defaults (dsv4_app): context, chunk, library, stats
         if not getattr(args, "max_ctx_given", True):
-            if d["max_ctx"] == "auto":  # [dsv4-rel8-ctxdef] 262144 with the lazy and the static reservation (user 11-19): the engine knows at load
+            if d["max_ctx"] == "auto":  # [dsv4-rel8-ctxdef] 1048576 (1M) default with both lazy (P2P/non-P2P) and static reservations; auto-caps on tight static VRAM
                 args.max_ctx, args.ctx_static = d["max_ctx_lazy"], d["max_ctx_static"]
             else:
                 args.max_ctx = d["max_ctx"]

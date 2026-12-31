@@ -218,9 +218,9 @@ struct Options {
     std::string profile;         // [dsv4-rel-gguf]: starting expert profile (a dsv4-profile file or a pack.json) when the
                                  // cache has none yet
     int maxctx = 16384;          // window / compressed KV capacity
-    int ctx_static = 0;          // [dsv4-rel8-ctxdef] > 0: maxctx is the server's default (not the user's): with the static
-                                 // context reservation (no lazy one: no peer access between every pair, DSV4_NOCTXLAZY)
-                                 // the context is this instead (--ctx-static; the dsv4 profile passes 262144, user 11-19)
+    int ctx_static = 0;          // [dsv4-rel8-ctxdef] > 0: maxctx is the server's default (not the user's): when static
+                                 // reservation is used (DSV4_NOCTXLAZY=1, non-VMM driver, or unsplit pool), uses ctx_static
+                                 // and auto-caps gracefully if tight VRAM cannot fit static K/V + 8 GiB headroom (default 1048576)
     int chunk = 16384;           // prefill tokens per layer-major pass (auto-halves on smaller cards in load_slots)
     int kv_pool_mib = 0;         // [dsv4-rel4-p2] compressed K/V pool beyond one sequence's capacity (MiB per card): parked
                                  // sequences stay in VRAM there; 0 = the pool holds one maxctx sequence (parked ones live

@@ -1417,13 +1417,20 @@ static const uint8_t* stage_src(const Engine* E, Card& c, const Layer& W, int e,
 }
 // the layer hand-off p -> c (h, pre, sel, cand of n rows) on c.st
 static void hand_off(Engine* E, Card& c, Card& p, int n) {
-    (void)E;
     const size_t b0 = (size_t)n * HC * D * 4, b1 = (size_t)n * HC * 4, b2 = (size_t)n * ITOPK * 4;
     const size_t b3 = (size_t)n * CAND_K * sizeof(int);
-    DCK(cudaMemcpyAsync(c.h, p.h, b0, cudaMemcpyDefault, c.st));
-    DCK(cudaMemcpyAsync(c.pre, p.pre, b1, cudaMemcpyDefault, c.st));
-    DCK(cudaMemcpyAsync(c.sel, p.sel, b2, cudaMemcpyDefault, c.st));
-    DCK(cudaMemcpyAsync(c.cand, p.cand, b3, cudaMemcpyDefault, c.st));
+    if (E->vg_nopeer) {
+        // Non-P2P local-only CUDA VMM: borrowed prefill buffers (h/sel/cand) live in VMM c.slots -> must use cudaMemcpyPeerAsync.
+        DCK(cudaMemcpyPeerAsync(c.h, c.dev, p.h, p.dev, b0, c.st));
+        DCK(cudaMemcpyPeerAsync(c.pre, c.dev, p.pre, p.dev, b1, c.st));
+        DCK(cudaMemcpyPeerAsync(c.sel, c.dev, p.sel, p.dev, b2, c.st));
+        DCK(cudaMemcpyPeerAsync(c.cand, c.dev, p.cand, p.dev, b3, c.st));
+    } else {
+        DCK(cudaMemcpyAsync(c.h, p.h, b0, cudaMemcpyDefault, c.st));
+        DCK(cudaMemcpyAsync(c.pre, p.pre, b1, cudaMemcpyDefault, c.st));
+        DCK(cudaMemcpyAsync(c.sel, p.sel, b2, cudaMemcpyDefault, c.st));
+        DCK(cudaMemcpyAsync(c.cand, p.cand, b3, cudaMemcpyDefault, c.st));
+    }
 }
 static void xzero(Engine* E, void* p, size_t b) {
     if (x_in_host(E)) memset(p, 0, b);

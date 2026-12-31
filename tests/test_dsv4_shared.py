@@ -671,16 +671,16 @@ def main():
         time.sleep(0.05)
     check("give-back on the idle tick only (rel7 L5, review L2)", km == k0 and k1 == k0 + 1
           and f.calls.get("ctx_idle", 0) > k1, (k0, km, k1, f.calls.get("ctx_idle")))
-    # [dsv4-rel8-ctxdef] --max-ctx default: 262144 asked, 262144 with the static reservation too (user 11-19) (the engine decides at load);
+    # [dsv4-rel8-ctxdef] --max-ctx default: 1048576 (1M) asked for both lazy (P2P + non-P2P) and static reservations (auto-caps on tight static VRAM);
     # an explicit --max-ctx (also abbreviated) wins and asks for no static default
     base = ["--model", MAYA, "--metrics-port", "0", "--engine-lib", "/nonexistent.so", "--log-file", "0"]
     ad = app.parse_args(base)
     ae = app.parse_args(base + ["--max-c", "65536"])
-    af = app.parse_args(base + ["--max-ctx=262144"])
-    ok = (ad.max_ctx == 262144 and ad.ctx_static == 262144 and "--ctx 262144 --dspark 1 --ctx-static 262144" in
+    af = app.parse_args(base + ["--max-ctx=1048576"])
+    ok = (ad.max_ctx == 1048576 and ad.ctx_static == 1048576 and "--ctx 1048576 --dspark 1 --ctx-static 1048576" in
           dsv4_engine.engine_args(ad) and ae.max_ctx == 65536 and not getattr(ae, "ctx_static", 0) and "--ctx-static" not in
-          dsv4_engine.engine_args(ae) and af.max_ctx == 262144 and not getattr(af, "ctx_static", 0))
-    check("--max-ctx default auto (262144 lazy and static), explicit wins", ok,
+          dsv4_engine.engine_args(ae) and af.max_ctx == 1048576 and not getattr(af, "ctx_static", 0))
+    check("--max-ctx default auto (1048576 lazy and static), explicit wins", ok,
           (ad.max_ctx, getattr(ad, "ctx_static", None), ae.max_ctx, getattr(ae, "ctx_static", None), dsv4_engine.engine_args(ad)[:120]))
     # [dsv4-rel8-ctxcap] rel7 L6: a load that could map less than --max-ctx serves what it mapped (the engine caps its
     # max context instead of aborting; the adapter takes dsv4_max_ctx and says so)

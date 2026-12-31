@@ -34,21 +34,23 @@
             E->ropeB = E->ropeM = o.maxctx;
         };
         kv_size();
-        // [dsv4-ctx-lazy] a window above the base context: address space for all of it, memory for the base (GGUF split
-        // pool only: the loan zones live there); DSV4_NOCTXLAZY=1 = the static reservation
-        // review rel7 M4 (measured: DSV4_NOP2P=1 failed the first compressed-row broadcast, cudaMemcpyAsync Default
-        // between two cards' VMM memory: invalid argument): lazy only with peer access between every pair
+        // [dsv4-ctx-lazy] a window above the base context: address space for all of it, memory for the base (loan zones
+        // live in the split expert pool); DSV4_NOCTXLAZY=1 = static reservation.
+        // Per-card local CUDA VMM (c.lz_acc = {c.dev} when !allp) works cleanly on non-P2P (E->hostx) rigs too:
+        // decode X1 exchanges via pinned host memory and prefill/archive broadcasts use explicit cudaMemcpyPeerAsync
+        // (attention.cuh, kv_seq.cuh, moe_prefill.cuh, tier_plan.cuh), avoiding cudaMemcpyDefault on cross-GPU VMM.
         bool allp = !p2p_fail;
         for (int k = 0; k < NC; k++)
             for (int j = 0; j < NC; j++) allp = allp && (j == k || can_peer(k, j));
         // P0-1.3 Native FP4 VMM lazy context: packed 4-bit KV uses only ~320 MB/card at 262K so static cudaMalloc is
-        // virtually free at <=262K; auto-enable FP4 VMM above 262K (e.g. 512K/1M) or explicitly via DSV4_FP4_VMM=1.
+        // virtually free at <=262K; auto-enable FP4 VMM above 262K (e.g. 512K/1M+) or explicitly via DSV4_FP4_VMM=1.
         const bool fp4_vmm_want = (o.maxctx > 262144) || (getenv("DSV4_FP4_VMM") && atoi(getenv("DSV4_FP4_VMM")) != 0);
         const bool lz_fp4_elig = E->ckpt_native && E->dyn_fp4 && E->xsplit && fp4_vmm_want;
-        E->lz = ((E->gg && E->psplit) || lz_fp4_elig) && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok && allp;
-        E->vg_nopeer = !allp;   // [dsv4-vram-headroom] the VRAM guard's own pool zones (vg_zones) only without peer access
-        // [dsv4-rel8-ctxdef] the server's default context (no --max-ctx): the lazy reservation serves it for free; the
-        // static one maps every position at load, so the default is ctx_static there (an explicit --max-ctx always wins)
+        E->lz = ((E->gg && E->psplit) || lz_fp4_elig) && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok;
+        E->vg_nopeer = !allp;   // no full-mesh P2P: local-only VMM access + cudaMemcpyPeerAsync for cross-card VMM copies (+ vg_zones if !E->lz)
+        // [dsv4-rel8-ctxdef] the server's default context (no --max-ctx): 1M default on both P2P and non-P2P rigs via
+        // lazy CUDA VMM; if VMM is unavailable (DSV4_NOCTXLAZY=1, non-VMM driver, or unsplit pool), falls back to
+        // ctx_static and auto-caps gracefully below if tight VRAM cannot fit static K/V + 8 GiB expert headroom.
         if (o.ctx_static > 0) {
             if (!E->lz && o.maxctx > o.ctx_static) {
                 const int m0 = o.maxctx;
@@ -56,15 +58,17 @@
                 kv_size();
                 logf_("context: %d positions, the default with the static context reservation (%s); the lazy one serves %d "
                       "by default; --max-ctx sets the context\n", o.maxctx,
-                      getenv("DSV4_NOCTXLAZY") ? "DSV4_NOCTXLAZY=1" : !allp ? "it needs peer access between every pair of cards"
-                                                                          : "the lazy one needs the GGUF split pool or native FP4 split slots",
+                      getenv("DSV4_NOCTXLAZY") ? "DSV4_NOCTXLAZY=1"
+                                               : !lzd().ok ? "driver CUDA VMM unavailable"
+                                                           : "the lazy one needs the GGUF split pool or native FP4 split slots",
                       m0);
             } else {
                 logf_("context: %d positions, the default%s; --max-ctx sets the context\n", o.maxctx,
-                      E->lz ? " with the lazy context reservation (memory for the base context, the rest lent by the expert pool on demand)"
+                      E->lz ? (allp ? " with the lazy context reservation (P2P VMM: memory for the base context, the rest lent by the expert pool on demand)"
+                                    : " with the lazy context reservation (local per-card VMM / hostx: memory for the base context, the rest lent by the expert pool on demand)")
                             : getenv("DSV4_NOCTXLAZY") ? " with the static context reservation (DSV4_NOCTXLAZY=1)"
-                            : !allp ? " with the static context reservation (the lazy one needs peer access between every pair of cards)"
-                                    : " with the static context reservation (the lazy one needs the GGUF split pool or native FP4 split slots)");
+                            : !lzd().ok ? " with the static context reservation (driver CUDA VMM unavailable)"
+                                        : " with the static context reservation (the lazy one needs the GGUF split pool or native FP4 split slots)");
             }
             // review rel150 M4: the static reservation maps every position at load (cudaMalloc aborts when it does not fit):
             // a server default context halves (not below 32768) until its K/V + rope buffers leave 8 GiB free on the fullest
@@ -93,18 +97,18 @@
                           o.maxctx, m0, mf / 1e9);
             }
         }
-        if (!E->lz && !allp && (E->gg || lz_fp4_elig) && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY"))
-            logf_("context reservation: static for all %d positions (the lazy one needs peer access between every pair of cards)\n", o.maxctx);
+        if (!E->lz && !lzd().ok && (E->gg || lz_fp4_elig) && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY"))
+            logf_("context reservation: static for all %d positions (driver CUDA VMM unavailable)\n", o.maxctx);
         if (E->lz) {
             const int bc = lz_base_ctx();
             for (int s = 0; s < 4; s++)
                 E->kvB[s] = std::min(E->kvP[s], ((s == 3 ? bc : bc / 2 + 1) + KVPG - 1) / KVPG + (E->kvP[s] - E->kvcap[s]));
             E->ropeB = E->ropeM = o.maxctx;   // OTF FP64 RoPE (0 B VRAM)
-            for (int k = 0; k < NC; k++) {   // VMM access: the card itself and every peer that reaches it directly
+            for (int k = 0; k < NC; k++) {   // VMM access: local card always; peers only when full-mesh P2P is active
                 Card& c = E->cards[k];
                 c.lz_acc.clear();
                 for (int j = 0; j < NC; j++) {
-                    if (j != k && (p2p_fail || !can_peer(j, k))) continue;
+                    if (j != k && (!allp || !can_peer(j, k))) continue;
                     if (std::any_of(c.lz_acc.begin(), c.lz_acc.end(), [&](auto& x) { return x.location.id == E->cards[j].dev; }))
                         continue;   // (two ranks on one card: DSV4_TEST_DEVS)
                     CUmemAccessDesc a = {};

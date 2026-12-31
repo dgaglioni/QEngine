@@ -43,11 +43,11 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
         static const bool nohosthead = getenv("DSV4_NOHOSTHEAD") != nullptr;   // repro switch (race hunt)
         if (E->hostx && !nohosthead) {   // [dsv4-rel-hostx]: no staged peer copies (each one blocks): x to mapped host memory, read in
             // place by the other cards; their slices D2H, then H2D into the last card's logits (all async)
-            if (!E->h_hx) {
+            if (!E->h_hx)
                 DCK(cudaHostAlloc((void**)&E->h_hx, (size_t)MAXR * D * 4, cudaHostAllocPortable | cudaHostAllocMapped));
-                for (int k = 0; k < lastq; k++)
+            for (int k = 0; k < lastq; k++)
+                if (!E->h_hl[k])
                     DCK(cudaHostAlloc((void**)&E->h_hl[k], (size_t)MAXR * (E->hr[k + 1] - E->hr[k]) * 4, cudaHostAllocPortable));
-            }
             DCK(cudaMemcpyAsync(E->h_hx, x, (size_t)m * D * 4, cudaMemcpyDeviceToHost, c.st));
             DCK(cudaEventRecord(E->ev_hx, c.st));
             for (int k = 0; k < lastq; k++) {
@@ -71,7 +71,8 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
             return;
         }
         for (int k = 0; k < lastq; k++) {
-            DCK(cudaMemcpyAsync(E->cards[k].d_hx, x, (size_t)m * D * 4, cudaMemcpyDefault, c.st));
+            if (E->vg_nopeer) DCK(cudaMemcpyPeerAsync(E->cards[k].d_hx, E->cards[k].dev, x, c.dev, (size_t)m * D * 4, c.st));
+            else DCK(cudaMemcpyAsync(E->cards[k].d_hx, x, (size_t)m * D * 4, cudaMemcpyDefault, c.st));
             DCK(cudaEventRecord(E->ev_hx_k[k], c.st));
         }
         for (int k = 0; k < lastq; k++) {   // slices computed on their card, then whole rows copied (no 4 B remote stores)
@@ -101,11 +102,11 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
     const int NC = (int)E->cards.size(), last = NC - 1;
     static const bool nohosthead_bf = getenv("DSV4_NOHOSTHEAD") != nullptr;
     if (E->hostx && !nohosthead_bf) {   // Wave 2: no-P2P BF16 head split through mapped/pinned host memory (all async!)
-        if (!E->h_hx) {
+        if (!E->h_hx)
             DCK(cudaHostAlloc((void**)&E->h_hx, (size_t)MAXR * D * 4, cudaHostAllocPortable | cudaHostAllocMapped));
-            for (int k = 0; k < last; k++)
+        for (int k = 0; k < last; k++)
+            if (!E->h_hl[k])
                 DCK(cudaHostAlloc((void**)&E->h_hl[k], (size_t)MAXR * (E->hr[k + 1] - E->hr[k]) * 4, cudaHostAllocPortable));
-        }
         DCK(cudaMemcpyAsync(E->h_hx, x, (size_t)m * D * 4, cudaMemcpyDeviceToHost, c.st));
         DCK(cudaEventRecord(E->ev_hx, c.st));
         for (int k = 0; k < last; k++) {
@@ -137,7 +138,8 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
         return;
     }
     for (int k = 0; k < last; k++) {
-        DCK(cudaMemcpyAsync(E->cards[k].d_hx, x, (size_t)m * D * 4, cudaMemcpyDefault, c.st));
+        if (E->vg_nopeer) DCK(cudaMemcpyPeerAsync(E->cards[k].d_hx, E->cards[k].dev, x, c.dev, (size_t)m * D * 4, c.st));
+        else DCK(cudaMemcpyAsync(E->cards[k].d_hx, x, (size_t)m * D * 4, cudaMemcpyDefault, c.st));
         DCK(cudaEventRecord(E->ev_hx_k[k], c.st));
     }
     for (int k = 0; k < last; k++) {
@@ -203,7 +205,8 @@ static void head_gemv_sharded(Engine* E, const float* x, int m, bool topk_mode, 
         DCK(cudaEventRecord(E->ev_hx, c.st));
     } else {
         for (int k = 0; k < last; k++) {
-            DCK(cudaMemcpyAsync(E->cards[k].d_hx, x, (size_t)m * D * 4, cudaMemcpyDefault, c.st));
+            if (E->vg_nopeer) DCK(cudaMemcpyPeerAsync(E->cards[k].d_hx, E->cards[k].dev, x, c.dev, (size_t)m * D * 4, c.st));
+            else DCK(cudaMemcpyAsync(E->cards[k].d_hx, x, (size_t)m * D * 4, cudaMemcpyDefault, c.st));
             DCK(cudaEventRecord(E->ev_hx_k[k], c.st));
         }
     }

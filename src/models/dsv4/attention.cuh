@@ -78,11 +78,20 @@ static void compressor(Engine* E, Card& c, const Layer& W, int l, int s, int n) 
     for (auto& o2 : E->cards) {
         if (via_x1) break;   // review r10 M2: in attn_split's X1
         if (&o2 == &c || (o2.l1 <= l && !E->asplit)) continue;   // R8 split: every card attends
-        // (UVA copies over P2P: capturable in the decode step graph, R10)
-        DCK(cudaMemcpyAsync(kv_rowp(o2.src[si].ckv, g0), kv_rowp(c.src[si].ckv, g0), (size_t)ng * kv_row_b(),
-                            cudaMemcpyDefault, c.st));
-        DCK(cudaMemcpyAsync(ik_rowp(o2.src[si].ik, g0), ik_rowp(c.src[si].ik, g0), (size_t)ng * ik_row_b(),
-                            cudaMemcpyDefault, c.st));
+        if (E->vg_nopeer) {
+            // Non-P2P local-only CUDA VMM: cudaMemcpyDefault rejects cross-GPU VMM without peer access;
+            // explicit cudaMemcpyPeerAsync names src/dst devices so the driver stages cleanly through host memory.
+            DCK(cudaMemcpyPeerAsync(kv_rowp(o2.src[si].ckv, g0), o2.dev, kv_rowp(c.src[si].ckv, g0), c.dev,
+                                    (size_t)ng * kv_row_b(), c.st));
+            DCK(cudaMemcpyPeerAsync(ik_rowp(o2.src[si].ik, g0), o2.dev, ik_rowp(c.src[si].ik, g0), c.dev,
+                                    (size_t)ng * ik_row_b(), c.st));
+        } else {
+            // (UVA copies over P2P: capturable in the decode step graph, R10)
+            DCK(cudaMemcpyAsync(kv_rowp(o2.src[si].ckv, g0), kv_rowp(c.src[si].ckv, g0), (size_t)ng * kv_row_b(),
+                                cudaMemcpyDefault, c.st));
+            DCK(cudaMemcpyAsync(ik_rowp(o2.src[si].ik, g0), ik_rowp(c.src[si].ik, g0), (size_t)ng * ik_row_b(),
+                                cudaMemcpyDefault, c.st));
+        }
     }
 }
 
@@ -247,8 +256,8 @@ static bool indexer_hoist(Engine* E, Card& c, const Layer& W, int l, int s, int 
     }
     if (shard) {
         auto xcp = [&](void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, cudaStream_t s_cp) {
-            if (!E->hostx) DCK(cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, s_cp));
-            else DCK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s_cp));
+            // Explicit cudaMemcpyPeerAsync works on both P2P and non-P2P local-only CUDA VMM (c.sel/c.cand in borrowed c.slots).
+            DCK(cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, s_cp));
         };
         DCK(cudaEventRecord(c.ev_idx0, st));
         // Enqueue peers first so all NC-1 peers start DMA + TC compute immediately while owner enqueues its slice

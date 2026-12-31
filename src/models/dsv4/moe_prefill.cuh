@@ -90,7 +90,10 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     if (xqh && !xq_pull) {   // [dsv4-pf8-xqh] the pushes (the helper threads wait ev_xqd, then rebuild the bf16 rows)
         DCK(cudaStreamWaitEvent(c.cxs, c.ev_q, 0));
         for (int k = 0; k < (int)E->cards.size(); k++)
-            if (k != W.card) DCK(cudaMemcpyAsync(xb_tail(E->cards[k]), opk, pkb, cudaMemcpyDefault, c.cxs));
+            if (k != W.card) {
+                if (E->vg_nopeer) DCK(cudaMemcpyPeerAsync(xb_tail(E->cards[k]), E->cards[k].dev, opk, c.dev, pkb, c.cxs));
+                else DCK(cudaMemcpyAsync(xb_tail(E->cards[k]), opk, pkb, cudaMemcpyDefault, c.cxs));
+            }
         DCK(cudaEventRecord(c.ev_xqd, c.cxs));
     }
     // shared expert first (all rows) into c.ao
@@ -550,18 +553,32 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             } else if (xqh) {   // [dsv4-pf8-xqh] the pushed packed rows -> bf16 rows (bit-exact), then the lists
                 uint8_t* rpk = xb_tail(r);
                 DCK(cudaStreamWaitEvent(rs, E_xqh_ew && !xq_pull ? c.ev_xqd : c.ev, 0));
-                if (xq_pull) DCK(cudaMemcpyAsync(rpk, opk, pkb, cudaMemcpyDefault, rs));   // (the helper pulls)
+                if (xq_pull) {   // (the helper pulls)
+                    if (E->vg_nopeer) DCK(cudaMemcpyPeerAsync(rpk, r.dev, opk, c.dev, pkb, rs));
+                    else DCK(cudaMemcpyAsync(rpk, opk, pkb, cudaMemcpyDefault, rs));
+                }
                 k_fp8_unpk<<<cdiv((size_t)n * D / 8, 256), 256, 0, rs>>>(rpk, (const int8_t*)(rpk + (size_t)n * D), n, D, rxq);
                 if (E_xqh_ew && !xq_pull) DCK(cudaStreamWaitEvent(rs, c.ev, 0));
                 if (pf) pf_rec(E, k, 0, rs, l, PK_RWAIT);
-                DCK(cudaMemcpyAsync(r.rows, c.rows, (size_t)acc * 4, cudaMemcpyDefault, rs));
-                DCK(cudaMemcpyAsync(r.rwt, c.rwt, (size_t)acc * 4, cudaMemcpyDefault, rs));
+                if (E->vg_nopeer) {
+                    DCK(cudaMemcpyPeerAsync(r.rows, r.dev, c.rows, c.dev, (size_t)acc * 4, rs));
+                    DCK(cudaMemcpyPeerAsync(r.rwt, r.dev, c.rwt, c.dev, (size_t)acc * 4, rs));
+                } else {
+                    DCK(cudaMemcpyAsync(r.rows, c.rows, (size_t)acc * 4, cudaMemcpyDefault, rs));
+                    DCK(cudaMemcpyAsync(r.rwt, c.rwt, (size_t)acc * 4, cudaMemcpyDefault, rs));
+                }
             } else {
                 DCK(cudaStreamWaitEvent(rs, c.ev, 0));
                 if (pf) pf_rec(E, k, 0, rs, l, PK_RWAIT);
-                DCK(cudaMemcpyAsync(rxq, xq, (size_t)n * D * 2, cudaMemcpyDefault, rs));
-                DCK(cudaMemcpyAsync(r.rows, c.rows, (size_t)acc * 4, cudaMemcpyDefault, rs));
-                DCK(cudaMemcpyAsync(r.rwt, c.rwt, (size_t)acc * 4, cudaMemcpyDefault, rs));
+                if (E->vg_nopeer) {
+                    DCK(cudaMemcpyPeerAsync(rxq, r.dev, xq, c.dev, (size_t)n * D * 2, rs));
+                    DCK(cudaMemcpyPeerAsync(r.rows, r.dev, c.rows, c.dev, (size_t)acc * 4, rs));
+                    DCK(cudaMemcpyPeerAsync(r.rwt, r.dev, c.rwt, c.dev, (size_t)acc * 4, rs));
+                } else {
+                    DCK(cudaMemcpyAsync(rxq, xq, (size_t)n * D * 2, cudaMemcpyDefault, rs));
+                    DCK(cudaMemcpyAsync(r.rows, c.rows, (size_t)acc * 4, cudaMemcpyDefault, rs));
+                    DCK(cudaMemcpyAsync(r.rwt, c.rwt, (size_t)acc * 4, cudaMemcpyDefault, rs));
+                }
             }
             if (hs) DCK(cudaMemsetAsync(rS, 0, (size_t)n * D * 4, rs));   // [dsv4-pf9-hsum]
             if (pf) pf_rec(E, k, 0, rs, l, PK_RXQ);

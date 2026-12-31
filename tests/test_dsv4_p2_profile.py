@@ -62,10 +62,10 @@ def test_engine_args_forwarding():
 
 def test_max_ctx_hard_clamp():
     from core import args as cargs
-    # Verify DSV4 1M P2P default, 262K static fallback, 1M hard cap, and 128 GB disk cache default
+    # Verify DSV4 1M default on both lazy (P2P + non-P2P) and static, 4M hard cap, and 128 GB disk cache default
     d = mp.FAMILIES["dsv4"]
     assert d["max_ctx_lazy"] == 1048576
-    assert d["max_ctx_static"] == 262144
+    assert d["max_ctx_static"] == 1048576
     assert d["max_ctx_hard"] == 4194304
     assert d["disk_cache_gb"] == 128.0
     # Verify core/args.py source contains DSV4_DISK_CACHE handling

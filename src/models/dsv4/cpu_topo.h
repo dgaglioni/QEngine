@@ -328,8 +328,8 @@ inline CpuCoreMap build_cpu_core_map_from_topo(const std::vector<CpuInfo>& topo,
             break;
         }
     }
-    // 8000 us on dedicated-core servers bridges the ~4.5 ms DSpark draft+head gap without Layer-0 futex wakeup;
-    // stays 0 us on compact/hybrid shared-core rigs (Generalization §2).
+    // 8000 us true wall-clock spin on dedicated-core servers bridges the ~4.5-7 ms DSpark draft+head gap without
+    // Layer-0 futex wakeups or ESXi vCPU co-scheduling preemption spikes; stays 0 us on shared-core rigs (Pitfalls #11, #16).
     M.default_spin_us = spin_override_us >= 0 ? spin_override_us : (M.tp_lane_shared ? 0 : 8000);
     return M;
 }

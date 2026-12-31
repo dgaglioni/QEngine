@@ -1461,7 +1461,9 @@ static void ovl_init(Engine* E) {
         cudaStream_t s = nullptr;
         cublasHandle_t h = nullptr;
         cudaEvent_t e0 = nullptr, e1 = nullptr;
-        bool ok = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess &&
+        int prio_lo = 0, prio_hi = 0;
+        cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+        bool ok = cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, prio_hi) == cudaSuccess &&
                   cudaEventCreateWithFlags(&e0, cudaEventDisableTiming) == cudaSuccess &&
                   cudaEventCreateWithFlags(&e1, cudaEventDisableTiming) == cudaSuccess && cublasCreate(&h) == CUBLAS_STATUS_SUCCESS;
         if (ok) ok = cublasSetStream(h, s) == CUBLAS_STATUS_SUCCESS && cublasSetMathMode(h, CUBLAS_DEFAULT_MATH) == CUBLAS_STATUS_SUCCESS;

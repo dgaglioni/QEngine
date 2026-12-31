@@ -81,11 +81,17 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
         bool one = E->o.dspark_adapt && E->ds_plain && !nlk;
         if (!one && E->have_draft && !nlk) {   // the same gate as below: no confident draft = a one-row step
             const int n0 = std::max(1, std::min(5, E->o.dspark_n));
-            float cp = 1.f;
             int k = 0;
-            if (E->o.dspark_tau > 0)
+            if (E->xray.df_opt.enabled && !g_dacc) {
+                float p0[8] = {};
+                for (int j = 0; j < n0; j++) p0[j] = 1.f / (1.f + expf(-E->dconf[j]));
+                k = E->xray.df_opt.peek_nd(n0, p0);
+            } else if (E->o.dspark_tau > 0) {
+                float cp = 1.f;
                 while (k < n0 && (cp *= 1.f / (1.f + expf(-E->dconf[k]))) >= E->o.dspark_tau) k++;
-            else k = n0;
+            } else {
+                k = n0;
+            }
             one = k == 0;
         }
         if (!one) E->cap_cancel.store(true, std::memory_order_release);
@@ -163,8 +169,9 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
         draft_window(E);
         draft_block(E, E->pos, r);
         if (tm) tm->draft += ms_since(t3), tm->total += ms_since(t3);
+        const double mt = ms_since(t0);
+        if (E->xray.df_opt.enabled && !use_lk && !plain_mode) E->xray.df_opt.observe_pass(1, mt);
         if (E->o.dspark_adapt) {   // R18 (review r17 L1): measured as a pass of one token (as the eager R = 1 pass was)
-            const double mt = ms_since(t0);
             E->ds_ms_spec = E->ds_ms_spec > 0 ? 0.75 * E->ds_ms_spec + 0.25 * mt : mt;
             E->ds_wms += mt;
             E->ds_wtok += 1;

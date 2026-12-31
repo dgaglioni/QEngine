@@ -143,8 +143,18 @@ static void head_gemv(Engine* E, const float* x, int m, bool draft) {
             g_dhon = true;
         }
         if (hq) DCK(cudaEventRecord(hq->e[k][0], p.st));
-        if (tc) head_mma_dispatch(m, E->head_k[k], N, p.d_hx, c.d_logits + E->hr[k], V, p.st);
-        else head_rows_gemv(m, E->head_k[k], N, p.d_hx, c.d_logits + E->hr[k], p.st);
+        // Wave 2.3: compute locally into p.d_logits (stride N) then coalesce via one cudaMemcpy2DAsync over P2P
+        // (eliminates scattered 4-byte PCIe BAR1 remote stores from k_head_mma / k_gemv_bf16, cutting HEAD_CARD_SKEW!).
+        static const bool no_loc_head = getenv("DSV4_NOLOCHEAD") != nullptr;
+        if (!no_loc_head && p.d_logits) {
+            if (tc) head_mma_dispatch(m, E->head_k[k], N, p.d_hx, p.d_logits, N, p.st);
+            else head_rows_gemv(m, E->head_k[k], N, p.d_hx, p.d_logits, p.st, N);
+            DCK(cudaMemcpy2DAsync(c.d_logits + E->hr[k], (size_t)V * 4, p.d_logits, (size_t)N * 4, (size_t)N * 4, m,
+                                  cudaMemcpyDefault, p.st));
+        } else {
+            if (tc) head_mma_dispatch(m, E->head_k[k], N, p.d_hx, c.d_logits + E->hr[k], V, p.st);
+            else head_rows_gemv(m, E->head_k[k], N, p.d_hx, c.d_logits + E->hr[k], p.st);
+        }
         if (hq) DCK(cudaEventRecord(hq->e[k][1], p.st));
         if (hp) DCK(cudaEventRecord(g_dhe[k][1], p.st));
         DCK(cudaEventRecord(E->ev_hd[k], p.st));

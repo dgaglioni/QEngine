@@ -696,6 +696,9 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         xpush(k, xseg({{k.d_ysl, wob_max(NC), A.nn, 0, -1}}), n, E->cards[W.card].rx3 + (size_t)ki * MAXR * x3w_of(NC), nullptr, tag + 2);
 }
 static bool E_astage_off = getenv("DSV4_NOASTAGE") != nullptr;   // R9: old order (each card's whole share in turn)
+// Wave 2.2b: overlap owner's wq_b on prio_hi side stream c.sxc beside wkv + kv_tail + X1 push on non-kv/non-idx layers
+// (eliminates ~20 us/layer owner X2 lag across 32 layers = ~0.64 ms/pass; 100% bit-identical; DSV4_OWNER_WQB_OVL=0 off).
+static const bool E_own_wqb_ovl = seedtier::env_switch(getenv("DSV4_OWNER_WQB_OVL"), true);
 // [dsv4-200-chainA] X1a: the owner's bf16 qr to the peers (tag + 5), then each peer's stage 0 (pull, wq_b share)
 static void x1a_push(Engine* E, Card& c, const Layer& W, int l, int s, int n, int kind) {
     const unsigned tag = asplit_tag(E, l) + 5u;
@@ -716,7 +719,7 @@ static void x1a_push(Engine* E, Card& c, const Layer& W, int l, int s, int n, in
     }
     DCK(cudaSetDevice(c.dev));
 }
-static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind) {
+static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind, bool own_wqb_ovl = false) {
     const unsigned tag = asplit_tag(E, l);   // X1..X3 = + 0..2; R9 X4 / X5 = + 3 / + 4; [dsv4-200-chainA] X1a + 5
     const int oi = W.card, NC = (int)E->cards.size();
     const bool x1a = x1a_on(E, W, n);   // (the same decision as attention()'s: the peers' stage 0 is already queued)
@@ -750,6 +753,8 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         DCK(cudaSetDevice(k.dev));
         const Layer::AShare& A = W.ash[j];
         if (x1a && j != oi && stage == 0) return;   // [dsv4-200-chainA] queued by x1a_push
+        if (own_wqb_ovl && j == oi && stage == 0) return;   // Wave 2.2b: already running on c.sxc beside wkv + kv_tail + X1
+        if (own_wqb_ovl && j == oi && stage == 1) DCK(cudaStreamWaitEvent(k.st, k.ev_oxe, 0));
         if (stage == (x1a ? 1 : 0) && j != oi) {
             void* qp = qrb_on() ? (void*)k.qrb : (void*)k.qr;
             XSeg gp = x1a ? (nsel ? xseg({{A.ring, HD / 2, HD / 2, s, ARING - 1}, {k.sel, ITOPK, ITOPK, 0, -1}})
@@ -1340,12 +1345,25 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
             q_fp8(st, c.x, D, n, D, nullptr, 0, c.xb + (size_t)MAXR * 32768, D);   // past the region linq's own q_fp8 uses
         xq1 = c.xb + (size_t)MAXR * 32768;
     }
+    bool own_wqb_ovl = false;
     if (xq1 && x1a_on(E, W, n)) {   // [dsv4-200-chainA] X1a: q first, pushed, then the window KV
         float* y = c.f32tmp + (size_t)MAXR * D;   // [n][1280] (the fused path's scratch)
         linq(c, W.wq_a, c.x, D, n, y, QLR, 0, xq1);
         k_kv_tail<<<n, 256, 0, st>>>(nullptr, QLR, W.kv_norm, kind, s, kvb, 0, y, W.q_norm, c.qr,
                                      qb ? c.qrb : nullptr, s, kvm);   // n = 0: every block is a q-norm block (row = block)
         x1a_push(E, c, W, l, s, n, kind);
+        if (E_own_wqb_ovl && !tl_cap && c.sxc && c.ev_ox && c.ev_oxe && !is_kv_src(l) && !is_idx_src(l)) {
+            const Layer::AShare& A = W.ash[W.card];
+            const int h0 = A.g0 * AT_HG;
+            float* q = (float*)c.phase;
+            DCK(cudaEventRecord(c.ev_ox, st));
+            DCK(cudaStreamWaitEvent(c.sxc, c.ev_ox, 0));
+            const bool qu = linq(c, A.wq_b, c.qr, QLR, n, q + (size_t)h0 * HD, NH * HD, 0,
+                                 qrb_on() ? c.qrb : nullptr, c.sxc);
+            DCHECK(!qrb_on() || qu, "wq_b ovl: linq did not take the bf16 qr (n %d)", n);
+            DCK(cudaEventRecord(c.ev_oxe, c.sxc));
+            own_wqb_ovl = true;
+        }
         float* kv = c.ao;   // temporary [n][512] (ao is written at the end), as the unfused path
         linq(c, W.wkv, c.x, D, n, kv, HD, 0, xq1);
         k_kv_tail<<<n, 256, 0, st>>>(kv, HD, W.kv_norm, kind, s, kvb, 0, nullptr, nullptr, nullptr,
@@ -1390,7 +1408,7 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
     if (pf) pf_rec(E, W.card, 0, st, l, PK_CMPIDX);
     const int nsel = W.ratio ? *selk : 0;
     if (E->asplit && n <= MAXR && !W.dspark) {
-        attn_split(E, c, W, l, s, n, nsel, kind);
+        attn_split(E, c, W, l, s, n, nsel, kind, own_wqb_ovl);
         if (n <= MAXR) PP(l, 5, st);
         if (n <= MAXR) PP(l, 6, st);
         return;

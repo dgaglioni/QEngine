@@ -363,6 +363,8 @@ static void forward(Engine* E, int s, int n) {
             if (E->toks[s + i] >= IMG_TOKEN) memcpy(E->h_emb + (size_t)i * D, E->images.row(E->toks.data(), s + i), (size_t)D * 2);   // [dsv4-images] (prefill() has looked that it is there)
             else emb_row(E, E->toks[s + i], E->h_emb + (size_t)i * D);
     };
+    // Wave 2.2a: ensure previous pass's k_embed has finished reading E->h_emb before overwriting it (~0.5 us when already done)
+    if (E->cards[0].ev_emb) DCK(cudaEventSynchronize(E->cards[0].ev_emb));
     std::vector<std::thread> embt;
     int ns = 1;   // slices handed to threads: 1..ns-1
     try {
@@ -393,7 +395,8 @@ static void forward(Engine* E, int s, int n) {
     if (!embm) DCK(cudaMemcpyAsync(c0.d_embrow, E->h_emb, (size_t)n * D * 2, cudaMemcpyHostToDevice, c0.st));
     k_embed<<<cdiv((size_t)n * D, 256), 256, 0, c0.st>>>(embm ? E->h_emb : c0.d_embrow, n, c0.h, c0.pre);
     if (n > MAXR) pf_rec(E, 0, 0, c0.st, -1, PK_EMBED);
-    DCK(cudaStreamSynchronize(c0.st));   // h_emb reuse
+    if (c0.ev_emb && !(pf_on() && n > MAXR)) DCK(cudaEventRecord(c0.ev_emb, c0.st));   // Wave 2.2a: async h_emb reuse (zero L00 queue drain!)
+    else DCK(cudaStreamSynchronize(c0.st));
     if (pf_on() && n > MAXR) g_pf.embed += ms_since(pf_te);
     int selk = 0;
     E->ra_on = E->o.dump.empty() && ((n == 1 && E->runahead) || (n > 1 && n <= MAXR && E->ra_multi));

@@ -263,6 +263,7 @@
         DCK(cudaEventCreateWithFlags(&c.ev_dyn, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_brw, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_route, cudaEventDisableTiming));
+        if (k == 0) DCK(cudaEventCreateWithFlags(&c.ev_emb, cudaEventDisableTiming));
         if (E->has_images()) c.d_img = (uint8_t*)dmalloc((size_t)std::max(o.chunk, MAXR));   // [dsv4-images]
         DCK(cudaEventCreateWithFlags(&c.ev_eg, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_eg1, cudaEventDisableTiming));

@@ -275,9 +275,13 @@
                     DCK(cudaMemcpy(E->head_k[k], (const char*)h.data + (size_t)E->hr[k] * D * 2, nb, cudaMemcpyHostToDevice));
                 }
                 E->cards[k].d_hx = (float*)dmalloc((size_t)MAXR * D * 4);
-                // R10: own vocab slice (graph head); [dsv4-rel-q8] Q8_0 or hostx BF16: MAXR rows (slices computed locally,
-                // then copied as whole rows into the last card's logits)
-                if (k < NC - 1) E->cards[k].d_logits = (float*)dmalloc((size_t)(hq8 || E->hostx ? MAXR : 1) * V * 4);
+                // R10: own vocab slice (graph head); [dsv4-rel-q8] Q8_0 / hostx / Wave 2.3 local P2P BF16 head:
+                // allocate max(V, MAXR * N) floats (~775 KB/card) so graph head [0..V) and local split head [0..MAXR*N)
+                // both write locally and coalesce via cudaMemcpy2DAsync (zero 4-byte PCIe BAR1 remote stores!).
+                if (k < NC - 1) {
+                    const size_t nloc = std::max((size_t)V, (size_t)MAXR * (size_t)(E->hr[k + 1] - E->hr[k]));
+                    E->cards[k].d_logits = (float*)dmalloc((hq8 ? (size_t)MAXR * V : nloc) * 4);
+                }
                 DCK(cudaEventCreateWithFlags(&E->ev_hd[k], cudaEventDisableTiming));
             }
             DCK(cudaEventCreateWithFlags(&E->ev_hx, cudaEventDisableTiming));

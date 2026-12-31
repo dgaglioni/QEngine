@@ -319,7 +319,7 @@ struct Card {
     cudaEvent_t ev_hs = nullptr;    // [dsv4-pf9-hsum] this helper's dense partial sum complete (its stream)
     std::vector<cudaEvent_t> ev_hr;   // [dsv4-pf15-hsred] chunks of the helpers' combined sum done (its exchange stream)
     cudaEvent_t ev_cxq = nullptr, ev_cy = nullptr, ev_q = nullptr;   // [dsv4-pf2-cpu]: xq D2H done / the CPU rows' adds done (owner)
-    cudaEvent_t ev = nullptr, ev_route = nullptr;
+    cudaEvent_t ev = nullptr, ev_route = nullptr, ev_emb = nullptr;
     cudaEvent_t ev_brw = nullptr;                // R19: the borrowed slots' copy-back done (table updates wait on the GPU)
     cudaEvent_t ev_dyn = nullptr;                // R9: admissions' "after the victim's reads" (own event: the enqueue thread
                                                  // records ev at the hand-offs concurrently)

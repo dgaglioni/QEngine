@@ -227,22 +227,33 @@ void CpuLane::stop() {
 
 void CpuLane::worker(int id) {
     uint64_t seen = 0;
-    const int spin_iters = spin_us_ > 0 ? std::min(400000, spin_us_ * 60) : 0;
+    const auto spin_budget = std::chrono::microseconds(std::max(0, spin_us_));
     while (true) {
         uint64_t g;
+        bool timed_started = false;
+        std::chrono::steady_clock::time_point spin_t0;
         int spins = 0;
         while ((g = gen_.load(std::memory_order_acquire)) == seen) {
-            if (spins < spin_iters) {
+            if (spin_us_ > 0) {
+                if ((spins & 4095) == 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!timed_started) { spin_t0 = now; timed_started = true; }
+                    else if (now - spin_t0 >= spin_budget) goto sleep_wait;
+                }
                 ++spins;
                 __builtin_ia32_pause();
-            } else if (spins < spin_iters + 64) {
-                ++spins;
-                std::this_thread::yield();
-            } else {
-                sleepers_.fetch_add(1, std::memory_order_seq_cst);
-                gen_.wait(seen, std::memory_order_seq_cst);
-                sleepers_.fetch_sub(1, std::memory_order_seq_cst);
+                continue;
             }
+        sleep_wait:
+            for (int y = 0; y < 64 && (g = gen_.load(std::memory_order_acquire)) == seen; y++)
+                std::this_thread::yield();
+            if (g != seen) break;
+            sleepers_.fetch_add(1, std::memory_order_seq_cst);
+            gen_.wait(seen, std::memory_order_seq_cst);
+            sleepers_.fetch_sub(1, std::memory_order_seq_cst);
+            // Reset wall-clock budget only if woken spuriously, exiting immediately when g != seen.
+            timed_started = false;
+            spins = 0;
         }
         seen = g;
         if (quit_) return;

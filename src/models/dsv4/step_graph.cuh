@@ -199,6 +199,7 @@ static int decode_graph(Engine* E, int t) {
     auto tb0 = clk::now();
     static const bool dbg = getenv("DSV4_GDBG") != nullptr;
     if (dbg) logf_("graph step pos %d seq %d t %.3f\n", s, E->seq, std::chrono::duration<double>(clk::now().time_since_epoch()).count());
+    if (E->cards[0].ev_emb) DCK(cudaEventSynchronize(E->cards[0].ev_emb));
     emb_row(E, t, E->h_emb);   // read in place by the graph's k_embed (R17); the previous
     // step's head wait ordered the previous step's k_embed before this write
     eg_prefetch(E, s, 1);

@@ -326,7 +326,7 @@ static void dyn_update(Engine* E, Card& c, Layer& W, const int* ids, int n) {
         const bool second = (t - W.miss_t[e] <= E->o.dyn_window);
         W.miss_t[e] = t;
         if (!second) continue;
-        if (E->dyn_fp4 && !E->swap && nadm_layer >= g_adm_cap_l) continue;
+        if (g_adm_cap_l > 0 && E->dyn_fp4 && !E->swap && nadm_layer >= g_adm_cap_l) continue;
         if (nv && E->o.nv_cap > 0) {   // rate cap (NVMe bandwidth, R7 plan), burst of 4 tokens; split evenly over the
             // cards so that the first layers do not spend the whole engine's credit (review r7 M3)
             const float cap = E->o.nv_cap / (float)E->cards.size();

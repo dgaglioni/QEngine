@@ -96,13 +96,13 @@ struct XrayStepLayerDelta {
 // Adaptive 2-parameter verify-pass latency model T(R) = a + b * R + online acceptance calibration.
 // DSV4_DF_OPT=0: off (stock dspark_tau); 1: binned Huber WLS; 2: v2 RLS (anchored at R=1,6) + online cal_eff!
 struct DsparkOpt {
-    bool enabled = false;  // Opt-in via DSV4_DF_OPT=1|2
+    bool enabled = false;  // Opt-in via DSV4_DF_OPT=1|2 (default 0: stock dspark_tau=0.5 beats mode=2 on T=0.6 code)
     int mode = 0;          // 0=off, 1=binned WLS, 2=RLS + online cal_eff (GLM DFlashOpt v2)
     int k_min = 0;         // DSV4_DF_KMIN
-    double a = 11.0;       // fixed pass overhead ms (attention + dense + head + draft)
-    double b = 11.0;       // marginal cost per extra verify row ms (hybrid CPU cold MoE)
-    double a0 = 11.0, b0 = 11.0;
-    double bin_t[7] = {0.0, 22.0, 33.0, 44.0, 55.0, 66.0, 77.0};
+    double a = 15.0;       // fixed pass overhead ms (attention + dense + head + draft)
+    double b = 7.5;        // marginal cost per extra verify row ms (hybrid CPU cold MoE)
+    double a0 = 15.0, b0 = 7.5;
+    double bin_t[7] = {0.0, 22.5, 30.0, 37.5, 45.0, 52.5, 60.0};
     double bin_w[7] = {};
     double bin_decay = 0.985;
     double huber_delta = 15.0;
@@ -218,7 +218,7 @@ struct DsparkOpt {
         }
     }
 
-    int choose_nd(int max_nd, const float* raw_p) {
+    int peek_nd(int max_nd, const float* raw_p) const {
         max_nd = std::clamp(max_nd, 0, 5);
         const int lo_k = std::clamp(k_min, 0, max_nd);
         double best_rate = -1.0;
@@ -247,6 +247,11 @@ struct DsparkOpt {
                 best_k = k;
             }
         }
+        return best_k;
+    }
+
+    int choose_nd(int max_nd, const float* raw_p) {
+        const int best_k = peek_nd(max_nd, raw_p);
         k_hist[best_k]++;
         return best_k;
     }

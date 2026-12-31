@@ -143,12 +143,12 @@ static const int g_st_max = getenv("DSV4_SEEDTIER_MAX") ? std::max(0, atoi(geten
 static const bool g_st_local = seedtier::env_switch(getenv("DSV4_SEEDTIER_LOCAL"), true);
 static const bool g_st_chk = g_seedtier && seedtier::env_on(getenv("DSV4_SEEDTIER_CHK"));
 static const bool g_st_log = g_seedtier && seedtier::env_on(getenv("DSV4_SEEDTIER_LOG"));
-// P0-1.2 DualEMA (fast 0.85 + 0.15 * slow 0.999) — keeps steady-state hot experts protected while adapting to domain shifts
+// P0-1.2 DualEMA (fast 0.85 + 0.50 * slow 0.999) — keeps steady-state hot experts protected while adapting to domain shifts
 // (overridable via DSV4_DUAL_FAST / DSV4_DUAL_SW / DSV4_ADM_MINAGE / DSV4_ADM_CAP_L)
 static bool g_dual_ema = seedtier::env_switch(getenv("DSV4_DUAL_EMA"), true);
 static const float g_dual_fast = getenv("DSV4_DUAL_FAST") ? std::clamp((float)atof(getenv("DSV4_DUAL_FAST")), 0.50f, 0.999f) : 0.85f;
-static const float g_dual_sw = getenv("DSV4_DUAL_SW") ? std::clamp((float)atof(getenv("DSV4_DUAL_SW")), 0.0f, 2.0f) : 0.15f;
-static const int g_adm_cap_l = getenv("DSV4_ADM_CAP_L") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_L")), 1, 16) : 1;
+static const float g_dual_sw = getenv("DSV4_DUAL_SW") ? std::clamp((float)atof(getenv("DSV4_DUAL_SW")), 0.0f, 2.0f) : 0.50f;
+static const int g_adm_cap_l = getenv("DSV4_ADM_CAP_L") ? std::clamp(atoi(getenv("DSV4_ADM_CAP_L")), 0, 16) : 0;
 static inline int dyn_minage(const Engine* E) {
     static const int ov = getenv("DSV4_ADM_MINAGE") ? std::clamp(atoi(getenv("DSV4_ADM_MINAGE")), 1, 4) : 0;
     if (ov > 0) return ov;
@@ -598,22 +598,22 @@ static void cards_fatal() {
 // every row bitwise = k_gemv_bf16 = the one-row head. DSV4_NOHSTORE=1 = k_gemv_bf16
 static const bool g_hstore = getenv("DSV4_NOHSTORE") == nullptr;
 template <int R, int RPW>   // R23 (review r23 L2): the grid from RPW (8 RPW rows per block), never written twice
-static void launch_bf16s(const bf16* W, int N, const float* x, float* y, cudaStream_t st) {
-    k_gemv_bf16s<R, RPW><<<cdiv(N, 8 * RPW), 256, 0, st>>>(W, N, D, x, D, y, V);
+static void launch_bf16s(const bf16* W, int N, const float* x, float* y, int ldy, cudaStream_t st) {
+    k_gemv_bf16s<R, RPW><<<cdiv(N, 8 * RPW), 256, 0, st>>>(W, N, D, x, D, y, ldy);
 }
-static void head_rows_gemv(int m, const bf16* W, int N, const float* x, float* y, cudaStream_t st) {
+static void head_rows_gemv(int m, const bf16* W, int N, const float* x, float* y, cudaStream_t st, int ldy = V) {
     if (!g_hstore || m == 1) {
-        GEMV_DISPATCH(k_gemv_bf16, m, cdiv(N, 8), st, W, N, D, x, D, y, V);
+        GEMV_DISPATCH(k_gemv_bf16, m, cdiv(N, 8), st, W, N, D, x, D, y, ldy);
         return;
     }
     switch (m) {
-        case 2: launch_bf16s<2, 1>(W, N, x, y, st); break;
-        case 3: launch_bf16s<3, 4>(W, N, x, y, st); break;
-        case 4: launch_bf16s<4, 4>(W, N, x, y, st); break;
-        case 5: launch_bf16s<5, 4>(W, N, x, y, st); break;
-        case 6: launch_bf16s<6, 2>(W, N, x, y, st); break;
-        case 7: launch_bf16s<7, 4>(W, N, x, y, st); break;
-        case 8: launch_bf16s<8, 4>(W, N, x, y, st); break;
+        case 2: launch_bf16s<2, 1>(W, N, x, y, ldy, st); break;
+        case 3: launch_bf16s<3, 4>(W, N, x, y, ldy, st); break;
+        case 4: launch_bf16s<4, 4>(W, N, x, y, ldy, st); break;
+        case 5: launch_bf16s<5, 4>(W, N, x, y, ldy, st); break;
+        case 6: launch_bf16s<6, 2>(W, N, x, y, ldy, st); break;
+        case 7: launch_bf16s<7, 4>(W, N, x, y, ldy, st); break;
+        case 8: launch_bf16s<8, 4>(W, N, x, y, ldy, st); break;
         default: DCHECK(false, "head rows %d", m);
     }
 }

@@ -305,7 +305,7 @@ struct HwFingerprint {
         for (const auto& g : gpus) {
             ss << "|g" << g.index << ":" << g.uuid << ":" << g.pci_bus_id
                << ":sm" << g.sm_major << g.sm_minor << "x" << g.sm_count
-               << ":v" << g.vram_total_mib << ":pcie" << g.pcie_gen_cur << "x" << g.pcie_width_cur
+               << ":v" << g.vram_total_mib << ":pcie" << g.pcie_gen_max << "x" << g.pcie_width_cur
                << ":pl" << (int)std::llround(g.power_limit_w)
                << ":clk" << g.clock_gr_lock_min_mhz << "-" << g.clock_gr_lock_max_mhz
                << ":pm" << (g.persistence_mode ? 1 : 0)
@@ -353,6 +353,7 @@ struct GpuMetrics {
     double temp_idle_c = 0.0;
     double temp_peak_probe_c = 0.0;
     double pwr_peak_probe_w = 0.0;
+    int clock_gr_peak_probe_mhz = 0;
 };
 
 struct InterconnectMetrics {
@@ -463,9 +464,9 @@ inline std::vector<std::string> diff_fingerprints(const HwFingerprint& a, const 
             pushf(pfx + "identity changed (" + ga.name + "/" + ga.uuid + " -> " + gb.name + "/" + gb.uuid + ")");
         if (ga.pci_bus_id != gb.pci_bus_id)
             pushf(pfx + "PCI slot changed (" + ga.pci_bus_id + " -> " + gb.pci_bus_id + ")");
-        if (ga.pcie_gen_cur != gb.pcie_gen_cur || ga.pcie_width_cur != gb.pcie_width_cur)
-            pushf(pfx + "PCIe link changed (Gen" + std::to_string(ga.pcie_gen_cur) + " x" + std::to_string(ga.pcie_width_cur) +
-                  " -> Gen" + std::to_string(gb.pcie_gen_cur) + " x" + std::to_string(gb.pcie_width_cur) + ")");
+        if (ga.pcie_gen_max != gb.pcie_gen_max || ga.pcie_width_cur != gb.pcie_width_cur)
+            pushf(pfx + "PCIe link changed (Gen" + std::to_string(ga.pcie_gen_max) + " x" + std::to_string(ga.pcie_width_cur) +
+                  " -> Gen" + std::to_string(gb.pcie_gen_max) + " x" + std::to_string(gb.pcie_width_cur) + ")");
         if (std::llround(ga.power_limit_w) != std::llround(gb.power_limit_w)) {
             char buf[128];
             snprintf(buf, sizeof buf, "%spower limit changed (%.0f W -> %.0f W)", pfx.c_str(), ga.power_limit_w, gb.power_limit_w);
@@ -815,52 +816,81 @@ inline void probe_cpu_metrics(const HwFingerprint& fp, CpuMetrics& out) {
     (void)madvise(raw, BUF_B, MADV_HUGEPAGE);
     // Touch pages parallel across threads for clean NUMA first-touch
     const int max_t = std::clamp(fp.cpu_physical, 1, 64);
-    {
-        std::vector<std::thread> init_th;
-        for (int t = 0; t < max_t; t++) {
-            init_th.emplace_back([&, t]() {
-                size_t a = (BUF_B * (size_t)t) / (size_t)max_t;
-                size_t b = (BUF_B * (size_t)(t + 1)) / (size_t)max_t;
-                memset((uint8_t*)raw + a, (int)(t & 0xff), b - a);
-            });
-        }
-        for (auto& th : init_th) th.join();
+    // Persistent CPU-pinned barrier pool with PER-THREAD timing (immune to VM vCPU preemption & spans ALL CCDs!)
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<int> ready{0}, done{0};
+    std::atomic<bool> quit{false};
+    std::atomic<uint64_t> sink{0};
+    int cur_nt = max_t, cur_iters = 1;
+    size_t cur_sz = BUF_B;
+    std::vector<double> tbw((size_t)max_t, 0.0);
+    std::vector<std::thread> pool;
+    pool.reserve(max_t);
+    for (int t = 0; t < max_t; t++) {
+        int cpu_id = allowed[(size_t)t % allowed.size()];
+        pool.emplace_back([&, t, cpu_id]() {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            if (cpu_id >= 0 && cpu_id < CPU_SETSIZE) {
+                CPU_SET(cpu_id, &cs);
+                (void)pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+            }
+            // First-touch own slice of BUF_B on pinned core/NUMA domain
+            size_t a = (BUF_B * (size_t)t) / (size_t)max_t;
+            size_t b = (BUF_B * (size_t)(t + 1)) / (size_t)max_t;
+            memset((uint8_t*)raw + a, (int)(t & 0xff), b - a);
+            ready.fetch_add(1, std::memory_order_release);
+            uint64_t seen = 0;
+            while (true) {
+                uint64_t ep = epoch.load(std::memory_order_acquire);
+                while (ep == seen && !quit.load(std::memory_order_relaxed)) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    asm volatile("pause" ::: "memory");
+#endif
+                    ep = epoch.load(std::memory_order_acquire);
+                }
+                if (quit.load(std::memory_order_relaxed)) break;
+                seen = ep;
+                const int nt = cur_nt;
+                if (t < nt) {
+                    const size_t chunk = (cur_sz / (size_t)nt) & ~(size_t)511;
+                    const uint64_t* base = (const uint64_t*)((const uint8_t*)raw + (size_t)t * chunk);
+                    const size_t nw = chunk / 8;
+                    const int iters = cur_iters;
+                    auto t0 = std::chrono::steady_clock::now();
+                    uint64_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+                    for (int it = 0; it < iters; it++) {
+                        for (size_t i = 0; i + 3 < nw; i += 4) {
+                            acc0 += base[i];
+                            acc1 += base[i + 1];
+                            acc2 += base[i + 2];
+                            acc3 += base[i + 3];
+                        }
+                    }
+                    auto t1 = std::chrono::steady_clock::now();
+                    sink.fetch_xor(acc0 ^ acc1 ^ acc2 ^ acc3, std::memory_order_relaxed);
+                    double sec = std::chrono::duration<double>(t1 - t0).count();
+                    tbw[t] = sec > 1e-6 ? ((double)chunk * (double)iters / 1e9) / sec : 0.0;
+                    done.fetch_add(1, std::memory_order_release);
+                }
+            }
+        });
     }
+    while (ready.load(std::memory_order_acquire) < max_t) std::this_thread::yield();
 
     auto measure_stream_gbs = [&](int nt, size_t sz, int iters) -> double {
-        std::atomic<int> ready{0}, go{0};
-        std::atomic<uint64_t> sink{0};
-        std::vector<std::thread> ths;
-        ths.reserve(nt);
-        const size_t chunk = (sz / (size_t)nt) & ~(size_t)511;
-        for (int t = 0; t < nt; t++) {
-            ths.emplace_back([&, t]() {
-                const uint64_t* base = (const uint64_t*)((const uint8_t*)raw + (size_t)t * chunk);
-                const size_t nw = chunk / 8;
-                ready.fetch_add(1, std::memory_order_release);
-                while (!go.load(std::memory_order_acquire)) {}
-                uint64_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
-                for (int it = 0; it < iters; it++) {
-                    for (size_t i = 0; i + 3 < nw; i += 4) {
-                        acc0 += base[i];
-                        acc1 += base[i + 1];
-                        acc2 += base[i + 2];
-                        acc3 += base[i + 3];
-                    }
-                }
-                sink.fetch_xor(acc0 ^ acc1 ^ acc2 ^ acc3, std::memory_order_relaxed);
-            });
-        }
-        while (ready.load(std::memory_order_acquire) < nt) std::this_thread::yield();
-        auto t0 = std::chrono::steady_clock::now();
-        go.store(1, std::memory_order_release);
-        for (auto& th : ths) th.join();
-        auto t1 = std::chrono::steady_clock::now();
-        double sec = std::chrono::duration<double>(t1 - t0).count();
-        return sec > 1e-6 ? ((double)chunk * (double)nt * (double)iters / 1e9) / sec : 0.0;
+        cur_nt = nt;
+        cur_sz = sz;
+        cur_iters = iters;
+        done.store(0, std::memory_order_release);
+        epoch.fetch_add(1, std::memory_order_release);
+        while (done.load(std::memory_order_acquire) < nt) {}
+        std::vector<double> v(tbw.begin(), tbw.begin() + nt);
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2] * (double)nt;
     };
 
-    // Sweep thread counts
+    // Sweep thread counts (median of 3 reps after 1 warmup -> rock-steady DDR bandwidth curve)
     std::vector<int> cands = {1, 2, 4, 8, 12, 16, 20, 24, 27, 32, 40, 48, 64};
     std::vector<int> sweep;
     for (int c : cands) if (c <= max_t) sweep.push_back(c);
@@ -869,7 +899,10 @@ inline void probe_cpu_metrics(const HwFingerprint& fp, CpuMetrics& out) {
     double best_bw = 0.0;
     int best_t = max_t;
     for (int nt : sweep) {
-        double bw = measure_stream_gbs(nt, BUF_B, 2);
+        (void)measure_stream_gbs(nt, BUF_B, 1); // warmup
+        double v[3] = {measure_stream_gbs(nt, BUF_B, 2), measure_stream_gbs(nt, BUF_B, 2), measure_stream_gbs(nt, BUF_B, 2)};
+        std::sort(v, v + 3);
+        double bw = v[1];
         out.dram_bw_curve.push_back({nt, bw});
         if (bw > best_bw * 1.01) { best_bw = bw; best_t = nt; }
     }
@@ -877,25 +910,51 @@ inline void probe_cpu_metrics(const HwFingerprint& fp, CpuMetrics& out) {
     out.dram_optimal_threads = best_t;
     out.dram_full_lane_gbs = out.dram_bw_curve.empty() ? best_bw : out.dram_bw_curve.back().gbs;
 
-    // L3 working-set knee probe (detects real aggregate L3 even on flattened KVM/ESXi VMs)
-    const int l3_nt = std::min(max_t, std::max(4, best_t));
-    double dram_ref = std::max(1.0, measure_stream_gbs(l3_nt, 512ULL << 20, 2));
-    double bw_small = measure_stream_gbs(l3_nt, 16ULL << 20, 16);
-    out.l3_bw_gbs = bw_small;
+    // L3 working-set knee probe on ALL physical cores so EVERY CCD's L3 slice is spanned (fixes flat-VM EPYC/Xeon!)
+    // Warmup + 3-rep median per-thread BW cleanly separates L3 (~800 GB/s) from DRAM (~140 GB/s) with zero VM preemption jitter.
+    auto med3_stream = [&](int nt, size_t sz, int iters) -> double {
+        (void)measure_stream_gbs(nt, sz, std::max(1, iters / 2)); // warm into cache
+        double v[3] = {measure_stream_gbs(nt, sz, iters), measure_stream_gbs(nt, sz, iters), measure_stream_gbs(nt, sz, iters)};
+        std::sort(v, v + 3);
+        return v[1];
+    };
+    const int l3_nt = max_t;
+    double dram_ref = std::max(1.0, med3_stream(l3_nt, 512ULL << 20, 4));
+    // Skip working sets <= ~0.75 MiB/core (those fit inside per-core L2!) when estimating pure L3 bandwidth plateau
+    const int l2_guard_mb = std::max(16, (l3_nt * 3) / 4);
     const int sizes_mb[] = {16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 320, 384};
+    constexpr int NSZ = (int)(sizeof(sizes_mb) / sizeof(sizes_mb[0]));
+    double bws[NSZ] = {};
+    double peak_l3_bw = 0.0;
+    for (int i = 0; i < NSZ; i++) {
+        int smb = sizes_mb[i];
+        int iters = std::max(4, 2048 / smb);
+        bws[i] = med3_stream(l3_nt, (size_t)smb << 20, iters);
+        if (smb > l2_guard_mb && bws[i] > peak_l3_bw) peak_l3_bw = bws[i];
+    }
+    if (peak_l3_bw <= 0.0) peak_l3_bw = bws[0];
+    out.l3_bw_gbs = peak_l3_bw;
     int knee_mb = out.l3_sysfs_mib > 0 ? out.l3_sysfs_mib : 32;
-    if (bw_small > dram_ref * 1.35) {
-        const double thresh = dram_ref * 1.25;
-        for (int smb : sizes_mb) {
-            int iters = std::max(2, 256 / smb);
-            double bw = measure_stream_gbs(l3_nt, (size_t)smb << 20, iters);
-            if (bw >= thresh) knee_mb = smb;
-            else break;
+    if (peak_l3_bw > dram_ref * 1.40) {
+        // Halfway between DRAM floor and L3 plateau cleanly nails the exact cliff (e.g. 192->224 MiB on 6-CCD EPYC!)
+        // Scan all sizes without premature single-point early break so a transient dip at 32 MiB never hides 48..192 MiB.
+        const double thresh = dram_ref + 0.48 * (peak_l3_bw - dram_ref);
+        int consec_below = 0;
+        for (int i = 0; i < NSZ; i++) {
+            if (bws[i] >= thresh) {
+                knee_mb = sizes_mb[i];
+                consec_below = 0;
+            } else if (sizes_mb[i] > l2_guard_mb) {
+                if (++consec_below >= 2) break;
+            }
         }
     }
     out.l3_probed_mib = knee_mb;
     out.l3_effective_mib = out.l3_flat_vm ? std::max(out.l3_sysfs_mib, out.l3_probed_mib)
                                           : (out.l3_sysfs_mib > 0 ? out.l3_sysfs_mib : out.l3_probed_mib);
+    quit.store(true, std::memory_order_release);
+    epoch.fetch_add(1, std::memory_order_release);
+    for (auto& th : pool) th.join();
     munmap(raw, BUF_B);
 }
 
@@ -1101,7 +1160,8 @@ inline std::string serialize_hw_profile(const HwProfile& p) {
            << ", \"tc_fp16_tflops\": " << g.tc_fp16_tflops << ", \"tc_int8_tops\": " << g.tc_int8_tops
            << ", \"kernel_launch_us\": " << g.kernel_launch_us << ", \"graph_launch_us\": " << g.graph_launch_us
            << ", \"temp_idle_c\": " << g.temp_idle_c << ", \"temp_peak_probe_c\": " << g.temp_peak_probe_c
-           << ", \"pwr_peak_probe_w\": " << g.pwr_peak_probe_w << "}"
+           << ", \"pwr_peak_probe_w\": " << g.pwr_peak_probe_w
+           << ", \"clock_gr_peak_probe_mhz\": " << g.clock_gr_peak_probe_mhz << "}"
            << (i + 1 < p.gpus.size() ? "," : "") << "\n";
     }
     ss << "  ],\n";
@@ -1239,6 +1299,7 @@ inline bool parse_hw_profile(const std::string& raw, HwProfile& p) {
                 gm.temp_idle_c = dget(jg, "temp_idle_c");
                 gm.temp_peak_probe_c = dget(jg, "temp_peak_probe_c");
                 gm.pwr_peak_probe_w = dget(jg, "pwr_peak_probe_w");
+                gm.clock_gr_peak_probe_mhz = (int)iget(jg, "clock_gr_peak_probe_mhz");
                 p.gpus.push_back(gm);
             }
         }
@@ -1294,9 +1355,14 @@ inline void print_hw_profile_summary(const HwProfile& p, FILE* out = stderr) {
         std::string caps;
         for (size_t i = 0; i < p.fp.gpus.size(); i++) {
             const auto& g = p.fp.gpus[i];
-            char b[96];
-            snprintf(b, sizeof b, "%sG%d:PL=%.0fW%s", i ? "," : "", g.index, g.power_limit_w,
-                     g.power_cap_active ? "(cap)" : "");
+            int pk_clk = (i < p.gpus.size()) ? p.gpus[i].clock_gr_peak_probe_mhz : 0;
+            char b[128];
+            if (pk_clk > 0)
+                snprintf(b, sizeof b, "%sG%d:PL=%.0fW%s@%dMHz", i ? "," : "", g.index, g.power_limit_w,
+                         g.power_cap_active ? "(cap)" : "", pk_clk);
+            else
+                snprintf(b, sizeof b, "%sG%d:PL=%.0fW%s", i ? "," : "", g.index, g.power_limit_w,
+                         g.power_cap_active ? "(cap)" : "");
             caps += b;
         }
         double mean_hbm = 0.0, mean_bf16 = 0.0;

@@ -49,11 +49,11 @@ __global__ void k_pt_l2_read(const uint4* __restrict__ src, size_t n4, int iters
     uint64_t acc = 0;
     for (int it = 0; it < iters; it++) {
         for (size_t i = tid; i < n4; i += step) {
-            uint4 v = src[i];
-            acc ^= (uint64_t)v.x + (uint64_t)v.z;
+            uint4 v = __ldg(src + i);
+            acc ^= ((uint64_t)v.x + ((uint64_t)v.y << 1) + ((uint64_t)v.z << 2) + ((uint64_t)v.w << 3));
         }
     }
-    if (tid == 0 && acc == 0xdeadbeefcafebabeULL) *sink = acc;
+    if (acc == 0xdeadbeefcafebabeULL) sink[blockIdx.x] = acc;
 }
 
 // SM-posted streaming P2P push (st.global.cs.v4.u32) — measures real non-copy-engine P2P write speed
@@ -73,29 +73,39 @@ __global__ void k_pt_p2p_sm_pull(const uint4* __restrict__ remote_src, uint4* __
     for (; i < n4; i += step) local_dst[i] = remote_src[i];
 }
 
-// Multi-GPU decode ring micro-kernels (matches QEngine LL12 / BF16x8 decode collective pattern)
-__global__ void k_pt_ring_push(const uint4* __restrict__ src, uint4* __restrict__ dst, int n4, uint32_t tag) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n4) {
-        uint4 v = src[i];
-        v.w = tag;
-        asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
-                     :: "l"(dst + i), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+// Persistent multi-hop GPU decode ring kernel (1 block/GPU, zero CPU relaunch overhead across hops!)
+// Measures true wire-to-wire P2P VRAM vs Host-pinned collective latency matching QEngine's CUDA-graphed xring.
+__global__ void k_pt_ring_loop(const uint4* __restrict__ src_data, uint4* __restrict__ dst_peer,
+                               const uint4* __restrict__ src_peer, uint4* __restrict__ dst_local,
+                               int n4, int nw, int nr, uint32_t tag0, unsigned long long* __restrict__ cyc_out) {
+    const int tid = threadIdx.x;
+    const int ntot = nw + nr;
+    unsigned long long t0 = 0;
+    for (int r = 0; r < ntot; r++) {
+        if (r == nw && tid == 0) t0 = clock64();
+        const uint32_t tag = tag0 + (uint32_t)r;
+        const size_t base = (size_t)(r & 3) * (size_t)n4;
+        // Push 8 KB payload with tag to next card (P2P VRAM or Host-pinned)
+        for (int i = tid; i < n4; i += blockDim.x) {
+            uint4 v = src_data[i];
+            v.w = tag;
+            asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                         :: "l"(dst_peer + base + i), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+        }
+        // Poll-wait for previous card's 8 KB payload with matching tag
+        for (int i = tid; i < n4; i += blockDim.x) {
+            uint4 v;
+            unsigned long long spin = 0;
+            do {
+                asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src_peer + base + i));
+                if (++spin > 200000000ULL) break;
+            } while (v.w != tag);
+            dst_local[i] = v;
+        }
+        __syncthreads();
     }
-}
-
-__global__ void k_pt_ring_pull(const uint4* __restrict__ src, uint4* __restrict__ dst, int n4, uint32_t tag) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n4) {
-        uint4 v;
-        unsigned long long spin = 0;
-        do {
-            asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
-                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src + i));
-            if (++spin > 200000000ULL) break; // safety guard against deadlock
-        } while (v.w != tag);
-        dst[i] = v;
-    }
+    if (tid == 0 && cyc_out) *cyc_out = clock64() - t0;
 }
 
 // 0-AVX DDR4/DDR5 Contention Generator (for realistic loaded PCIe & collective measurements)
@@ -325,11 +335,11 @@ inline void probe_gpus_and_interconnect_cuda(const HwFingerprint& fp, std::vecto
             gm.hbm_write_gbs = time_op([&]() { k_pt_hbm_write<<<blocks, 256, 0, st>>>(db, n4, 0x9abcdef0u); }, 10, (double)HBM_B);
             gm.hbm_copy_gbs  = time_op([&]() { k_pt_hbm_copy<<<blocks, 256, 0, st>>>(da, db, n4); }, 10, 2.0 * (double)HBM_B);
 
-            // L2 read bandwidth (half L2 size)
+            // L2 read bandwidth (half L2 size, 64 passes to keep timing > 0.3 ms)
             const size_t l2_b = std::clamp<size_t>((size_t)gfp.l2_bytes / 2, 1ULL << 20, 32ULL << 20) & ~(size_t)255;
-            gm.l2_read_gbs = time_op([&]() { k_pt_l2_read<<<blocks, 256, 0, st>>>(da, l2_b / 16, 16, dsink); }, 7, 16.0 * (double)l2_b);
+            gm.l2_read_gbs = time_op([&]() { k_pt_l2_read<<<blocks, 256, 0, st>>>(da, l2_b / 16, 64, dsink); }, 7, 64.0 * (double)l2_b);
 
-            // Kernel & CUDA Graph launch latency (us)
+            // Kernel & CUDA Graph single-launch overhead (us)
             {
                 for (int i = 0; i < 50; i++) k_pt_noop<<<1, 1, 0, st>>>();
                 cudaStreamSynchronize(st);
@@ -341,13 +351,14 @@ inline void probe_gpus_and_interconnect_cuda(const HwFingerprint& fp, std::vecto
 
                 cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    for (int i = 0; i < 100; i++) k_pt_noop<<<1, 1, 0, st>>>();
+                    k_pt_noop<<<1, 1, 0, st>>>();
                     if (cudaStreamEndCapture(st, &gr) == cudaSuccess && cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0) == cudaSuccess) {
-                        cudaGraphLaunch(ge, st); cudaStreamSynchronize(st);
-                        auto gt0 = std::chrono::steady_clock::now();
-                        for (int i = 0; i < 50; i++) cudaGraphLaunch(ge, st);
+                        for (int i = 0; i < 20; i++) cudaGraphLaunch(ge, st);
                         cudaStreamSynchronize(st);
-                        gm.graph_launch_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - gt0).count() / 50.0;
+                        auto gt0 = std::chrono::steady_clock::now();
+                        for (int i = 0; i < 500; i++) cudaGraphLaunch(ge, st);
+                        cudaStreamSynchronize(st);
+                        gm.graph_launch_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - gt0).count() / 500.0;
                         cudaGraphExecDestroy(ge);
                     }
                     if (gr) cudaGraphDestroy(gr);
@@ -381,9 +392,10 @@ inline void probe_gpus_and_interconnect_cuda(const HwFingerprint& fp, std::vecto
                                 if (ms > 0.01f) tflops.push_back((flops / 1e12) / ((double)ms / 1e3));
                             }
                             if (nh) {
-                                unsigned tv = 0, pv = 0;
+                                unsigned tv = 0, pv = 0, cv = 0;
                                 if (nvml.temp && nvml.temp(nh, 0, &tv) == 0) gm.temp_peak_probe_c = std::max(gm.temp_peak_probe_c, (double)tv);
                                 if (nvml.pcur && nvml.pcur(nh, &pv) == 0) gm.pwr_peak_probe_w = std::max(gm.pwr_peak_probe_w, (double)pv / 1000.0);
+                                if (nvml.cur_clk && nvml.cur_clk(nh, 0, &cv) == 0) gm.clock_gr_peak_probe_mhz = std::max(gm.clock_gr_peak_probe_mhz, (int)cv);
                             }
                         }
                         return median_val(tflops);
@@ -559,44 +571,42 @@ inline void probe_gpus_and_interconnect_cuda(const HwFingerprint& fp, std::vecto
         ic_out.p2p_lat_mean_us = mean_of(lat_v);
     }
 
-    // 4. Multi-card Decode Ring (8 KB payload): P2P vs Host, idle & loaded
+    // 4. Multi-card Decode Ring (8 KB payload): P2P vs Host, idle & loaded (persistent in-kernel loop — zero CPU launch overhead!)
     if (pok && n >= 2) {
         constexpr int W = 512; // 8 KB (512 uint4)
-        constexpr int NW = 4, NR = 32, NS = NW + NR;
+        constexpr int NSLOTS = 4;
+        constexpr int NW = 8;
         uint4* hring = nullptr;
         std::vector<uint4*> rrx(n, nullptr);
-        bool rok = (cudaHostAlloc((void**)&hring, (size_t)W * 16 * n * NS, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess);
-        if (rok) memset(hring, 0, (size_t)W * 16 * n * NS);
+        bool rok = (cudaHostAlloc((void**)&hring, (size_t)W * 16 * n * NSLOTS, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess);
+        if (rok) memset(hring, 0, (size_t)W * 16 * n * NSLOTS);
         for (int k = 0; k < n && rok; k++) {
             cudaSetDevice(fp.gpus[k].index);
-            if (cudaMalloc(&rrx[k], (size_t)W * 16 * n * NS) != cudaSuccess) { rok = false; cudaGetLastError(); }
-            else cudaMemset(rrx[k], 0, (size_t)W * 16 * n * NS);
+            if (cudaMalloc(&rrx[k], (size_t)W * 16 * NSLOTS) != cudaSuccess) { rok = false; cudaGetLastError(); }
+            else cudaMemset(rrx[k], 0, (size_t)W * 16 * NSLOTS);
         }
         auto bench_ring = [&](bool use_host, uint32_t tag0) -> double {
-            auto run_range = [&](int r0, int r1) {
-                for (int r = r0; r < r1; r++) {
-                    uint32_t tag = tag0 + (uint32_t)r;
-                    size_t slot = (size_t)r * (size_t)n * (size_t)W;
-                    for (int k = 0; k < n; k++) {
-                        cudaSetDevice(fp.gpus[k].index);
-                        int nxt = (k + 1) % n;
-                        uint4* dst = use_host ? (hring + slot + (size_t)k * W) : (rrx[nxt] + slot + (size_t)k * W);
-                        k_pt_ring_push<<<W / 128, 128, 0, st[k]>>>((const uint4*)dbuf[k], dst, W, tag);
-                    }
-                    for (int k = 0; k < n; k++) {
-                        cudaSetDevice(fp.gpus[k].index);
-                        int prv = (k + n - 1) % n;
-                        const uint4* src = use_host ? (hring + slot + (size_t)prv * W) : (rrx[k] + slot + (size_t)prv * W);
-                        k_pt_ring_pull<<<W / 128, 128, 0, st[k]>>>(src, (uint4*)dbuf[k] + W, W, tag);
-                    }
-                }
-            };
-            run_range(0, NW);
-            for (int k = 0; k < n; k++) { cudaSetDevice(fp.gpus[k].index); cudaStreamSynchronize(st[k]); }
-            auto t0 = std::chrono::steady_clock::now();
-            run_range(NW, NS);
-            for (int k = 0; k < n; k++) { cudaSetDevice(fp.gpus[k].index); cudaStreamSynchronize(st[k]); }
-            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / (double)NR;
+            // Measure 128 hops vs 64 hops and subtract launch overhead, OR run 128 hops directly (launch ~10 us / 128 < 0.08 us!)
+            constexpr int NR2 = 128;
+            for (int k = 0; k < n; k++) {
+                cudaSetDevice(fp.gpus[k].index);
+                int nxt = (k + 1) % n;
+                int prv = (k + n - 1) % n;
+                uint4* dst = use_host ? (hring + (size_t)k * NSLOTS * W) : rrx[nxt];
+                const uint4* src = use_host ? (hring + (size_t)prv * NSLOTS * W) : rrx[k];
+                cudaEventRecord(e0[k], st[k]);
+                k_pt_ring_loop<<<1, 128, 0, st[k]>>>((const uint4*)dbuf[k], dst, src, (uint4*)dbuf[k] + W, W, NW, NR2, tag0, nullptr);
+                cudaEventRecord(e1[k], st[k]);
+            }
+            float max_ms = 0.f;
+            for (int k = 0; k < n; k++) {
+                cudaSetDevice(fp.gpus[k].index);
+                cudaStreamSynchronize(st[k]);
+                float ms = 0.f;
+                cudaEventElapsedTime(&ms, e0[k], e1[k]);
+                if (ms > max_ms) max_ms = ms;
+            }
+            return ((double)max_ms * 1000.0) / (double)(NW + NR2);
         };
         if (rok) {
             ic_out.ring_host_idle_us = bench_ring(true, 0x51000001u);

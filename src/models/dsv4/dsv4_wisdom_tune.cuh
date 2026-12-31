@@ -20,10 +20,14 @@ static void fit_linear_ab(const std::vector<double>& xs, const std::vector<doubl
     a = (sy - b * sx) / (double)n;
 }
 
-// Measure CPU MXFP4 multi-row kernel throughput (M = 1, 2, 4, 8) + L3-warm vs cold-DDR ratio using real CpuLane!
+// Measure CPU MXFP4 multi-row kernel throughput (M = 1, 2, 4, 6) + L3-warm vs cold-DDR ratio using real CpuLane!
 static void l2_bench_cpu_mxfp4(const qe_pt::HwProfile& hw, const CpuCoreMap& cmap, WisdomBench& b) {
     if (cmap.lane_cpus.size() < 2) return;
-    constexpr int NEXP = 16; // 16 * 18.80 MB = 300.8 MB (> L3 -> cold DDR sweep)
+    // CpuLane has fixed internal limits: R <= MAXR (6) and nj <= MAXR * TOPK (36).
+    // Sweep 3 sequential batches of 6 distinct experts (18 * 18.80 MB = 338.4 MB >> L3) so every batch has nj <= 36!
+    constexpr int NBATCH = 3;
+    constexpr int E_PER_B = 6;
+    constexpr int NEXP = NBATCH * E_PER_B; // 18 experts = 338.4 MB
     const size_t xb = expert_bytes(XF_FP4);
     const size_t tot_b = (size_t)NEXP * xb;
     void* raw = mmap(nullptr, tot_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -36,44 +40,67 @@ static void l2_bench_cpu_mxfp4(const qe_pt::HwProfile& hw, const CpuCoreMap& cma
     std::vector<float> xq((size_t)MAXR * D, 0.05f);
     std::vector<float> y((size_t)MAXR * D, 0.0f);
 
-    const int ms[4] = {1, 2, 4, 8};
+    // Warm up all pinned CpuLane workers so first timed M=1 rep has zero thread-wakeup / cold-page stall
+    {
+        std::vector<CpuJob> warm_j;
+        warm_j.reserve(E_PER_B);
+        for (int e = 0; e < E_PER_B; e++) {
+            CpuJob j{}; j.base = (const uint8_t*)raw + (size_t)e * xb; j.fmt = XF_FP4; j.row = 0; j.w = 0.25f;
+            warm_j.push_back(j);
+        }
+        for (int w = 0; w < 4; w++) lane.run(1, xq.data(), (int)warm_j.size(), warm_j.data(), y.data());
+    }
+
+    const int ms[4] = {1, 2, 4, MAXR}; // {1, 2, 4, 6}
     for (int mi = 0; mi < 4; mi++) {
         const int M = ms[mi];
-        std::vector<CpuJob> jobs;
-        jobs.reserve((size_t)NEXP * M);
-        for (int e = 0; e < NEXP; e++) {
-            const uint8_t* base = (const uint8_t*)raw + (size_t)e * xb;
-            for (int r = 0; r < M; r++) {
-                CpuJob j{};
-                j.base = base;
-                j.fmt = XF_FP4;
-                j.row = r;
-                j.w = 0.25f;
-                jobs.push_back(j);
+        std::vector<CpuJob> batches[NBATCH];
+        for (int bi = 0; bi < NBATCH; bi++) {
+            batches[bi].reserve((size_t)E_PER_B * M);
+            for (int e = 0; e < E_PER_B; e++) {
+                const uint8_t* base = (const uint8_t*)raw + (size_t)(bi * E_PER_B + e) * xb;
+                for (int r = 0; r < M; r++) {
+                    CpuJob j{};
+                    j.base = base;
+                    j.fmt = XF_FP4;
+                    j.row = r;
+                    j.w = 0.25f;
+                    batches[bi].push_back(j);
+                }
             }
         }
-        lane.run(M, xq.data(), (int)jobs.size(), jobs.data(), y.data());
-        std::vector<double> gbs;
-        for (int rep = 0; rep < 3; rep++) {
+        // Warmup pass
+        for (int bi = 0; bi < NBATCH; bi++)
+            lane.run(M, xq.data(), (int)batches[bi].size(), batches[bi].data(), y.data());
+        // Best of 4 reps (2 full cold sweeps = 677 MB/rep) -> immune to single VM vCPU preemption spikes!
+        double best_gbs = 0.0;
+        const int npass = (M == 1) ? 2 : 1;
+        for (int rep = 0; rep < 4; rep++) {
             auto t0 = clk::now();
-            lane.run(M, xq.data(), (int)jobs.size(), jobs.data(), y.data());
+            for (int ps = 0; ps < npass; ps++) {
+                for (int bi = 0; bi < NBATCH; bi++)
+                    lane.run(M, xq.data(), (int)batches[bi].size(), batches[bi].data(), y.data());
+            }
             double sec = ms_since(t0) / 1e3;
-            if (sec > 1e-6) gbs.push_back(((double)tot_b / 1e9) / sec);
+            if (sec > 1e-6) best_gbs = std::max(best_gbs, ((double)tot_b * (double)npass / 1e9) / sec);
         }
-        b.cpu_mxfp4_m_gbs[mi] = qe_pt::median_val(gbs);
+        b.cpu_mxfp4_m_gbs[mi] = best_gbs;
     }
 
     if (b.cpu_mxfp4_m_gbs[0] > 1.0) {
         CpuJob j1{};
         j1.base = (const uint8_t*)raw;
         j1.fmt = XF_FP4; j1.row = 0; j1.w = 1.0f;
-        for (int i = 0; i < 4; i++) lane.run(1, xq.data(), 1, &j1, y.data());
-        auto t0 = clk::now();
+        for (int i = 0; i < 6; i++) lane.run(1, xq.data(), 1, &j1, y.data());
+        double best_warm = 0.0;
         constexpr int NWARM = 12;
-        for (int i = 0; i < NWARM; i++) lane.run(1, xq.data(), 1, &j1, y.data());
-        double sec = ms_since(t0) / 1e3;
-        double warm_gbs = sec > 1e-6 ? (((double)xb * NWARM) / 1e9) / sec : 0.0;
-        if (warm_gbs > 1.0) b.cpu_l3_warm_speedup = std::clamp(warm_gbs / b.cpu_mxfp4_m_gbs[0], 0.5, 6.0);
+        for (int rep = 0; rep < 3; rep++) {
+            auto t0 = clk::now();
+            for (int i = 0; i < NWARM; i++) lane.run(1, xq.data(), 1, &j1, y.data());
+            double sec = ms_since(t0) / 1e3;
+            if (sec > 1e-6) best_warm = std::max(best_warm, (((double)xb * NWARM) / 1e9) / sec);
+        }
+        if (best_warm > 1.0) b.cpu_l3_warm_speedup = std::clamp(best_warm / b.cpu_mxfp4_m_gbs[0], 0.5, 4.0);
     }
 
     lane.stop();
@@ -105,15 +132,25 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
     }
     cublasSetStream(blas, st);
 
-    auto time_us = [&](auto fn, int warmup, int reps) -> double {
+    auto time_us = [&](const char* tag, auto fn, int warmup, int reps) -> double {
         for (int i = 0; i < warmup; i++) fn();
         cudaStreamSynchronize(st);
+        cudaError_t we = cudaGetLastError();
+        if (we != cudaSuccess) {
+            fprintf(stderr, "[perf-tuner] L2 micro-bench '%s' CUDA error: %s\n", tag, cudaGetErrorString(we));
+            return 0.0;
+        }
         std::vector<double> us;
         for (int i = 0; i < reps; i++) {
             cudaEventRecord(e0, st);
             fn();
             cudaEventRecord(e1, st);
             cudaEventSynchronize(e1);
+            cudaError_t er = cudaGetLastError();
+            if (er != cudaSuccess) {
+                fprintf(stderr, "[perf-tuner] L2 micro-bench '%s' CUDA error: %s\n", tag, cudaGetErrorString(er));
+                return 0.0;
+            }
             float ms = 0.f;
             cudaEventElapsedTime(&ms, e0, e1);
             if (ms > 0.0001f) us.push_back((double)ms * 1000.0);
@@ -128,17 +165,18 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
     bf16* d_deq = nullptr;         // INTER * D bf16
     bf16* d_xbf = nullptr;         // 256 * D bf16
     float* d_xf = nullptr;         // 256 * D fp32
-    float* d_y = nullptr;          // 256 * 2 * INTER fp32
+    float* d_y = nullptr;          // 256 * max(D, 2*INTER) fp32
     bf16* d_headW = nullptr;       // V_sl * D bf16
     float* d_logits = nullptr;     // MAXR * V_sl fp32
     int* d_rows = nullptr;         // 256 ints
     float* d_rwt = nullptr;        // 256 floats
 
+    const size_t Y_COLS = (size_t)std::max(D, 2 * INTER);
     bool ok = (cudaMalloc(&d_exp, XB * 2) == cudaSuccess &&
                cudaMalloc(&d_deq, (size_t)INTER * D * 2) == cudaSuccess &&
                cudaMalloc(&d_xbf, (size_t)256 * D * 2) == cudaSuccess &&
                cudaMalloc(&d_xf, (size_t)256 * D * 4) == cudaSuccess &&
-               cudaMalloc(&d_y, (size_t)256 * 2 * INTER * 4) == cudaSuccess &&
+               cudaMalloc(&d_y, (size_t)256 * Y_COLS * 4) == cudaSuccess &&
                cudaMalloc(&d_headW, (size_t)V_sl * D * 2) == cudaSuccess &&
                cudaMalloc(&d_logits, (size_t)MAXR * V_sl * 4) == cudaSuccess &&
                cudaMalloc(&d_rows, 256 * sizeof(int)) == cudaSuccess &&
@@ -157,7 +195,7 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
         cudaStreamSynchronize(st);
 
         // ---- 1. k_deq_fp4_frag + cuBLAS BF16 Expert Cost Fit ----
-        b.gpu_deq_fp4_us = time_us([&]() {
+        b.gpu_deq_fp4_us = time_us("deq_fp4", [&]() {
             k_deq_fp4_frag<<<(INTER / 16) * (D / 64), 256, 0, st>>>(d_exp, INTER, D, d_deq);
         }, 3, 10);
 
@@ -165,7 +203,7 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
         std::vector<double> cb_x, cb_y;
         const float alpha = 1.f, beta = 0.f;
         for (int m : cb_ms) {
-            double us = time_us([&]() {
+            double us = time_us("cublas_exp", [&]() {
                 k_deq_fp4_frag<<<(INTER / 16) * (D / 64), 256, 0, st>>>(d_exp, INTER, D, d_deq);
                 cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, INTER, m, D, &alpha, d_deq, CUDA_R_16BF, D,
                              d_xbf, CUDA_R_16BF, D, &beta, d_y, CUDA_R_32F, INTER, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -198,11 +236,11 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
         for (int m : fx_ms) {
             const dim3 g13(INTER / 16, cdiv(m, 8));
             const dim3 g2(D / 16, cdiv(m, 8));
-            double us_frag = time_us([&]() {
+            double us_frag = time_us("fx_fp4_frag", [&]() {
                 k_fx_fp4_w13<true><<<g13, 128, 0, st>>>(d_exp, nullptr, d_exp + MX_MB, nullptr, d_xbf, d_rows, d_rwt, m, d_y);
                 k_fx_fp4_w2<true><<<g2, 128, 0, st>>>(d_exp + 2 * MX_MB, nullptr, d_xbf, m, d_y);
             }, 2, 7);
-            double us_canon = time_us([&]() {
+            double us_canon = time_us("fx_fp4_canon", [&]() {
                 k_fx_fp4_w13<false><<<g13, 128, 0, st>>>(w1_q, w1_s, w3_q, w3_s, d_xbf, d_rows, d_rwt, m, d_y);
                 k_fx_fp4_w2<false><<<g2, 128, 0, st>>>(w2_q, w2_s, d_xbf, m, d_y);
             }, 2, 7);
@@ -222,28 +260,28 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
             double u_bf = 0.0, u_mm = 0.0;
             switch (r) {
                 case 1:
-                    u_bf = time_us([&]() { k_gemv_bf16s<1, 2><<<cdiv(V_sl, 16), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
-                    u_mm = time_us([&]() { head_mma_launch<1>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
+                    u_bf = time_us("head_bf16_r1", [&]() { k_gemv_bf16s<1, 2><<<cdiv(V_sl, 16), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
+                    u_mm = time_us("head_mma_r1", [&]() { head_mma_launch<1>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
                     break;
                 case 2:
-                    u_bf = time_us([&]() { k_gemv_bf16s<2, 4><<<cdiv(V_sl, 32), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
-                    u_mm = time_us([&]() { head_mma_launch<2>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
+                    u_bf = time_us("head_bf16_r2", [&]() { k_gemv_bf16s<2, 4><<<cdiv(V_sl, 32), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
+                    u_mm = time_us("head_mma_r2", [&]() { head_mma_launch<2>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
                     break;
                 case 3:
-                    u_bf = time_us([&]() { k_gemv_bf16s<3, 4><<<cdiv(V_sl, 32), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
-                    u_mm = time_us([&]() { head_mma_launch<3>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
+                    u_bf = time_us("head_bf16_r3", [&]() { k_gemv_bf16s<3, 4><<<cdiv(V_sl, 32), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
+                    u_mm = time_us("head_mma_r3", [&]() { head_mma_launch<3>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
                     break;
                 case 4:
-                    u_bf = time_us([&]() { k_gemv_bf16s<4, 4><<<cdiv(V_sl, 32), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
-                    u_mm = time_us([&]() { head_mma_launch<4>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
+                    u_bf = time_us("head_bf16_r4", [&]() { k_gemv_bf16s<4, 4><<<cdiv(V_sl, 32), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
+                    u_mm = time_us("head_mma_r4", [&]() { head_mma_launch<4>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
                     break;
                 case 5:
-                    u_bf = time_us([&]() { k_gemv_bf16s<5, 4><<<cdiv(V_sl, 32), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
-                    u_mm = time_us([&]() { head_mma_launch<5>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
+                    u_bf = time_us("head_bf16_r5", [&]() { k_gemv_bf16s<5, 4><<<cdiv(V_sl, 32), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
+                    u_mm = time_us("head_mma_r5", [&]() { head_mma_launch<5>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
                     break;
                 case 6:
-                    u_bf = time_us([&]() { k_gemv_bf16s<6, 2><<<cdiv(V_sl, 16), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
-                    u_mm = time_us([&]() { head_mma_launch<6>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
+                    u_bf = time_us("head_bf16_r6", [&]() { k_gemv_bf16s<6, 2><<<cdiv(V_sl, 16), 256, 0, st>>>(d_headW, V_sl, D, d_xf, D, d_logits, V_sl); }, 2, 8);
+                    u_mm = time_us("head_mma_r6", [&]() { head_mma_launch<6>(d_headW, V_sl, d_xf, d_logits, V_sl, st); }, 2, 8);
                     break;
             }
             b.gpu_head_bf16s_us[r - 1] = u_bf;
@@ -251,7 +289,7 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
         };
         for (int r = 1; r <= 6; r++) bench_head_r(r);
 
-        b.gpu_topk_fast_us = time_us([&]() {
+        b.gpu_topk_fast_us = time_us("topk_shard", [&]() {
             samp_topk_shard(d_logits, V_sl, 4, 0, d_y, st);
         }, 2, 10);
 
@@ -265,8 +303,9 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
                 if (N_s < 64 || (N_s & 31) || (K_s & 31)) continue;
                 const uint8_t* W8 = (const uint8_t*)d_headW;
                 const uint8_t* S8 = d_exp;
-                double u_mma = time_us([&]() { f8_mma2_launch(4, W8, S8, N_s, K_s, d_xbf, K_s, d_y, N_s, 0, true, st); }, 2, 7);
-                double u_f8t = time_us([&]() { k_gemv_f8t<4><<<cdiv(N_s, 8), 256, 0, st>>>(W8, S8, N_s, K_s, d_xf, K_s, d_y, N_s, 0, 0); }, 2, 7);
+                double u_mma = time_us("f8_mma2", [&]() { f8_mma2_launch(4, W8, S8, N_s, K_s, d_xbf, K_s, d_y, N_s, 0, true, st); }, 2, 7);
+                constexpr size_t F8T_SMEM = (size_t)4 * (64 * 32) * sizeof(bf16); // [R=4][TW=64*LPR=2048] bf16
+                double u_f8t = time_us("gemv_f8t", [&]() { k_gemv_f8t<4><<<cdiv(N_s, 8), 256, F8T_SMEM, st>>>(W8, S8, N_s, K_s, d_xf, K_s, d_y, N_s, 0, 0); }, 2, 7);
                 if (u_mma > 0.1 && u_f8t > 0.1) { log_sum += std::log(u_f8t / u_mma); cnt++; }
             }
             if (cnt > 0) b.gpu_f8_mma_speedup = std::exp(log_sum / (double)cnt);
@@ -282,25 +321,27 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
             float* dpost = d_logits + 12288;
             float* dcomb = d_logits + 16384;
             unsigned* dbar = (unsigned*)(d_logits + 24576);
-            cudaMemsetAsync(dbar, 0, 256, st);
             int b4 = 0, b2 = 0;
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b4, k_hc_fused_r6<true, 4>, 256, 0);
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b2, k_hc_fused_r6<true, 2>, 256, 0);
             const int g4 = (NMIX + 1) * 4 + 4 * 6;
             const int g2 = (NMIX + 1) * 2 + 4 * 6;
             if (g4 <= sms * b4) {
-                b.gpu_hc_r6_sp4_us = time_us([&]() {
+                cudaMemsetAsync(dbar, 0, 256, st);
+                b.gpu_hc_r6_sp4_us = time_us("hc_r6_sp4", [&]() {
                     k_hc_fused_r6<true, 4><<<g4, 256, 0, st>>>(dh, dout, dpost, dcomb, d_xf, d_xf, d_xf, dmix, dssq,
                                                                 dpre, dpost, dcomb, d_xf, d_xf, d_y, dbar, 6, d_xbf);
                 }, 2, 10);
             }
             if (g2 <= sms * b2) {
-                b.gpu_hc_r6_sp2_us = time_us([&]() {
+                cudaMemsetAsync(dbar, 0, 256, st);
+                b.gpu_hc_r6_sp2_us = time_us("hc_r6_sp2", [&]() {
                     k_hc_fused_r6<true, 2><<<g2, 256, 0, st>>>(dh, dout, dpost, dcomb, d_xf, d_xf, d_xf, dmix, dssq,
                                                                 dpre, dpost, dcomb, d_xf, d_xf, d_y, dbar, 6, d_xbf);
                 }, 2, 10);
             }
-            b.gpu_hc_r4_us = time_us([&]() {
+            cudaMemsetAsync(dbar, 0, 256, st);
+            b.gpu_hc_r4_us = time_us("hc_r4", [&]() {
                 k_hc_fused_r4<true><<<hcfr4_grid(6), 256, 0, st>>>(dh, dout, dpost, dcomb, d_xf, d_xf, d_xf, dmix, dssq,
                                                                     dpre, dpost, dcomb, d_xf, d_xf, d_y, dbar, 6, d_xbf);
             }, 2, 10);
@@ -313,28 +354,32 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
             int* dls = nullptr;
             if (cudaMalloc(&dplan, sizeof(Mxfp4Plan)) == cudaSuccess &&
                 cudaMalloc(&dids, 64 * 4) == cudaSuccess && cudaMalloc(&dls, 384 * 4) == cudaSuccess) {
+                // Use 6 distinct logical experts mapped across the 2 allocated physical slots (nu=6 -> 112.8 MB work!)
+                // CRITICAL: k_mxfp4_plan MUST run before each launch to reset work-stealing counters P->ctr13 & P->ctr2!
+                constexpr int NU_BENCH = 6;
                 int hids[24]; int hls[384];
                 for (int i = 0; i < 384; i++) hls[i] = -1;
-                hls[0] = 0; hls[1] = 1;
-                for (int i = 0; i < 24; i++) hids[i] = (i & 1);
+                for (int e = 0; e < NU_BENCH; e++) hls[e] = (e & 1);
+                for (int r = 0; r < 4; r++)
+                    for (int k = 0; k < 6; k++) hids[r * 6 + k] = k;
                 cudaMemcpyAsync(dids, hids, sizeof hids, cudaMemcpyHostToDevice, st);
                 cudaMemcpyAsync(dls, hls, sizeof hls, cudaMemcpyHostToDevice, st);
-                k_mxfp4_plan<<<1, 256, 0, st>>>(dids, dls, d_xf, 4, dplan, d_xbf);
-                const int mults[] = {2, 3, 4, 6};
+                const int mults[] = {4, 2, 3, 6}; // test baseline 4x first; switch only if another beats it by >3%
                 double best_u = 1e18;
                 int best_m = 4;
                 for (int mm : mults) {
-                    double u = time_us([&]() {
+                    double u = time_us("mxfp4_persist", [&]() {
+                        k_mxfp4_plan<<<1, 256, 0, st>>>(dids, dls, nullptr, 4, dplan, nullptr);
                         k_mxfp4_w13_mma<<<sms * mm, 128, 0, st>>>(dplan, d_xbf, d_exp, XB, 4, d_y);
                         k_mxfp4_w2_mma<<<sms * mm, 128, 0, st>>>(dplan, d_xbf, d_exp, XB, 4, d_y);
                     }, 2, 8);
-                    if (u > 0.1 && u < best_u) { best_u = u; best_m = mm; }
+                    if (u > 0.1 && (mm == 4 || u < best_u * 0.97)) { best_u = u; best_m = mm; }
                 }
                 b.gpu_mxfp4_persist_best_mult = best_m;
-                double routed_u = best_u / 2.0;
+                double routed_u = best_u / (double)NU_BENCH;
                 const uint8_t* W8 = (const uint8_t*)d_headW;
                 const uint8_t* S8 = d_exp;
-                double sh_u = time_us([&]() {
+                double sh_u = time_us("shared_f8", [&]() {
                     f8_mma2_launch(4, W8, S8, 2 * INTER, D, d_xbf, D, d_y, 2 * INTER, 0, true, st);
                     f8_mma2_launch(4, W8, S8, D, INTER, d_xbf, INTER, d_y, D, 0, true, st);
                 }, 2, 8);
@@ -346,21 +391,21 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
             if (dls) cudaFree(dls);
         }
 
-        // ---- 7. k_markov8 Grid Multiplier Sweep (4x, 6x, 8x sm_count) ----
+        // ---- 7. k_markov8 Grid Multiplier Sweep (6x baseline, switch to 4x/8x only if >3% faster) ----
         {
             int* dtok = nullptr;
             unsigned long long* dkey = nullptr;
             if (cudaMalloc(&dtok, 32) == cudaSuccess && cudaMalloc(&dkey, 64) == cudaSuccess) {
                 cudaMemsetAsync(dtok, 0, 32, st);
                 cudaMemsetAsync(dkey, 0, 64, st);
-                const int mults[] = {4, 6, 8};
+                const int mults[] = {6, 4, 8};
                 double best_u = 1e18;
                 int best_m = 6;
                 for (int mm : mults) {
-                    double u = time_us([&]() {
+                    double u = time_us("markov8", [&]() {
                         k_markov8<<<sms * mm, 256, 0, st>>>((const int8_t*)d_headW, d_xf, d_xbf, 0, dtok, dkey, d_logits, d_y, V_sl);
                     }, 2, 8);
-                    if (u > 0.1 && u < best_u) { best_u = u; best_m = mm; }
+                    if (u > 0.1 && (mm == 6 || u < best_u * 0.97)) { best_u = u; best_m = mm; }
                 }
                 b.gpu_markov8_best_mult = best_m;
             }
@@ -376,9 +421,10 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
     }
 
     // ---- 9. P2P Prefill hsred SM-Posted Push vs Peer-Read k_add4 Sweep ----
+    // CRITICAL: neither k_add4 nor k_push_fp32 has a grid-stride loop; launch exact cdiv(cnt, 256) blocks!
     if (p2p_active && NC >= 2 && ok) {
         const int dev1 = devs[1];
-        constexpr size_t HS_B = (size_t)4096 * D * 4;
+        constexpr size_t HS_B = (size_t)2048 * D * 4; // 41.9 MB representative prefill partial-sum slice
         void* d_peer = nullptr;
         {
             DevGuard dg1(dev1);
@@ -386,23 +432,22 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
         }
         if (d_peer) {
             const size_t n4 = HS_B / 16;
-            const int blk = std::max(64, sms * 4);
-            b.gpu_hsred_pull_us = time_us([&]() {
-                k_add4<<<blk, 256, 0, st>>>((float4*)d_headW, (const float4*)d_peer, n4);
+            b.gpu_hsred_pull_us = time_us("hsred_pull", [&]() {
+                k_add4<<<(unsigned)cdiv(n4, (size_t)256), 256, 0, st>>>((float4*)d_headW, (const float4*)d_peer, n4);
             }, 2, 6);
-            const int nchs[] = {4, 6, 8, 12};
+            const int nchs[] = {6, 4, 8, 12}; // baseline 6 chunks (optimal multi-card pipelining); switch only if >3% faster
             double best_u = 1e18;
             int best_nch = 6;
             for (int nch : nchs) {
                 const size_t ch4 = (n4 + nch - 1) / nch;
-                double u = time_us([&]() {
+                double u = time_us("hsred_push", [&]() {
                     for (int c = 0; c < nch; c++) {
                         size_t off = (size_t)c * ch4;
                         size_t cnt = std::min(ch4, n4 - off);
-                        k_push_fp32<<<blk, 256, 0, st>>>((uint4*)d_peer + off, (const uint4*)d_headW + off, cnt);
+                        k_push_fp32<<<(unsigned)cdiv(cnt, (size_t)256), 256, 0, st>>>((uint4*)d_peer + off, (const uint4*)d_headW + off, cnt);
                     }
                 }, 2, 6);
-                if (u > 0.1 && u < best_u) { best_u = u; best_nch = nch; }
+                if (u > 0.1 && (nch == 6 || u < best_u * 0.97)) { best_u = u; best_nch = nch; }
             }
             b.gpu_hsred_push_us = best_u;
             b.gpu_hsred_best_nch = best_nch;

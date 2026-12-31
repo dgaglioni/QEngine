@@ -109,10 +109,17 @@ int main() {
         assert(has_substr(d, "graphics clock lock changed (210..1600 MHz -> 210..1500 MHz)"));
     }
     {
+        auto fp_aspm = syn.fp;
+        fp_aspm.gpus[0].pcie_gen_cur = 1; // P8 idle ASPM downshift must NOT falsely invalidate!
+        assert(fp_aspm.sha256() == syn.fp.sha256());
+        assert(qe_pt::diff_fingerprints(syn.fp, fp_aspm).empty());
+    }
+    {
         auto fp_pcie = syn.fp;
-        fp_pcie.gpus[1].pcie_gen_cur = 3;
+        fp_pcie.gpus[1].pcie_gen_max = 3;
         fp_pcie.gpus[1].pcie_width_cur = 8;
         auto d = qe_pt::diff_fingerprints(syn.fp, fp_pcie);
+        assert(fp_pcie.sha256() != syn.fp.sha256());
         assert(has_substr(d, "PCIe link changed (Gen4 x16 -> Gen3 x8)"));
     }
     {

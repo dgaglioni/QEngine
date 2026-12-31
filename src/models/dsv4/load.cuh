@@ -651,8 +651,7 @@ Engine* create(const Options& opt) {
             hopt.gpu_ids = devs;
             hopt.force_recalibrate = pt_recal_hw;
             E->hw_profile = qe_pt::load_or_probe_hw_profile_cuda(hopt);
-            E->wisdom = load_or_tune_dsv4_wisdom(E, E->hw_profile, devs, peer, hopt.cache_dir,
-                                                 pt_recal_mw || !E->hw_profile.loaded_from_cache, false);
+            E->wisdom = load_or_tune_dsv4_wisdom(E, E->hw_profile, devs, peer, hopt.cache_dir, pt_recal_mw, false);
             apply_dsv4_wisdom(E, E->hw_profile, E->wisdom);
             if (auto_xring && peer && E->wisdom.valid) E->xring_host = E->wisdom.plan.xring_host;
         } else {
@@ -680,8 +679,7 @@ Engine* create(const Options& opt) {
             hopt.gpu_ids = devs;
             hopt.force_recalibrate = pt_recal_hw;
             E->hw_profile = qe_pt::load_or_probe_hw_profile_cuda(hopt);
-            E->wisdom = load_or_tune_dsv4_wisdom(E, E->hw_profile, devs, peer2, hopt.cache_dir,
-                                                 pt_recal_mw || !E->hw_profile.loaded_from_cache, false);
+            E->wisdom = load_or_tune_dsv4_wisdom(E, E->hw_profile, devs, peer2, hopt.cache_dir, pt_recal_mw, false);
             apply_dsv4_wisdom(E, E->hw_profile, E->wisdom);
         } else {
             probe_pcie_and_xring(E, devs, peer2, false);

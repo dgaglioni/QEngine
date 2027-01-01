@@ -152,7 +152,7 @@ FAMILIES = {
         served_name="mistral-5-flash-qengine",
         mtp_k=3,                  # adaptive MTP chain up to k=3 (M5_DF_OPT=1)
         split="", lib="build_mistral5_flash/libqm5flash.so", vision=True,
-        prefill_chunk_idle=8192, prefill_chunk=8192,
+        prefill_chunk_idle=16384, prefill_chunk=16384,
         drop_empty_turns=False, merge_system=False,
         tool_format="mistral",
         adapter="m5flash_engine:M5FlashEngine",

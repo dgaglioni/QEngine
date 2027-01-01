@@ -509,7 +509,12 @@ __global__ void moe_relayout_k(const uint8_t* __restrict__ src, uint8_t* __restr
         reinterpret_cast<uint32_t*>(dst + (two ? w2f : 0))[j] = out;
     }
 }
-void k_moe_relayout(const uint8_t* src, uint8_t* dst, int ehr, cudaStream_t st) { moe_relayout_k<<<1024, 256, 0, st>>>(src, dst, ehr, g_w2_col ? 1 : 0); }
+static int g_relayout_blocks = 164;  // SM-capped background relayout grid (prevents compute SM preemption)
+void k_moe_set_relayout_blocks(int blk) { g_relayout_blocks = blk < 32 ? 32 : (blk > 512 ? 512 : blk); }
+int moe_relayout_blocks() { return g_relayout_blocks; }
+void k_moe_relayout(const uint8_t* src, uint8_t* dst, int ehr, cudaStream_t st) {
+    moe_relayout_k<<<g_relayout_blocks, 256, 0, st>>>(src, dst, ehr, g_w2_col ? 1 : 0);
+}
 struct RelayList { const uint8_t* src[4]; uint8_t* dst[4]; };
 __global__ void moe_relayout_n_k(RelayList L, int ehr, int w2col) {
     const uint8_t* src = L.src[blockIdx.y];
@@ -559,9 +564,12 @@ __global__ void moe_relayout_n_k(RelayList L, int ehr, int w2col) {
     }
 }
 void k_moe_relayout_n(const uint8_t* const* src, uint8_t* const* dst, int n, int ehr, cudaStream_t st) {
+    if (n <= 0) return;
+    const int nn = n > 4 ? 4 : n;
     RelayList L{};
-    for (int i = 0; i < n && i < 4; i++) { L.src[i] = src[i]; L.dst[i] = dst[i]; }
-    moe_relayout_n_k<<<dim3(512, n), 256, 0, st>>>(L, ehr, g_w2_col ? 1 : 0);
+    for (int i = 0; i < nn; i++) { L.src[i] = src[i]; L.dst[i] = dst[i]; }
+    const int bx = std::max(32, g_relayout_blocks / nn);
+    moe_relayout_n_k<<<dim3(bx, nn), 256, 0, st>>>(L, ehr, g_w2_col ? 1 : 0);
 }
 
 // Decode routing of T <= 8 rows in one block, replacing router_k + moe_plan_k + publish_k: the top-k of row t on warp t

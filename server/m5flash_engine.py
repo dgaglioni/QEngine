@@ -181,12 +181,28 @@ class M5FlashCLib:
         L.m5c_spec_step.restype = ctypes.c_int
         L.m5c_spec_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
         L.m5c_spec_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_longlong)]
+        self.has_pf_prog = hasattr(L, "m5c_prefill_progress")
+        if self.has_pf_prog:
+            L.m5c_prefill_progress.restype = ctypes.c_int
+            L.m5c_prefill_progress.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        self.has_xray = hasattr(L, "m5c_xray_summary")
+        if self.has_xray:
+            L.m5c_xray_summary.restype = ctypes.c_char_p
+            L.m5c_xray_summary.argtypes = [ctypes.c_void_p]
+            L.m5c_xray_reset.argtypes = [ctypes.c_void_p]
+            L.m5c_set_tier_freeze.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.m5c_reload_knobs.argtypes = [ctypes.c_void_p]
+            L.m5c_set_knob.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            L.m5c_verify_fixed_r.restype = ctypes.c_int
+            L.m5c_verify_fixed_r.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_double)
+            ]
         L.m5c_stats.restype = ctypes.c_char_p
         L.m5c_stats.argtypes = [ctypes.c_void_p]
         L.m5c_destroy.argtypes = [ctypes.c_void_p]
 
         max_ctx = int(getattr(args, "max_ctx", 1048576) or 1048576)
-        chunk = int(getattr(args, "prefill_chunk", 8192) or 8192)
+        chunk = int(getattr(args, "prefill_chunk", 16384) or 16384)
         threads = int(getattr(args, "cpu_threads", 0) or 0)
         lane_cores = str(os.environ.get("M5_LANE_CORES", "") or "")
         self.h = L.m5c_create(args.model.encode(), max_ctx, chunk, threads, lane_cores.encode(), 1)
@@ -224,8 +240,20 @@ class M5FlashCLib:
         kv_ram = getattr(args, "kv_ram", None)
         if kv_ram and ("kv_ram" in given or not os.environ.get("M5_KV_RAM")):
             os.environ["M5_KV_RAM"] = {"1": "ram", "0": "vram"}.get(str(kv_ram), str(kv_ram))
+        if "prefill_chunk" in given:
+            os.environ["M5_CHUNK_EXPLICIT"] = "1"
+        if getattr(args, "recalibrate", False):
+            os.environ["QE_RECALIBRATE"] = "1"
+        elif getattr(args, "recalibrate_hw", False):
+            os.environ["QE_RECALIBRATE_HW"] = "1"
+        elif getattr(args, "recalibrate_model", False):
+            os.environ["QE_RECALIBRATE_MODEL"] = "1"
+        if getattr(args, "no_perf_tuner", False):
+            os.environ["QE_PERF_TUNER"] = "0"
+        if getattr(args, "perf_cache_dir", ""):
+            os.environ["QE_PERF_CACHE_DIR"] = str(args.perf_cache_dir)
         if "M5_DF_OPT" not in os.environ:
-            os.environ["M5_DF_OPT"] = "1"
+            os.environ["M5_DF_OPT"] = "2"
 
     @staticmethod
     def _cint_buf(ids):
@@ -712,6 +740,25 @@ class M5FlashEngine(SteeringMixin):
         s = self.seqs.get(slot)
         return -1 if s is None or s.first is not None else s.fed
 
+    def live_prefill_progress(self):
+        """Lock-free (done_tokens, reused_tokens) of the active C++ prefill call for :9393 dashboard, or None when idle."""
+        c = self.c
+        if not getattr(c, "has_pf_prog", False) or not c.h:
+            return None
+        reused = ctypes.c_int(0)
+        done = int(c.L.m5c_prefill_progress(c.h, ctypes.byref(reused)))
+        if done < 0:
+            return None
+        # Add already-completed chunk tokens for the currently active prefilling slot
+        base_fed = 0
+        slot_reuse = int(reused.value)
+        for s in self.seqs.values():
+            if s.first is None and s.served:
+                slot_reuse = int(s.reuse or 0)
+                base_fed = max(0, int(s.fed) - slot_reuse)
+                break
+        return (base_fed + done, slot_reuse)
+
     def num_prefills(self):
         return sum(1 for s in self.seqs.values() if s.first is None)
 
@@ -856,7 +903,7 @@ class M5FlashEngine(SteeringMixin):
             return True
         s.served = True
         n_total = len(s.ids)
-        ch = int(budget) if budget and budget > 0 else int(getattr(self.a, "prefill_chunk", 8192) or 8192)
+        ch = int(budget) if budget and budget > 0 else int(getattr(self.a, "prefill_chunk", 16384) or 16384)
         tp = time.time()
 
         # First entry into prefill for this slot: find & load best prefix
@@ -875,9 +922,13 @@ class M5FlashEngine(SteeringMixin):
                 s.fed = k
             self.held = slot
 
-        # Intermediate chunk if more than `ch` tokens remain (keeps :9393 prefill tok/s live & allows interleaving)
+        # Intermediate chunk ONLY when interleaving multiple concurrent sequences (matching DSV4) or tiny test budget.
+        # Alone in service, feed the entire remaining prompt in ONE C++ forward() call so kv_fit(), lend(), unlend(),
+        # and post-prefill rebalance() execute ONCE instead of thrashing ~38 GB of PCIe refills on every 16K slice!
+        # (C++ forward() keeps m5c_prefill_progress and m5c_set_abort_flag live across internal 16K chunks.)
+        others = any(i != slot for i in self.seqs)
         rem = n_total - s.fed
-        if rem > ch:
+        if rem > ch and (others or ch < 1024):
             nxt_end = s.fed + ch
             self._forward_slice(s, s.fed, nxt_end)
             s.fed = nxt_end

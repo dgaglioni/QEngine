@@ -29,6 +29,8 @@ void k_moe_set_frag(bool on);
 bool moe_frag();
 void k_moe_set_w2_col(bool on);
 bool moe_w2_col();
+void k_moe_set_relayout_blocks(int blk);
+int moe_relayout_blocks();
 void repack_w2_slice_to_col(const uint8_t* w2q_full, const uint8_t* w2s_full, int eh0, int ehr, uint8_t* dst);
 size_t moe_ws_bytes();  // decode workspace: plan, x as BF16, per-pair W2 partials
 void k_moe_relayout(const uint8_t* src, uint8_t* dst, int ehr, cudaStream_t st);  // slice layout -> fragment order

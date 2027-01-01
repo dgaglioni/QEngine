@@ -72,7 +72,7 @@ def test_profile_detection_and_args():
                 A.resolve_model_args(ns)
                 assert ns.engine_lib == lib_path
                 assert ns.max_ctx == 1048576
-                assert ns.prefill_chunk == 8192
+                assert ns.prefill_chunk == 16384
                 assert ns.vision == 1
                 assert ns.mtp_k == 3
             # Explicit --max-ctx above 1M (NoPE lazy unified KV): allowed up to 4M, capped above 4M
@@ -132,18 +132,28 @@ def test_profile_detection_and_args():
             )
             assert w_other == [], f"unexpected {fam} ignored_settings warnings: {w_other}"
 
-        # M5FlashCLib._apply_env handles shared args.py defaults (--no-cpu-lane bool, --kv-ram 1/0/ram/vram, None fields)
-        saved_env = {k: os.environ.get(k) for k in ("M5_CPU_LANE", "M5_KV_RAM", "M5_DF_OPT", "M5_DISK_CACHE", "M5_DISK_EAGER")}
+        # M5FlashCLib._apply_env handles shared args.py defaults (--no-cpu-lane bool, --kv-ram 1/0/ram/vram, Perf-Tuner flags)
+        saved_env = {k: os.environ.get(k) for k in (
+            "M5_CPU_LANE", "M5_KV_RAM", "M5_DF_OPT", "M5_DISK_CACHE", "M5_DISK_EAGER",
+            "M5_CHUNK_EXPLICIT", "QE_RECALIBRATE", "QE_RECALIBRATE_HW", "QE_RECALIBRATE_MODEL",
+            "QE_PERF_TUNER", "QE_PERF_CACHE_DIR",
+        )}
         try:
             for k in saved_env:
                 os.environ.pop(k, None)
             M5E.M5FlashCLib._apply_env(types.SimpleNamespace(
                 devices=None, archive_gib=None, disk_cache="", disk_cache_gb=None, disk_eager=False,
-                no_cpu_lane=True, cpu_lane=None, kv_ram="1", given={"no_cpu_lane": True, "kv_ram": "1"},
+                no_cpu_lane=True, cpu_lane=None, kv_ram="1", recalibrate=True, recalibrate_hw=False,
+                recalibrate_model=False, no_perf_tuner=True, perf_cache_dir="/tmp/pt-cache",
+                given={"no_cpu_lane": True, "kv_ram": "1", "prefill_chunk": 4096},
             ))
             assert os.environ.get("M5_CPU_LANE") == "0"
             assert os.environ.get("M5_KV_RAM") == "ram"
-            assert os.environ.get("M5_DF_OPT") == "1"
+            assert os.environ.get("M5_DF_OPT") == "2"
+            assert os.environ.get("M5_CHUNK_EXPLICIT") == "1"
+            assert os.environ.get("QE_RECALIBRATE") == "1"
+            assert os.environ.get("QE_PERF_TUNER") == "0"
+            assert os.environ.get("QE_PERF_CACHE_DIR") == "/tmp/pt-cache"
             M5E.M5FlashCLib._apply_env(types.SimpleNamespace(
                 devices=None, archive_gib=None, disk_cache="", disk_cache_gb=None, disk_eager=False,
                 no_cpu_lane=False, cpu_lane="1", kv_ram="0", given={"cpu_lane": "1", "kv_ram": "0"},
@@ -582,9 +592,34 @@ def test_reply_ids_default_off_and_async_writer():
     print("PASS test_reply_ids_default_off_and_async_writer")
 
 
+def test_live_prefill_progress():
+    mock = _MockCLib(vocab=1024, max_ctx=4096)
+    mock.has_pf_prog = True
+    state = {"done": -1, "reused": 0}
+    def fake_prog(_h, reused_ptr):
+        reused_ptr._obj.value = state["reused"]
+        return state["done"]
+    mock.L.m5c_prefill_progress = fake_prog
+    a = types.SimpleNamespace(
+        engine_lib="", archive_gib=32.0, serial=False, tier_reset=False,
+        max_active=2, slice_passes=4, prefill_chunk=8, persist_idle=30.0, given={},
+    )
+    eng = M5E.M5FlashEngine(a, _clib=mock)
+    assert eng.live_prefill_progress() is None
+    slot = eng.start_begin(list(range(10, 40)))
+    eng.seqs[slot].served = True
+    eng.seqs[slot].reuse = 4
+    eng.seqs[slot].fed = 12
+    state["done"] = 5
+    state["reused"] = 4
+    assert eng.live_prefill_progress() == (13, 4), eng.live_prefill_progress()
+    print("PASS test_live_prefill_progress")
+
+
 if __name__ == "__main__":
     test_profile_detection_and_args()
     test_adapter_contract()
+    test_live_prefill_progress()
     test_reply_ids_disk_persistence()
     test_reply_ids_default_off_and_async_writer()
     print("ALL MISTRAL 5 FLASH PROFILE & ADAPTER TESTS PASSED")

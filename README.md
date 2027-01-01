@@ -26,7 +26,7 @@
 
 ## Quick Start — DeepSeek-V4.1-Flash (Native Lossless `--ckpt`)
 
-> *Quick Start currently covers **DeepSeek-V4.1-Flash-1214**; Other model ports are being promoted sequentially onto this fork.*
+> *Quick Start currently covers **DeepSeek-V4.1-Flash-1214** and **Mistral 5 Flash (422B MXFP4)**; other model ports are being promoted sequentially onto this fork.*
 
 ### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`)
 
@@ -86,6 +86,54 @@ docker run -d --name qengine-dsv4 --restart unless-stopped \
 
 - **First boot:** Runs Level 1 Hardware Profile (`~3.5 s`) + Level 2 Model Wisdom (`~0.4 s`) automatically and caches both under `/cache/perf_tuner/`; every subsequent boot reloads in **`< 1 ms`**. Pass `--recalibrate` (`--recalibrate-hw` / `--recalibrate-model`) to force re-tuning at any time.
 - **Endpoints:** OpenAI API at `http://localhost:8080/v1` (`/health`), live metrics & web dashboard at `http://localhost:9393/` (`/metrics`, `/api/stats`).
+
+## Quick Start — Mistral 5 Flash (Native MXFP4 + W8A16 Trunk, up to `4M` Context)
+
+### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`, scales `TP=1..12`)
+
+Official `mistralai/NemoChonk-Flash-422B-A24B-Preview` is **240.5 GiB** on disk (no offline conversion needed; **no Engram/N-gram table**): `206.4 GiB` native MXFP4 routed experts (pinned in host RAM, ~34.5% hot-cached in VRAM via dynamic CUDA VMM) + `31.0 GiB` dense trunk (quantized on-the-fly to W8A16 INT8 in ~1.8 s on 4 GPUs, `M5_INT8=0` for pure BF16) + unified native **BF16** host-RAM KV cache (`~16.4 GiB` per `1M` tokens).
+
+| Context Target | Flag | Minimum Host RAM | Recommended Host RAM (Zero-Swap) | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| **Native `1M` Context (Default)** | `--max-ctx 1048576` | **`256 GiB`** | **`320–384 GiB`** | `206.4 GiB` pinned MXFP4 experts + `~16.4 GiB` BF16 KV (`1M`) + `--archive-gib 16..32` RAM archive (`0 B` swap). |
+| **Extended `2M–4M` Context (NoPE)** | `--max-ctx 4194304` | **`320 GiB`** | **`384 GiB+`** | Verified `13/13` (`78/78` needles) up to **`3.99M` (`4,185,146` tok)** with `0 B` host swap (`~65.5 GiB` BF16 KV at `4M`; hard `MemAvailable` guard protects live KV against snapshot OOM). |
+
+- **GPUs:** Any `1..12` NVIDIA GPUs (Ampere `sm_80/86`, Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_120` + forward PTX). PCIe P2P enables GPU0-Hub P2P decode AR and topology-optimal Ring PeerDMA prefill AR automatically; non-P2P rigs fall back cleanly to write-through host-RAM collectives.
+- **Measured Performance (4× RTX 3090 P2P, `290 W @ 1590 MHz`, EPYC 16C/32T DDR4):**
+  - **Decode:** `104.8–106.3 tok/s` narrative (`max 109.3`), **`122.1–123.3 tok/s`** code (`max 130.7`), **`126.3 tok/s`** @ 90K depth, **`62–93.5 tok/s`** across `1M → 3.99M` (`68.2 tok/s` @ `4.19M`).
+  - **Prefill:** **`2,000–2,033 tok/s`** @ 10K, **`2,307 tok/s`** @ 90K (`95%` GPU SM util), **`1,841 tok/s`** @ `1.00M` cold, **`1,110 tok/s`** @ `3.99M` (`4,185,146` tok).
+
+### 1. Download Official Weights & Build
+
+```bash
+hf download mistralai/NemoChonk-Flash-422B-A24B-Preview \
+  --local-dir /path/to/models/NemoChonk-Flash-422B-A24B-Preview
+
+# Multi-arch build (default: sm_80;86;89;90;120 + forward PTX, portable -mtune=generic CPU lane)
+cmake -S . -B build_mistral5_flash -DCMAKE_BUILD_TYPE=Release
+cmake --build build_mistral5_flash --target qm5flash m5flash_run -j"$(nproc)"
+```
+
+### 2. Run the OpenAI + Metrics Server
+
+```bash
+# Example: 4x 24 GB GPUs, native 1M context (pass --max-ctx 4194304 for up to 4M), lazy 0-VRAM Pixtral vision, NVMe .m5k disk cache
+docker run -d --name qengine-mistral5 --restart unless-stopped \
+  --gpus all --ipc=host --security-opt seccomp=unconfined --ulimit memlock=-1 --init \
+  -p 8080:8080 -p 9393:9393 \
+  -v /path/to/models:/models:ro \
+  -v /path/to/qengine-cache:/cache \
+  qengine-hpc \
+  python3 server/app.py \
+    --host 0.0.0.0 --port 8080 --metrics-host 0.0.0.0 --metrics-port 9393 \
+    --devices 0,1,2,3 \
+    --model /models/NemoChonk-Flash-422B-A24B-Preview \
+    --max-ctx 1048576 --archive-gib 32 --mtp-k 3 \
+    --disk-cache /cache/m5_kv --disk-cache-gb 200 --disk-replies-mb 64 --persist-idle 15 \
+    --vision 1
+```
+
+- **First boot:** Runs Level 1 Hardware Profile (`~3.2 s`) + Level 2 Model Wisdom (`MW_Mistral5_Flash`, `~0.68 s`) automatically (selecting optimal prefill chunk, P2P vs. Host decode/prefill collectives, Hamiltonian PeerDMA ring order, SM-capped relayout blocks, CPU lane threads/spin, hybrid prefill crossover, and online Huber-RLS drafter priors); reloads in **`< 1 ms`** thereafter. See [docs/models/mistral-5-flash.md](docs/models/mistral-5-flash.md) for full tuning flags.
 
 ---
 

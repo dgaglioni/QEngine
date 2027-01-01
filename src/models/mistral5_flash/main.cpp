@@ -58,13 +58,18 @@ int main(int argc, char** argv) {
         else if (a == "--logits-out") lout = argv[++i];
         else if (a == "--teacher") { std::stringstream ss(nx()); std::string t; while (std::getline(ss, t, ',')) teach.push_back(atoi(t.c_str())); }
         else if (a == "--ctx") c.max_ctx = atoi(nx().c_str());
-        else if (a == "--chunk") c.max_chunk = atoi(nx().c_str());
-        else if (a == "--threads" || a == "--cpu-threads") c.cpu_threads = atoi(nx().c_str());
+        else if (a == "--chunk") { c.max_chunk = atoi(nx().c_str()); c.max_chunk_set = true; }
+        else if (a == "--threads" || a == "--cpu-threads") { c.cpu_threads = atoi(nx().c_str()); c.cpu_threads_set = true; }
         else if (a == "--gpus") c.ngpu = atoi(nx().c_str());
         else if (a == "--devices") { std::stringstream ss(nx()); std::string t; while (std::getline(ss, t, ',')) if (!t.empty()) c.devices.push_back(atoi(t.c_str())); }
         else if (a == "--cpu-lane") { std::string v = nx(); c.cpu_lane = (v == "auto") ? -1 : (atoi(v.c_str()) != 0 ? 1 : 0); }
         else if (a == "--no-cpu-lane") c.cpu_lane = 0;
         else if (a == "--kv-ram") c.kv_ram = nx();
+        else if (a == "--recalibrate") c.recalibrate = true;
+        else if (a == "--recalibrate-hw") c.recalibrate_hw = true;
+        else if (a == "--recalibrate-model") c.recalibrate_model = true;
+        else if (a == "--no-perf-tuner") c.no_perf_tuner = true;
+        else if (a == "--perf-cache-dir") c.perf_cache_dir = nx();
     }
     if (const char* v = getenv("M5_LANE_CORES")) { std::stringstream ss(v); std::string t; while (std::getline(ss, t, ',')) { auto d = t.find('-'); if (d == std::string::npos) c.cpu_cores.push_back(atoi(t.c_str())); else for (int x = atoi(t.substr(0, d).c_str()); x <= atoi(t.substr(d + 1).c_str()); x++) c.cpu_cores.push_back(x); } }
     if (toks.empty()) { fprintf(stderr, "need --tokens\n"); return 1; }
@@ -512,6 +517,9 @@ int main(int argc, char** argv) {
         printf("second prompt %zu tok prefill %.3fs, decode %zu tok %.2f tok/s\nids2:", t2.size(), b - a, o2.size() - 1, (o2.size() - 1) / (c2 - b));
         for (int v : o2) printf(" %d", v);
         printf("\nstats %s\n", m5::stats(e).c_str());
+    }
+    if (getenv("M5_XRAY") || getenv("M5_XRAY_BEH")) {
+        printf("xray %s\n", m5::xray_summary(e).c_str());
     }
     fflush(stdout);
     m5::destroy(e);

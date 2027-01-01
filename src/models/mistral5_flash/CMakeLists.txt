@@ -26,7 +26,7 @@ elseif(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" ST
        NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "OFF")
   set(_m5f_archs_raw "${CMAKE_CUDA_ARCHITECTURES}")
 else()
-  set(_m5f_archs_raw "86")
+  set(_m5f_archs_raw "80;86;89;90;120")
 endif()
 string(REPLACE "," ";" _m5f_archs_raw "${_m5f_archs_raw}")
 string(REPLACE " " ";" _m5f_archs_raw "${_m5f_archs_raw}")
@@ -41,11 +41,17 @@ foreach(_a IN LISTS _m5f_archs_raw)
 endforeach()
 list(REMOVE_DUPLICATES _m5f_archs)
 if(NOT _m5f_archs)
-  set(_m5f_archs "86")
+  set(_m5f_archs "80;86;89;90;120")
 endif()
 set(QE_M5F_GENCODE "")
+list(LENGTH _m5f_archs _m5f_n_archs)
+set(_m5f_idx 0)
 foreach(_a IN LISTS _m5f_archs)
-  list(APPEND QE_M5F_GENCODE "-gencode=arch=compute_${_a},code=[sm_${_a},compute_${_a}]")
+  math(EXPR _m5f_idx "${_m5f_idx} + 1")
+  list(APPEND QE_M5F_GENCODE "-gencode=arch=compute_${_a},code=sm_${_a}")
+  if(_m5f_idx EQUAL _m5f_n_archs)
+    list(APPEND QE_M5F_GENCODE "-gencode=arch=compute_${_a},code=compute_${_a}")
+  endif()
 endforeach()
 
 if(NOT DEFINED M5F_CPU_TUNE OR "${M5F_CPU_TUNE}" STREQUAL "")
@@ -55,7 +61,9 @@ if(NOT DEFINED M5F_CPU_TUNE OR "${M5F_CPU_TUNE}" STREQUAL "")
     set(M5F_CPU_TUNE "generic")
   endif()
 endif()
-message(STATUS "QEngine: Mistral 5 Flash CUDA archs: ${_m5f_archs} (SASS+PTX), CPU_TUNE=${M5F_CPU_TUNE}")
+option(QE_M5F_XRAY_BUILD "Compile optional Mistral 5 Flash telemetry hooks (0-overhead when OFF)" OFF)
+set(QE_M5F_XRAY_DEF "-DM5_XRAY_BUILD=$<IF:$<BOOL:${QE_M5F_XRAY_BUILD}>,1,0>")
+message(STATUS "QEngine: Mistral 5 Flash CUDA archs: ${_m5f_archs} (SASS+PTX), CPU_TUNE=${M5F_CPU_TUNE}, XRAY=${QE_M5F_XRAY_BUILD}")
 
 set(CMAKE_CUDA_FLAGS "${QE_CUDA_FLAGS_USER}")
 foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
@@ -76,30 +84,31 @@ add_library(m5flash_cu OBJECT
   attention.cu
 )
 target_compile_options(m5flash_cu PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:${QE_M5F_GENCODE};-lineinfo;--expt-relaxed-constexpr;-Xcompiler=-O3,-mtune=${M5F_CPU_TUNE}>
+  $<$<COMPILE_LANGUAGE:CUDA>:${QE_M5F_GENCODE};--threads=0;-lineinfo;--expt-relaxed-constexpr;-Xcompiler=-O3,-mtune=${M5F_CPU_TUNE}>
+  ${QE_M5F_XRAY_DEF}
   -O3)
 
 add_library(m5flash_host OBJECT
   drafter.cpp
   ../../common/load_safetensors.cpp
 )
-target_compile_options(m5flash_host PRIVATE -O3 "-mtune=${M5F_CPU_TUNE}")
+target_compile_options(m5flash_host PRIVATE -O3 "-mtune=${M5F_CPU_TUNE}" ${QE_M5F_XRAY_DEF})
 
 add_library(m5flash_lane OBJECT tier_lane.cpp)
-target_compile_options(m5flash_lane PRIVATE -O3 "-mtune=${M5F_CPU_TUNE}")
+target_compile_options(m5flash_lane PRIVATE -O3 "-mtune=${M5F_CPU_TUNE}" ${QE_M5F_XRAY_DEF})
 
 set(QE_M5F_OBJS $<TARGET_OBJECTS:m5flash_cu> $<TARGET_OBJECTS:m5flash_host> $<TARGET_OBJECTS:m5flash_lane>)
 
 add_executable(m5flash_run main.cpp ${QE_M5F_OBJS})
 set_target_properties(m5flash_run PROPERTIES POSITION_INDEPENDENT_CODE OFF)
-target_compile_options(m5flash_run PRIVATE -O3 "-mtune=${M5F_CPU_TUNE}")
+target_compile_options(m5flash_run PRIVATE -O3 "-mtune=${M5F_CPU_TUNE}" ${QE_M5F_XRAY_DEF})
 
 add_library(qm5flash SHARED capi.cpp ${QE_M5F_OBJS})
 set_target_properties(qm5flash PROPERTIES DEFINE_SYMBOL "")
-target_compile_options(qm5flash PRIVATE -O3 "-mtune=${M5F_CPU_TUNE}")
+target_compile_options(qm5flash PRIVATE -O3 "-mtune=${M5F_CPU_TUNE}" ${QE_M5F_XRAY_DEF})
 
 foreach(t m5flash_cu m5flash_host m5flash_lane m5flash_run qm5flash)
-  target_include_directories(${t} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${QE_M5F_CUDA_INC}>)
+  target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src $<$<COMPILE_LANGUAGE:CXX>:${QE_M5F_CUDA_INC}>)
   set_target_properties(${t} PROPERTIES EXCLUDE_FROM_ALL ON)
 endforeach()
 
@@ -107,7 +116,7 @@ foreach(t m5flash_run qm5flash)
   set_target_properties(${t} PROPERTIES LINKER_LANGUAGE CUDA CUDA_RUNTIME_LIBRARY Static
                         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
                         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
-  target_link_libraries(${t} PRIVATE cublas pthread)
+  target_link_libraries(${t} PRIVATE cublas pthread ${CMAKE_DL_LIBS})
   if(TARGET qe_build_id)
     add_dependencies(${t} qe_build_id)
   endif()

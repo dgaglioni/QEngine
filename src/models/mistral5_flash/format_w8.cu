@@ -79,21 +79,26 @@ __device__ __forceinline__ float dot16(const float* w, uint4 a, uint4 b) {
     d = fmaf(w[15], __uint_as_float(b.w & 0xffff0000u), d);
     return d;
 }
-// y[m][n] = x[m] . W[n] (+ beta y) for BF16 W [N][K], M <= 2 rows: a block per 2 rows, 4 warps per row over K quarters,
-// x rows in shared memory
+// y[m][n] = x[m] . W[n] (+ beta y) for BF16 W [N][K], M <= 4 rows:
+// M <= 2 keeps X in dynamic SMEM; M = 3..4 reads X via __ldg (L1/L2 resident, 0 SMEM -> 6 blocks/SM occupancy on router [512, 5632]!).
+template <int MAXM, bool USE_SMEM>
 __global__ void __launch_bounds__(256) bf_gemv_k(const bf16* __restrict__ x, int ldx, const bf16* __restrict__ wt, int N, int K, float* __restrict__ y, int ldy,
                                                  int M, float beta) {
     extern __shared__ __align__(16) unsigned char smem[];
     bf16* xs = reinterpret_cast<bf16*>(smem);
-    __shared__ float red[8][2];
-    for (int i = threadIdx.x * 8; i < M * K; i += 256 * 8) {
-        const int m = i / K, k = i - m * K;
-        *reinterpret_cast<uint4*>(xs + i) = *reinterpret_cast<const uint4*>(x + (size_t)m * ldx + k);
+    __shared__ float red[8][MAXM];
+    if constexpr (USE_SMEM) {
+        for (int i = threadIdx.x * 8; i < M * K; i += 256 * 8) {
+            const int m = i / K, k = i - m * K;
+            *reinterpret_cast<uint4*>(xs + i) = *reinterpret_cast<const uint4*>(x + (size_t)m * ldx + k);
+        }
+        __syncthreads();
     }
-    __syncthreads();
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, rsub = wp >> 2, part = wp & 3;
     const int n = blockIdx.x * 2 + rsub;
-    float acc[2] = {0.f, 0.f};
+    float acc[MAXM];
+#pragma unroll
+    for (int m = 0; m < MAXM; m++) acc[m] = 0.f;
     if (n < N) {
         const bf16* wr = wt + (size_t)n * K;
         const int kq = K / 4, kb = part * kq;
@@ -106,9 +111,10 @@ __global__ void __launch_bounds__(256) bf_gemv_k(const bf16* __restrict__ x, int
             f[4] = __uint_as_float(wv.z << 16); f[5] = __uint_as_float(wv.z & 0xffff0000u);
             f[6] = __uint_as_float(wv.w << 16); f[7] = __uint_as_float(wv.w & 0xffff0000u);
 #pragma unroll
-            for (int m = 0; m < 2; m++) {
+            for (int m = 0; m < MAXM; m++) {
                 if (m < M) {
-                    const uint4 a = *reinterpret_cast<const uint4*>(xs + (size_t)m * K + k0);
+                    const uint4 a = USE_SMEM ? *reinterpret_cast<const uint4*>(xs + (size_t)m * K + k0)
+                                             : __ldg(reinterpret_cast<const uint4*>(x + (size_t)m * ldx + k0));
                     float dd = f[0] * __uint_as_float(a.x << 16);
                     dd = fmaf(f[1], __uint_as_float(a.x & 0xffff0000u), dd);
                     dd = fmaf(f[2], __uint_as_float(a.y << 16), dd);
@@ -123,15 +129,15 @@ __global__ void __launch_bounds__(256) bf_gemv_k(const bf16* __restrict__ x, int
         }
     }
 #pragma unroll
-    for (int m = 0; m < 2; m++) {
+    for (int m = 0; m < MAXM; m++) {
         float v = acc[m];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
         if (lane == 0) red[wp][m] = v;
     }
     __syncthreads();
-    if (threadIdx.x < 4) {
-        const int rs = threadIdx.x >> 1, m = threadIdx.x & 1, nn = blockIdx.x * 2 + rs;
+    if (threadIdx.x < 2 * MAXM) {
+        const int rs = threadIdx.x / MAXM, m = threadIdx.x - rs * MAXM, nn = blockIdx.x * 2 + rs;
         if (m < M && nn < N) {
             const float v = red[rs * 4][m] + red[rs * 4 + 1][m] + red[rs * 4 + 2][m] + red[rs * 4 + 3][m];
             y[(size_t)m * ldy + nn] = beta != 0.f ? v + beta * y[(size_t)m * ldy + nn] : v;
@@ -139,7 +145,8 @@ __global__ void __launch_bounds__(256) bf_gemv_k(const bf16* __restrict__ x, int
     }
 }
 void k_bf_gemv(const bf16* x, int ldx, const bf16* wt, int N, int K, float* y, int ldy, int M, float beta, cudaStream_t st) {
-    bf_gemv_k<<<(N + 1) / 2, 256, (size_t)M * K * 2, st>>>(x, ldx, wt, N, K, y, ldy, M, beta);
+    if (M <= 2) bf_gemv_k<2, true><<<(N + 1) / 2, 256, (size_t)M * K * 2, st>>>(x, ldx, wt, N, K, y, ldy, M, beta);
+    else bf_gemv_k<4, false><<<(N + 1) / 2, 256, 0, st>>>(x, ldx, wt, N, K, y, ldy, M, beta);
 }
 // LPR lanes per row; every lane reads 16 weights (16 bytes) per step, so a step covers 16*LPR elements of K
 template <int LPR>

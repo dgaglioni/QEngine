@@ -37,8 +37,14 @@ struct CpuTopoEntry {
 };
 
 bool cpu_has_avx2_fma_f16c();
-bool cpu_use_avx2();  // honors M5_CPU_ISA=auto|avx2|scalar + runtime CPUID guard
+bool cpu_has_avx512bw();
+bool cpu_use_avx2();    // honors M5_CPU_ISA=auto|avx512|avx2|scalar + runtime CPUID guard
+bool cpu_use_avx512();  // honors M5_CPU_ISA=auto|avx512|avx2|scalar + runtime CPUID guard
+bool cpu_pin_enabled(); // honors M5_CPU_PIN=0 opt-out (default true)
 const char* cpu_isa_name();
+// L2 Model Wisdom cold-DRAM MXFP4 multi-row CPU micro-benchmark (18 experts = 210.6 MB > L3; 0 B persistent RAM)
+void m5_cpu_bench_mxfp4(int nthreads, const std::vector<int>& cores, bool w2_col,
+                        double out_m_gbs[4], double* out_row_m1_gbs = nullptr);
 // Synthetic MXFP4 slice parity test (INT16 vpmaddwd AVX2 vs FP32 AVX2 vs scalar, incl. UE8M0 edge codes)
 bool m5_cpu_slice_ref_test(double* out_i16_rel = nullptr, double* out_f32_rel = nullptr);
 // Synthetic W2_COL zero-skipping parity test (W2_COL vs row-major W2 across M=1..8, sparse & dense, AVX2/FP32/scalar)
@@ -81,6 +87,7 @@ struct CpuLane {
     std::atomic<int> active{0};  // threads that compute (0 = all); the rest only join the barriers
     std::atomic<int> use_fp32{0};    // M5_CPU_FP32=1: force FP32 AVX2 kernel
     std::atomic<int> use_avx2{1};    // 1: AVX2+FMA+F16C, 0: pure scalar fallback (pre-AVX2 or M5_CPU_ISA=scalar)
+    std::atomic<int> use_avx512{0};  // 1: AVX-512BW 64-nibble W2_COL path (Zen 4/5, Xeon SPR+)
     std::atomic<int> verify{0};      // M5_CPU_VERIFY=1: compare INT16 vs FP32 on every job
     std::atomic<int> cpu_skip{0};    // M5_CPU_SKIP=1: timing experiment (skip CPU experts)
     bool w2_col = false;             // M5_W2_COL=1: column-major W2 tiles with lossless CReLU^2 zero-skipping

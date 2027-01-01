@@ -145,10 +145,17 @@ struct Config {
     std::vector<int> devices;    // explicit CUDA device IDs (empty = 0..ngpu-1, or M5_DEVICES env)
     int max_ctx = 65536;         // KV capacity (tokens)
     int max_chunk = 8192;        // prefill rows per forward (amortizes cold-expert PCIe read across 8K tokens)
-    int cpu_threads = 0;         // 0 = auto from build_cpu_core_map()
+    bool max_chunk_set = false;  // true if explicitly provided via CLI
+    int cpu_threads = 0;         // 0 = auto from build_cpu_core_map() / Perf-Tuner
+    bool cpu_threads_set = false;
     int cpu_lane = -1;           // -1 = auto (off when all_vram / pre-AVX2 / <2 cores / TP>=8+75% VRAM), 0 = off, 1 = force on
     std::vector<int> cpu_cores;  // lane thread pinning (empty: auto topology-aware core map)
     std::string kv_ram = "auto"; // auto | ram | vram (M5_KV_RAM)
+    bool recalibrate = false;       // --recalibrate / QE_RECALIBRATE=1
+    bool recalibrate_hw = false;    // --recalibrate-hw / QE_RECALIBRATE_HW=1
+    bool recalibrate_model = false; // --recalibrate-model / QE_RECALIBRATE_MODEL=1
+    bool no_perf_tuner = false;     // --no-perf-tuner / QE_PERF_TUNER=0
+    std::string perf_cache_dir;     // --perf-cache-dir / QE_PERF_CACHE_DIR
     int verbose = 1;
 };
 
@@ -251,6 +258,13 @@ void set_cpu_skip(Engine* e, bool on);       // timing experiment: skip CPU lane
 void set_knob(Engine* e, const char* key, const char* val);  // update one runtime policy knob in-memory (no setenv)
 void set_spec_knob(const char* key, const char* val);        // update one drafter knob in-memory (no setenv)
 void reload_knobs(Engine* e);              // live-reload runtime policy knobs from env between sweeps (no model reload)
+int prefill_progress(Engine* e, int* reused_out);  // lock-free live prefill progress for :9393 dashboard (-1 if idle)
+void set_tier_freeze(Engine* e, bool on);          // freeze dynamic expert eviction/admission during controlled A/B sweeps
+std::string xray_summary(Engine* e);               // JSON summary of X-Ray & behavioral telemetry
+void xray_reset(Engine* e);                        // reset X-Ray counters between diagnostic probes
+bool xray_beh_on(Engine* e);                       // true when M5_XRAY_BEH=1 (compile-stripped to false when OFF)
+void xray_record_step(Engine* e, int R, int acc, int emit, double wall_ms, double draft_ms, int pos, bool is_lookup);
+int verify_fixed_r(Engine* e, const int* toks, int R, int iters, double* out_ms);  // forced-R verify OLS probe
 void prof_enable(bool on);
 std::string prof_report();
 

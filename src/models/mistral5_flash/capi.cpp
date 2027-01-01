@@ -27,7 +27,9 @@ void* m5c_create(const char* model_dir, int max_ctx, int max_chunk, int threads,
     c.model_dir = model_dir;
     c.max_ctx = max_ctx;
     c.max_chunk = max_chunk;
+    c.max_chunk_set = (getenv("M5_CHUNK_EXPLICIT") != nullptr && atoi(getenv("M5_CHUNK_EXPLICIT")) != 0);
     c.cpu_threads = threads;
+    c.cpu_threads_set = (threads > 0);
     c.verbose = verbose;
     if (lane_cores && *lane_cores) {
         std::stringstream ss(lane_cores);
@@ -192,6 +194,35 @@ int m5c_spec_step(void* h, int* out) {
     return m5::spec_step((m5::Engine*)h, out);
 }
 void m5c_spec_stats(void* h, long long* s) { m5::spec_stats((m5::Engine*)h, s, s + 1, s + 2); }
+int m5c_prefill_progress(void* h, int* reused_out) {
+    // Lock-free: called by metrics thread while scheduler thread is inside m5c_forward()!
+    return m5::prefill_progress((m5::Engine*)h, reused_out);
+}
+void m5c_set_tier_freeze(void* h, int on) {
+    M5C_STEP;
+    m5::set_tier_freeze((m5::Engine*)h, on != 0);
+}
+const char* m5c_xray_summary(void* h) {
+    static thread_local std::string s;
+    s = m5::xray_summary((m5::Engine*)h);
+    return s.c_str();
+}
+void m5c_xray_reset(void* h) {
+    M5C_STEP;
+    m5::xray_reset((m5::Engine*)h);
+}
+void m5c_reload_knobs(void* h) {
+    M5C_STEP;
+    m5::reload_knobs((m5::Engine*)h);
+}
+void m5c_set_knob(void* h, const char* key, const char* val) {
+    M5C_STEP;
+    m5::set_knob((m5::Engine*)h, key, val);
+}
+int m5c_verify_fixed_r(void* h, const int* toks, int R, int iters, double* out_ms) {
+    M5C_STEP;
+    return m5::verify_fixed_r((m5::Engine*)h, toks, R, iters, out_ms);
+}
 const char* m5c_stats(void* h) {
     static thread_local std::string s;
     s = m5::stats((m5::Engine*)h);

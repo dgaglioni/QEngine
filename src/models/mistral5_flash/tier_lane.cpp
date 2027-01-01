@@ -7,6 +7,7 @@
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
@@ -24,9 +25,9 @@
 
 namespace m5 {
 namespace {
-struct SpinBarrier {
-    std::atomic<int> cnt{0};
-    std::atomic<unsigned> gen{0};
+struct alignas(64) SpinBarrier {
+    alignas(64) std::atomic<int> cnt{0};
+    alignas(64) std::atomic<unsigned> gen{0};
     int n = 1;
     bool yield_mode = false;
     void wait() {
@@ -81,13 +82,13 @@ struct Shared {  // per-job scratch shared by the lane threads
     std::vector<int> abase;              // per unique expert: first row in ae/ao
     std::vector<float> ref_out;          // scratch for M5_CPU_VERIFY=1 FP32 parity check
     int T = 0, layer = 0, nact = 1;
-    bool fp32_mode = false, avx2_mode = true, do_verify = false, w2_col = false;
+    bool fp32_mode = false, avx2_mode = true, avx512_mode = false, do_verify = false, w2_col = false;
     unsigned seq = 0;
 };
 Shared g_sh;
-SpinBarrier g_bar;
-std::atomic<unsigned> g_ready{0};  // job whose setup (g_sh) is complete; with g_nexp == 0 it is already published
-std::atomic<int> g_nexp{0};
+alignas(64) SpinBarrier g_bar;
+alignas(64) std::atomic<unsigned> g_ready{0};  // job whose setup (g_sh) is complete; with g_nexp == 0 it is already published
+alignas(64) std::atomic<int> g_nexp{0};
 
 // Exact OCP UE8M0 -> FP32 table: 2^(e - 127) for e=1..254, subnormal 2^-127 for e=0, NaN for e=255 (1 KB, L1-resident)
 alignas(64) static float k_e8f[256];
@@ -1145,6 +1146,259 @@ void w2col_group_f32_avx2(const uint8_t* __restrict__ tile, const float* __restr
     }
 }
 
+// ---------------- Target-attributed AVX-512BW 128-row W2_COL kernels (Zen 4/5 & Xeon SPR+, 0 baseline EVEX) ----------------
+
+static inline __attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512dq,fma,f16c")))
+__m512 ue8m0_16_avx512(const uint8_t* p) {
+    const __m128i b = _mm_loadu_si128((const __m128i*)p);
+    const __m512i e = _mm512_cvtepu8_epi32(b);
+    const __mmask16 z = _mm512_cmpeq_epi32_mask(e, _mm512_setzero_si512());
+    const __m512i sh = _mm512_slli_epi32(e, 23);
+    return _mm512_castsi512_ps(_mm512_mask_mov_epi32(sh, z, _mm512_set1_epi32(0x00400000)));
+}
+
+static inline __attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512dq,fma,f16c")))
+void w2col_apply16_avx512(__m512i alo, __m512i ahi, __m512 v_sc, const uint8_t* scp, float* dp) {
+    // Undo intra-128b unpacklo/hi ordering across all 4 lanes of ZMM:
+    // lane k of alo holds rows [k*8+0..3], lane k of ahi holds rows [k*8+4..7] -> interleave 128-bit lanes cleanly.
+    const __m512i idx0 = _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23);
+    const __m512i idx1 = _mm512_setr_epi32(8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31);
+    const __m512 f0 = _mm512_cvtepi32_ps(_mm512_permutex2var_epi32(alo, idx0, ahi));
+    const __m512 f1 = _mm512_cvtepi32_ps(_mm512_permutex2var_epi32(alo, idx1, ahi));
+    _mm512_storeu_ps(dp,      _mm512_fmadd_ps(f0, _mm512_mul_ps(ue8m0_16_avx512(scp),      v_sc), _mm512_loadu_ps(dp)));
+    _mm512_storeu_ps(dp + 16, _mm512_fmadd_ps(f1, _mm512_mul_ps(ue8m0_16_avx512(scp + 16), v_sc), _mm512_loadu_ps(dp + 16)));
+}
+
+// Single-pass 128-row W2_COL AVX-512BW kernel for M=1: loads entire 64-byte column in 1 ZMM load,
+// holds all 128 int32 accumulators in ZMM0..ZMM7 (zero spills!).
+static inline __attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512dq,fma,f16c")))
+void w2col_group_i16_m1_avx512(const uint8_t* __restrict__ tile, const int16_t* __restrict__ a16,
+                               uint32_t nz_mask, float scale_w, float* __restrict__ dst128) {
+    if (!nz_mask) return;
+    uint8_t cols[32];
+    int nnz = 0;
+    uint32_t mk = nz_mask;
+    while (mk) { cols[nnz++] = (uint8_t)__builtin_ctz(mk); mk &= mk - 1u; }
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*)k_e2m1_i8));
+    const __m512i m0f = _mm512_set1_epi8(0x0f);
+    const __m512 v_sc = _mm512_set1_ps(scale_w);
+    // All 128 output rows fit in 8 ZMM int32 accumulators:
+    //   a0l/a0h: rows 0..31  | a1l/a1h: rows 64..95  (from lo nibbles of bytes 0..31 and 32..63)
+    //   a2l/a2h: rows 32..63 | a3l/a3h: rows 96..127 (from hi nibbles of bytes 0..31 and 32..63)
+    __m512i a0l = _mm512_setzero_si512(), a0h = _mm512_setzero_si512();
+    __m512i a1l = _mm512_setzero_si512(), a1h = _mm512_setzero_si512();
+    __m512i a2l = _mm512_setzero_si512(), a2h = _mm512_setzero_si512();
+    __m512i a3l = _mm512_setzero_si512(), a3h = _mm512_setzero_si512();
+    int idx = 0;
+    for (; idx + 1 < nnz; idx += 2) {
+        if (idx + 5 < nnz) {
+            _mm_prefetch((const char*)(tile + ((size_t)cols[idx + 4] << 6) + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(tile + ((size_t)cols[idx + 5] << 6) + 128), _MM_HINT_T0);
+        }
+        const int c0 = cols[idx], c1 = cols[idx + 1];
+        const __m512i va = _mm512_set1_epi32((int)((uint32_t)(uint16_t)a16[c0] | ((uint32_t)(uint16_t)a16[c1] << 16)));
+        const __m512i r0 = _mm512_loadu_si512((const void*)(tile + ((size_t)c0 << 6) + 128));
+        const __m512i r1 = _mm512_loadu_si512((const void*)(tile + ((size_t)c1 << 6) + 128));
+        __m512i w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r0, m0f));
+        __m512i w1 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r1, m0f));
+        __m512i x0 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w0));
+        __m512i x1 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w1));
+        a0l = _mm512_add_epi32(a0l, _mm512_madd_epi16(_mm512_unpacklo_epi16(x0, x1), va));
+        a0h = _mm512_add_epi32(a0h, _mm512_madd_epi16(_mm512_unpackhi_epi16(x0, x1), va));
+        x0 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w0, 1));
+        x1 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w1, 1));
+        a1l = _mm512_add_epi32(a1l, _mm512_madd_epi16(_mm512_unpacklo_epi16(x0, x1), va));
+        a1h = _mm512_add_epi32(a1h, _mm512_madd_epi16(_mm512_unpackhi_epi16(x0, x1), va));
+        w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r0, 4), m0f));
+        w1 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r1, 4), m0f));
+        x0 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w0));
+        x1 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w1));
+        a2l = _mm512_add_epi32(a2l, _mm512_madd_epi16(_mm512_unpacklo_epi16(x0, x1), va));
+        a2h = _mm512_add_epi32(a2h, _mm512_madd_epi16(_mm512_unpackhi_epi16(x0, x1), va));
+        x0 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w0, 1));
+        x1 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w1, 1));
+        a3l = _mm512_add_epi32(a3l, _mm512_madd_epi16(_mm512_unpacklo_epi16(x0, x1), va));
+        a3h = _mm512_add_epi32(a3h, _mm512_madd_epi16(_mm512_unpackhi_epi16(x0, x1), va));
+    }
+    if (idx < nnz) {
+        const int c0 = cols[idx];
+        const __m512i va = _mm512_set1_epi32((int)(uint32_t)(uint16_t)a16[c0]);
+        const __m512i z = _mm512_setzero_si512();
+        const __m512i r0 = _mm512_loadu_si512((const void*)(tile + ((size_t)c0 << 6) + 128));
+        __m512i w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r0, m0f));
+        __m512i x0 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w0));
+        a0l = _mm512_add_epi32(a0l, _mm512_madd_epi16(_mm512_unpacklo_epi16(x0, z), va));
+        a0h = _mm512_add_epi32(a0h, _mm512_madd_epi16(_mm512_unpackhi_epi16(x0, z), va));
+        x0 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w0, 1));
+        a1l = _mm512_add_epi32(a1l, _mm512_madd_epi16(_mm512_unpacklo_epi16(x0, z), va));
+        a1h = _mm512_add_epi32(a1h, _mm512_madd_epi16(_mm512_unpackhi_epi16(x0, z), va));
+        w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r0, 4), m0f));
+        x0 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w0));
+        a2l = _mm512_add_epi32(a2l, _mm512_madd_epi16(_mm512_unpacklo_epi16(x0, z), va));
+        a2h = _mm512_add_epi32(a2h, _mm512_madd_epi16(_mm512_unpackhi_epi16(x0, z), va));
+        x0 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w0, 1));
+        a3l = _mm512_add_epi32(a3l, _mm512_madd_epi16(_mm512_unpacklo_epi16(x0, z), va));
+        a3h = _mm512_add_epi32(a3h, _mm512_madd_epi16(_mm512_unpackhi_epi16(x0, z), va));
+    }
+    w2col_apply16_avx512(a0l, a0h, v_sc, tile +  0, dst128 +  0);
+    w2col_apply16_avx512(a2l, a2h, v_sc, tile + 32, dst128 + 32);
+    w2col_apply16_avx512(a1l, a1h, v_sc, tile + 64, dst128 + 64);
+    w2col_apply16_avx512(a3l, a3h, v_sc, tile + 96, dst128 + 96);
+}
+
+// Multi-row (M=2..8) 128-row W2_COL AVX-512BW kernel: loads each active 64B column ONCE across all M rows!
+static inline __attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512dq,fma,f16c")))
+void w2col_group_i16_mn_avx512(const uint8_t* __restrict__ tile, const int16_t* __restrict__ a16_base,
+                               const uint32_t* __restrict__ masks, const float* __restrict__ asc_w,
+                               int M, float* __restrict__ out_rows, const int* __restrict__ dst_rows, int dst_stride) {
+    uint32_t any_nz = 0u;
+    for (int m = 0; m < M; m++) any_nz |= masks[m];
+    if (!any_nz) return;
+    uint8_t cols[32];
+    int nnz = 0;
+    uint32_t mk = any_nz;
+    while (mk) { cols[nnz++] = (uint8_t)__builtin_ctz(mk); mk &= mk - 1u; }
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*)k_e2m1_i8));
+    const __m512i m0f = _mm512_set1_epi8(0x0f);
+    alignas(64) int32_t acc[8][128];
+    for (int m = 0; m < M; m++) memset(acc[m], 0, sizeof(int32_t) * 128);
+    int idx = 0;
+    for (; idx + 1 < nnz; idx += 2) {
+        if (idx + 5 < nnz) {
+            _mm_prefetch((const char*)(tile + ((size_t)cols[idx + 4] << 6) + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(tile + ((size_t)cols[idx + 5] << 6) + 128), _MM_HINT_T0);
+        }
+        const int c0 = cols[idx], c1 = cols[idx + 1];
+        const __m512i r0 = _mm512_loadu_si512((const void*)(tile + ((size_t)c0 << 6) + 128));
+        const __m512i r1 = _mm512_loadu_si512((const void*)(tile + ((size_t)c1 << 6) + 128));
+        __m512i w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r0, m0f));
+        __m512i w1 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r1, m0f));
+        __m512i x0 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w0));
+        __m512i x1 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w1));
+        const __m512i p0l = _mm512_unpacklo_epi16(x0, x1), p0h = _mm512_unpackhi_epi16(x0, x1);
+        x0 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w0, 1));
+        x1 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w1, 1));
+        const __m512i p1l = _mm512_unpacklo_epi16(x0, x1), p1h = _mm512_unpackhi_epi16(x0, x1);
+        w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r0, 4), m0f));
+        w1 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r1, 4), m0f));
+        x0 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w0));
+        x1 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w1));
+        const __m512i p2l = _mm512_unpacklo_epi16(x0, x1), p2h = _mm512_unpackhi_epi16(x0, x1);
+        x0 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w0, 1));
+        x1 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w1, 1));
+        const __m512i p3l = _mm512_unpacklo_epi16(x0, x1), p3h = _mm512_unpackhi_epi16(x0, x1);
+        const uint32_t pair_bit = (1u << c0) | (1u << c1);
+        for (int m = 0; m < M; m++) {
+            if (!(masks[m] & pair_bit)) continue;
+            const int16_t* am = a16_base + (size_t)m * EH;
+            const __m512i va = _mm512_set1_epi32((int)((uint32_t)(uint16_t)am[c0] | ((uint32_t)(uint16_t)am[c1] << 16)));
+            int32_t* dm = acc[m];
+            _mm512_store_si512(dm +   0, _mm512_add_epi32(_mm512_load_si512(dm +   0), _mm512_madd_epi16(p0l, va)));
+            _mm512_store_si512(dm +  16, _mm512_add_epi32(_mm512_load_si512(dm +  16), _mm512_madd_epi16(p0h, va)));
+            _mm512_store_si512(dm +  32, _mm512_add_epi32(_mm512_load_si512(dm +  32), _mm512_madd_epi16(p2l, va)));
+            _mm512_store_si512(dm +  48, _mm512_add_epi32(_mm512_load_si512(dm +  48), _mm512_madd_epi16(p2h, va)));
+            _mm512_store_si512(dm +  64, _mm512_add_epi32(_mm512_load_si512(dm +  64), _mm512_madd_epi16(p1l, va)));
+            _mm512_store_si512(dm +  80, _mm512_add_epi32(_mm512_load_si512(dm +  80), _mm512_madd_epi16(p1h, va)));
+            _mm512_store_si512(dm +  96, _mm512_add_epi32(_mm512_load_si512(dm +  96), _mm512_madd_epi16(p3l, va)));
+            _mm512_store_si512(dm + 112, _mm512_add_epi32(_mm512_load_si512(dm + 112), _mm512_madd_epi16(p3h, va)));
+        }
+    }
+    if (idx < nnz) {
+        const int c0 = cols[idx];
+        const __m512i z = _mm512_setzero_si512();
+        const __m512i r0 = _mm512_loadu_si512((const void*)(tile + ((size_t)c0 << 6) + 128));
+        __m512i w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r0, m0f));
+        __m512i x0 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w0));
+        const __m512i p0l = _mm512_unpacklo_epi16(x0, z), p0h = _mm512_unpackhi_epi16(x0, z);
+        x0 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w0, 1));
+        const __m512i p1l = _mm512_unpacklo_epi16(x0, z), p1h = _mm512_unpackhi_epi16(x0, z);
+        w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r0, 4), m0f));
+        x0 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(w0));
+        const __m512i p2l = _mm512_unpacklo_epi16(x0, z), p2h = _mm512_unpackhi_epi16(x0, z);
+        x0 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(w0, 1));
+        const __m512i p3l = _mm512_unpacklo_epi16(x0, z), p3h = _mm512_unpackhi_epi16(x0, z);
+        const uint32_t bit0 = 1u << c0;
+        for (int m = 0; m < M; m++) {
+            if (!(masks[m] & bit0)) continue;
+            const __m512i va = _mm512_set1_epi32((int)(uint32_t)(uint16_t)a16_base[(size_t)m * EH + c0]);
+            int32_t* dm = acc[m];
+            _mm512_store_si512(dm +   0, _mm512_add_epi32(_mm512_load_si512(dm +   0), _mm512_madd_epi16(p0l, va)));
+            _mm512_store_si512(dm +  16, _mm512_add_epi32(_mm512_load_si512(dm +  16), _mm512_madd_epi16(p0h, va)));
+            _mm512_store_si512(dm +  32, _mm512_add_epi32(_mm512_load_si512(dm +  32), _mm512_madd_epi16(p2l, va)));
+            _mm512_store_si512(dm +  48, _mm512_add_epi32(_mm512_load_si512(dm +  48), _mm512_madd_epi16(p2h, va)));
+            _mm512_store_si512(dm +  64, _mm512_add_epi32(_mm512_load_si512(dm +  64), _mm512_madd_epi16(p1l, va)));
+            _mm512_store_si512(dm +  80, _mm512_add_epi32(_mm512_load_si512(dm +  80), _mm512_madd_epi16(p1h, va)));
+            _mm512_store_si512(dm +  96, _mm512_add_epi32(_mm512_load_si512(dm +  96), _mm512_madd_epi16(p3l, va)));
+            _mm512_store_si512(dm + 112, _mm512_add_epi32(_mm512_load_si512(dm + 112), _mm512_madd_epi16(p3h, va)));
+        }
+    }
+    for (int m = 0; m < M; m++) {
+        if (!masks[m]) continue;
+        const __m512 v_sc = _mm512_set1_ps(asc_w[m]);
+        const int32_t* dm = acc[m];
+        float* dp = out_rows + (size_t)dst_rows[m] * dst_stride;
+        w2col_apply16_avx512(_mm512_load_si512(dm +  0), _mm512_load_si512(dm +  16), v_sc, tile +  0, dp +  0);
+        w2col_apply16_avx512(_mm512_load_si512(dm + 32), _mm512_load_si512(dm +  48), v_sc, tile + 32, dp + 32);
+        w2col_apply16_avx512(_mm512_load_si512(dm + 64), _mm512_load_si512(dm +  80), v_sc, tile + 64, dp + 64);
+        w2col_apply16_avx512(_mm512_load_si512(dm + 96), _mm512_load_si512(dm + 112), v_sc, tile + 96, dp + 96);
+    }
+}
+
+__attribute__((noinline, target("avx512f,avx512bw,avx512vl,avx512dq,fma,f16c")))
+void decode_phase2_w2col_i16_avx512(const uint8_t* base, const SliceGeom& G, Shared& S, int ot, long ug0, long ug1,
+                                    float* out_tile, int out_stride) {
+    constexpr int NG_EH = EH / 32;
+    uint32_t masks[8];
+    float asc_w[8];
+    int dr_loc[8];
+    for (long ug = ug0; ug < ug1; ug++) {
+        const int u = (int)(ug / NG_EH), eg = (int)(ug - (long)u * NG_EH);
+        const int r_base = eg * 32;
+        const int sl = G.slice_of_row(r_base), g_loc = (r_base - G.eh0[sl]) >> 5;
+        const int ng_sl = G.ehr[sl] >> 5;
+        const uint8_t* w2 = base + (size_t)S.uexp[u] * EXPB + G.exp_off[sl] + G.w1qr[sl] + G.w1sr[sl];
+        const uint8_t* tile = w2 + ((size_t)ot * ng_sl + g_loc) * W2C_TB;
+        if (ug + 1 < ug1) {
+            const int nu = (int)((ug + 1) / NG_EH), neg = (int)((ug + 1) - (long)nu * NG_EH);
+            const int nrb = neg * 32;
+            const int nsl = G.slice_of_row(nrb), ngl = (nrb - G.eh0[nsl]) >> 5;
+            const uint8_t* nw2 = base + (size_t)S.uexp[nu] * EXPB + G.exp_off[nsl] + G.w1qr[nsl] + G.w1sr[nsl];
+            const uint8_t* nt = nw2 + ((size_t)ot * (G.ehr[nsl] >> 5) + ngl) * W2C_TB;
+            const uint32_t nmk = S.amask[(size_t)S.abase[nu] * NG_EH + neg];
+            if (nmk) {
+                _mm_prefetch((const char*)nt, _MM_HINT_T0);
+                _mm_prefetch((const char*)(nt + 64), _MM_HINT_T0);
+                uint32_t pm = nmk;
+                for (int k = 0; k < 4 && pm; k++) {
+                    const int pc = __builtin_ctz(pm); pm &= pm - 1u;
+                    _mm_prefetch((const char*)(nt + 128 + ((size_t)pc << 6)), _MM_HINT_T0);
+                }
+            }
+        }
+        const auto& rows = S.rows[u];
+        const size_t nr = rows.size();
+        if (nr == 1) {
+            const size_t ar0 = (size_t)S.abase[u];
+            const uint32_t mk = S.amask[ar0 * NG_EH + eg];
+            if (mk) {
+                const float scw = S.rw[u][0] * S.asc[ar0 * NG_EH + eg];
+                w2col_group_i16_m1_avx512(tile, &S.a16_lin[ar0 * EH + r_base], mk, scw, out_tile + (size_t)rows[0] * out_stride);
+            }
+            continue;
+        }
+        for (size_t m0 = 0; m0 < nr; m0 += 8) {
+            const int M = (int)std::min<size_t>(8, nr - m0);
+            const size_t ar0 = (size_t)(S.abase[u] + m0);
+            for (int m = 0; m < M; m++) {
+                masks[m] = S.amask[(ar0 + m) * NG_EH + eg];
+                asc_w[m] = S.rw[u][m0 + m] * S.asc[(ar0 + m) * NG_EH + eg];
+                dr_loc[m] = rows[m0 + m];
+            }
+            w2col_group_i16_mn_avx512(tile, &S.a16_lin[ar0 * EH + r_base], masks, asc_w, M, out_tile, dr_loc, out_stride);
+        }
+    }
+}
+
 __attribute__((noinline, target("avx2,fma,f16c")))
 void decode_phase2_w2col_i16_avx2(const uint8_t* base, const SliceGeom& G, Shared& S, int ot, long ug0, long ug1,
                                   float* out_tile, int out_stride) {
@@ -1824,7 +2078,7 @@ void run_pf_moe(CpuLane* L, int tid, int NT) {
 }
 
 void lane_main(CpuLane* L, int tid) {
-    if (tid < (int)L->cores.size() && L->cores[tid] >= 0) {
+    if (cpu_pin_enabled() && tid < (int)L->cores.size() && L->cores[tid] >= 0) {
         cpu_set_t cs;
         CPU_ZERO(&cs);
         CPU_SET(L->cores[tid], &cs);
@@ -1912,6 +2166,7 @@ void lane_main(CpuLane* L, int tid) {
             const int a = L->active.load(std::memory_order_relaxed);
             S.nact = (a > 0 && a < NT) ? a : NT;
             S.avx2_mode = L->use_avx2.load(std::memory_order_relaxed) != 0;
+            S.avx512_mode = S.avx2_mode && (L->use_avx512.load(std::memory_order_relaxed) != 0);
             S.fp32_mode = !S.avx2_mode || (L->use_fp32.load(std::memory_order_relaxed) != 0);
             S.do_verify = S.avx2_mode && !S.fp32_mode && L->verify.load(std::memory_order_relaxed) != 0;
             S.w2_col = L->w2_col;
@@ -2077,8 +2332,10 @@ void lane_main(CpuLane* L, int tid) {
                 if (tid < N) {
                     for (int ot = tid; ot < W2C_NT; ot += N) {
                         if (!S.avx2_mode) decode_phase2_w2col_scalar(base, G, S, ot, 0, total_ug, out + ot * W2C_R, LAT);
-                        else if (!S.fp32_mode) decode_phase2_w2col_i16_avx2(base, G, S, ot, 0, total_ug, out + ot * W2C_R, LAT);
-                        else decode_phase2_w2col_f32_avx2(base, G, S, ot, 0, total_ug, out + ot * W2C_R, LAT);
+                        else if (!S.fp32_mode) {
+                            if (S.avx512_mode) decode_phase2_w2col_i16_avx512(base, G, S, ot, 0, total_ug, out + ot * W2C_R, LAT);
+                            else decode_phase2_w2col_i16_avx2(base, G, S, ot, 0, total_ug, out + ot * W2C_R, LAT);
+                        } else decode_phase2_w2col_f32_avx2(base, G, S, ot, 0, total_ug, out + ot * W2C_R, LAT);
                     }
                 }
                 g_bar.wait();
@@ -2091,8 +2348,10 @@ void lane_main(CpuLane* L, int tid) {
                     const int dst_stride = (tr == 0) ? LAT : W2C_R;
                     if (tr > 0) memset(dst, 0, sizeof(float) * (size_t)S.T * W2C_R);
                     if (!S.avx2_mode) decode_phase2_w2col_scalar(base, G, S, ot, ug0, ug1, dst, dst_stride);
-                    else if (!S.fp32_mode) decode_phase2_w2col_i16_avx2(base, G, S, ot, ug0, ug1, dst, dst_stride);
-                    else decode_phase2_w2col_f32_avx2(base, G, S, ot, ug0, ug1, dst, dst_stride);
+                    else if (!S.fp32_mode) {
+                        if (S.avx512_mode) decode_phase2_w2col_i16_avx512(base, G, S, ot, ug0, ug1, dst, dst_stride);
+                        else decode_phase2_w2col_i16_avx2(base, G, S, ot, ug0, ug1, dst, dst_stride);
+                    } else decode_phase2_w2col_f32_avx2(base, G, S, ot, ug0, ug1, dst, dst_stride);
                 }
                 g_bar.wait();
                 if (tid < W2C_NT) {
@@ -2188,6 +2447,7 @@ void CpuLane::wait_pf_moe() {
 }
 void CpuLane::start() {
     use_avx2 = cpu_use_avx2() ? 1 : 0;
+    use_avx512 = cpu_use_avx512() ? 1 : 0;
     use_fp32 = getenv("M5_CPU_FP32") && atoi(getenv("M5_CPU_FP32")) != 0 ? 1 : 0;
     verify = getenv("M5_CPU_VERIFY") && atoi(getenv("M5_CPU_VERIFY")) != 0 ? 1 : 0;
     cpu_skip = getenv("M5_CPU_SKIP") && atoi(getenv("M5_CPU_SKIP")) != 0 ? 1 : 0;
@@ -2195,8 +2455,15 @@ void CpuLane::start() {
     if (!use_avx2.load(std::memory_order_relaxed)) {
         fprintf(stderr, "[m5] CPU lane running in portable scalar fallback (%s)\n", cpu_isa_name());
     }
+    // Reset shared cross-thread lane state before spawning workers (prevents stale g_ready/g_bar
+    // from an earlier temporary CpuLane, e.g., L2 m5_cpu_bench_mxfp4(), deadlocking the next start()).
+    g_bar.cnt.store(0, std::memory_order_relaxed);
+    g_bar.gen.store(0, std::memory_order_relaxed);
     g_bar.n = nth;
     g_bar.yield_mode = shared_cores || (spin_us <= 0);
+    g_ready.store(0, std::memory_order_relaxed);
+    g_nexp.store(0, std::memory_order_relaxed);
+    g_sh.seq = 0;
     quit = false;
     for (int i = 0; i < nth; i++) th.emplace_back(lane_main, this, i);
 }
@@ -2229,13 +2496,28 @@ bool cpu_has_avx2_fma_f16c() {
 #endif
 }
 
+bool cpu_has_avx512bw() {
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&
+           cpu_has_avx2_fma_f16c();
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
 bool cpu_use_avx2() {
     const char* isa = getenv("M5_CPU_ISA");
     if (isa && *isa) {
         if (strcmp(isa, "scalar") == 0) return false;
-        if (strcmp(isa, "avx2") == 0) {
+        if (strcmp(isa, "avx2") == 0 || strcmp(isa, "avx512") == 0) {
             if (!cpu_has_avx2_fma_f16c()) {
-                fprintf(stderr, "[m5] WARNING: M5_CPU_ISA=avx2 requested but CPU lacks AVX2+FMA+F16C; falling back to scalar\n");
+                fprintf(stderr, "[m5] WARNING: M5_CPU_ISA=%s requested but CPU lacks AVX2+FMA+F16C; falling back to scalar\n", isa);
                 return false;
             }
             return true;
@@ -2244,12 +2526,140 @@ bool cpu_use_avx2() {
     return cpu_has_avx2_fma_f16c();
 }
 
+bool cpu_use_avx512() {
+    const char* isa = getenv("M5_CPU_ISA");
+    if (isa && *isa) {
+        if (strcmp(isa, "scalar") == 0 || strcmp(isa, "avx2") == 0) return false;
+        if (strcmp(isa, "avx512") == 0) {
+            if (!cpu_has_avx512bw()) {
+                fprintf(stderr, "[m5] WARNING: M5_CPU_ISA=avx512 requested but CPU lacks AVX-512BW/VL/DQ; falling back to AVX2\n");
+                return false;
+            }
+            return true;
+        }
+    }
+    return cpu_has_avx512bw();
+}
+
+bool cpu_pin_enabled() {
+    const char* v = getenv("M5_CPU_PIN");
+    return !(v && *v && atoi(v) == 0);
+}
+
 const char* cpu_isa_name() {
     if (!cpu_use_avx2()) {
         const char* isa = getenv("M5_CPU_ISA");
         return (isa && strcmp(isa, "scalar") == 0) ? "scalar (M5_CPU_ISA=scalar)" : "scalar (no AVX2+FMA+F16C)";
     }
-    return (getenv("M5_CPU_FP32") && atoi(getenv("M5_CPU_FP32")) != 0) ? "avx2-fp32" : "avx2-int16";
+    if (getenv("M5_CPU_FP32") && atoi(getenv("M5_CPU_FP32")) != 0) return "avx2-fp32";
+    return cpu_use_avx512() ? "avx512-int16" : "avx2-int16";
+}
+
+// L2 Model Wisdom cold-DRAM MXFP4 multi-row CPU micro-benchmark (18 experts = 210.6 MB > L3; 0 B persistent RAM).
+void m5_cpu_bench_mxfp4(int nthreads, const std::vector<int>& cores, bool w2_col,
+                        double out_m_gbs[4], double* out_row_m1_gbs) {
+    for (int i = 0; i < 4; i++) out_m_gbs[i] = 0.0;
+    if (out_row_m1_gbs) *out_row_m1_gbs = 0.0;
+    if (nthreads < 2) return;
+    constexpr int NEXP = 18;  // 18 * 11.70 MB = 210.6 MB > 192 MiB L3
+    const size_t tot_b = (size_t)NEXP * EXPB;
+    void* raw = mmap(nullptr, tot_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return;
+    (void)madvise(raw, tot_b, MADV_HUGEPAGE);
+    // Realistic signed MXFP4 weights (half negative/positive nibbles + neutral scales) so W2_COL sees realistic CReLU^2 sparsity
+    {
+        uint64_t* p64 = reinterpret_cast<uint64_t*>(raw);
+        const size_t n64 = tot_b / 8;
+        uint64_t st = 0x9e3779b97f4a7c15ULL;
+        for (size_t i = 0; i < n64; i++) {
+            st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+            p64[i] = (st * 0x2545F4914F6CDD1DULL) & 0x7f7f7f7f7f7f7f7fULL;
+        }
+    }
+
+    CpuJob job{};
+    std::vector<int> ids(8 * TOPK, 0);
+    std::vector<float> wts(8 * TOPK, 0.25f);
+    std::vector<int8_t> pfl(8 * TOPK, 0);
+    std::vector<float> xlat(8 * LAT, 0.0f);
+    for (size_t i = 0; i < xlat.size(); i++) xlat[i] = ((i & 1) ? -0.05f : 0.05f);
+    std::vector<float> hb(2 * 2 * (size_t)8 * LAT, 0.f);
+    std::vector<unsigned> fl(2 * 2 * FL_STRIDE, 0u);
+
+    CpuLane lane;
+    lane.nth = nthreads;
+    lane.nmoe = 1;
+    lane.layers = {(uint8_t*)raw};
+    lane.job = &job;
+    lane.ids = ids.data();
+    lane.pflags = pfl.data();
+    lane.wts = wts.data();
+    lane.xlat = xlat.data();
+    lane.hb = hb.data();
+    lane.fl = fl.data();
+    lane.R = 1;
+    lane.eh0 = {0};
+    lane.ehr = {EH};
+    lane.maxn = (size_t)8 * LAT;
+    lane.max_rows = 8;
+    lane.cores = cores;
+    lane.spin_us = 2000;
+    lane.w2_col = w2_col;
+    lane.start();
+    lane.verify.store(0, std::memory_order_relaxed);  // never let M5_CPU_VERIFY=1 skew L2 micro-benchmark timing
+
+    unsigned seq = 0u;
+    auto run_batch = [&](int M, int e0, int cnt) {
+        for (int r = 0; r < M; r++) {
+            for (int k = 0; k < TOPK; k++) {
+                ids[r * TOPK + k] = (k < cnt) ? (e0 + k) : 0;
+                pfl[r * TOPK + k] = (k < cnt) ? 0 : 1;
+            }
+        }
+        job.layer = 0;
+        job.T = M;
+        job.mode = 0;
+        ++seq;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        job.seq = seq;
+        volatile unsigned* f = fl.data() + ((size_t)(seq & 1) * 2 + 1) * FL_STRIDE;
+        while (*f != seq) _mm_pause();
+    };
+
+    // 4-pass warmup across all pinned workers (eliminates first-rep VM scheduling stall)
+    for (int w = 0; w < 4; w++) run_batch(1, 0, 6);
+
+    const int ms[4] = {1, 2, 4, 8};
+    for (int mi = 0; mi < 4; mi++) {
+        const int M = ms[mi];
+        for (int e0 = 0; e0 < NEXP; e0 += 6) run_batch(M, e0, 6);
+        double best_gbs = 0.0;
+        const int npass = (M == 1) ? 2 : 1;
+        for (int rep = 0; rep < 4; rep++) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int ps = 0; ps < npass; ps++)
+                for (int e0 = 0; e0 < NEXP; e0 += 6) run_batch(M, e0, 6);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (sec > 1e-6) best_gbs = std::max(best_gbs, ((double)tot_b * (double)npass / 1e9) / sec);
+        }
+        out_m_gbs[mi] = best_gbs;
+    }
+
+    if (out_row_m1_gbs) {
+        lane.w2_col = false;
+        for (int e0 = 0; e0 < NEXP; e0 += 6) run_batch(1, e0, 6);
+        double best_row = 0.0;
+        for (int rep = 0; rep < 3; rep++) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int e0 = 0; e0 < NEXP; e0 += 6) run_batch(1, e0, 6);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (sec > 1e-6) best_row = std::max(best_row, ((double)tot_b / 1e9) / sec);
+        }
+        *out_row_m1_gbs = best_row;
+    }
+
+    lane.stop();
+    munmap(raw, tot_b);
 }
 
 // Synthetic MXFP4 slice parity unit-test helper: tests INT16 vpmaddwd (AVX2) vs FP32 (AVX2) vs exact scalar
@@ -2490,6 +2900,46 @@ bool m5_cpu_w2col_ref_test(double* out_i16_rel, double* out_f32_rel, double* out
         i16_rel = std::max(rel_err(y_i16_m1), rel_err(y_i16_mn));
         f32_rel = rel_err(y_f32);
         if (i16_rel > 2e-4 || f32_rel > 1e-5) return false;
+    }
+    if (cpu_has_avx512bw()) {
+        struct Helper512 {
+            static __attribute__((noinline, target("avx512f,avx512bw,avx512vl,avx512dq,fma,f16c"))) void eval_avx512(
+                const uint8_t* packed, const int* eh0s, const int* ehrs, const size_t* offs,
+                const float* alin, const float* rw_, float* y_m1, float* y_mn) {
+                std::vector<int16_t> a16((size_t)M * EH);
+                std::vector<float> asc((size_t)M * NG);
+                std::vector<uint32_t> m16((size_t)M * NG);
+                for (int m = 0; m < M; m++)
+                    for (int g = 0; g < NG; g++)
+                        quant32_lin_i16_avx2(alin + (size_t)m * EH + g * 32, a16.data() + (size_t)m * EH + g * 32,
+                                             asc.data() + (size_t)m * NG + g, m16.data() + (size_t)m * NG + g);
+                const int dr[M] = {0, 1, 2, 3};
+                for (int sl = 0; sl < 4; sl++) {
+                    const int ng_sl = ehrs[sl] >> 5;
+                    const uint8_t* w2 = packed + offs[sl];
+                    for (int ot = 0; ot < W2C_NT; ot++) {
+                        for (int gl = 0; gl < ng_sl; gl++) {
+                            const int g = (eh0s[sl] >> 5) + gl;
+                            const uint8_t* tile = w2 + ((size_t)ot * ng_sl + gl) * W2C_TB;
+                            uint32_t mk_i[M];
+                            float scw[M];
+                            for (int m = 0; m < M; m++) {
+                                mk_i[m] = m16[(size_t)m * NG + g];
+                                scw[m] = rw_[m] * asc[(size_t)m * NG + g];
+                                if (mk_i[m])
+                                    w2col_group_i16_m1_avx512(tile, a16.data() + (size_t)m * EH + g * 32, mk_i[m], scw[m],
+                                                              y_m1 + (size_t)m * LAT + ot * W2C_R);
+                            }
+                            w2col_group_i16_mn_avx512(tile, a16.data() + g * 32, mk_i, scw, M, y_mn + ot * W2C_R, dr, LAT);
+                        }
+                    }
+                }
+            }
+        };
+        std::vector<float> y512_m1((size_t)M * LAT, 0.f), y512_mn((size_t)M * LAT, 0.f);
+        Helper512::eval_avx512(packed_col.data(), eh0_sl, ehr_sl, sl_off, a_lin.data(), rw, y512_m1.data(), y512_mn.data());
+        const double r512 = std::max(rel_err(y512_m1), rel_err(y512_mn));
+        if (r512 > 2e-4) return false;
     }
     if (out_i16_rel) *out_i16_rel = i16_rel;
     if (out_f32_rel) *out_f32_rel = f32_rel;
@@ -2806,6 +3256,7 @@ CpuCoreMap build_cpu_core_map(int ngpu, int req_lane_threads, int os_reserve) {
 }
 
 bool pin_current_thread(int cpu_id) {
+    if (!cpu_pin_enabled()) return true;
     if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) return false;
     cpu_set_t cs;
     CPU_ZERO(&cs);

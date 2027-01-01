@@ -48,19 +48,38 @@ void k_allgather(const float* part, float* out, int n, int rank, int R, unsigned
 // one exchange of the local top-ITOPK candidates, every rank merges the same global top-ITOPK. Every rank attends for
 // its own NHQ/R heads over the selected rows (no exchange of partial softmaxes).
 constexpr int CW = 2 * ITOPK;  // candidate words per row: keys, then global positions
+constexpr int IK_I8_RB = 144;  // per-128-dim symmetric INT8 indexer key row: 128 B int8 + 4 B f32 scale + 12 B pad (16 B aligned)
+constexpr int ISCORE_MAX_BLK = 128;    // max CTAs for per-CTA zero-global-atomic filtered iscore (caps scratch across 3090..5090/H100)
+constexpr int ISCORE_CTA_SLICE = 1024; // >tau capacity per (row, CTA): 82*1024 = 83,968 on 3090 (~8x headroom at 4M!)
+constexpr int ISCORE_EQ_SLICE = 64;    // ==tau capacity per (row, CTA): 82*64 = 5,248 >= ITOPK
+constexpr int ISCORE_FILT_CAP = 65536; // max flat compacted >tau candidates per row
+inline constexpr size_t iscore_filt_scratch_bytes(int max_rows = ARB) {
+    // gt_slices + eq_slices + flat + sample_skeys + slice_counts + ctl (reuses idle K.qkvz during MQA prefill, 0 extra VRAM)
+    return (size_t)max_rows * ((size_t)ISCORE_MAX_BLK * ISCORE_CTA_SLICE * 8 + (size_t)ISCORE_MAX_BLK * ISCORE_EQ_SLICE * 8 +
+                               (size_t)ISCORE_FILT_CAP * 8 + (size_t)4096 * 4 + (size_t)ISCORE_MAX_BLK * 8 + 64) + 1024;
+}
 void k_ukv_store(const float* qkv, int ld, int koff, int T, bf16* kb, bf16* vb, int nr, int nc, int* tag, bf16* hk, bf16* hv, int pos0, const int* dpos,
                  int rank, int R, cudaStream_t st);
 void k_ukv_ikey(const float* kw, int ldk, const bf16* knw, const bf16* knb, int T, bf16* ikr, bf16* iks, int irep, int pos0, const int* dpos,
                 int rank, int R, float* wts, cudaStream_t st);
+void k_ukv_ikey_i8(const float* kw, int ldk, const bf16* knw, const bf16* knb, int T, uint8_t* ikr, uint8_t* iks, int irep, int pos0, const int* dpos,
+                   int rank, int R, float* wts, cudaStream_t st);
 // BF16 tensor-core indexer scores: split = 0: every key p < pos0 + T (index p), split = 1: this rank's keys (index loc_of(p))
 void k_iscore_mma(const float* iq, const float* wts, const bf16* ikr, const bf16* iks, int irep, int T, int pos0, const int* dpos, int rank, int R,
                   int split, int lds, float* sc, cudaStream_t st);
+// Per-32-dim symmetric INT8 IMMA (m16n8k32) indexer scores (2x Tensor-Core TOPS, 1.78x less VRAM/HBM)
+void k_iscore_i8_mma(const float* iq, const float* wts, const uint8_t* ikr, const uint8_t* iks, int irep, int T, int pos0, const int* dpos, int rank,
+                     int R, int split, int lds, float* sc, cudaStream_t st);
+// Fused sample-threshold filtered INT8 IMMA indexer + L2-resident exact top-ITOPK + zero-sync exact GPU fallback:
+// eliminates writing/reading K.isc (312 GB @ 1.5M, 805 GB @ 4M!) and turns 5-pass topk_local into ~25 ms L2 radix select!
+// 'scratch' must have >= iscore_filt_scratch_bytes(T) bytes (reuses idle K.qkvz during MQA prefill, 0 extra VRAM!).
+void k_iscore_i8_filt_topk(const float* iq, const float* wts, const uint8_t* ikr, const uint8_t* iks, int irep, int T, int pos0, int rank, int R,
+                           int split, int lds, float* sc_fallback, void* scratch, float* c1, unsigned long long* bad_stat, cudaStream_t st);
 // local top-ITOPK candidates of each row -> c1 [T][CW] (keys, global positions); rank/R = 0/1 when every key was scored
 void k_topk_cand(const float* sc, int lds, int T, int pos0, const int* dpos, int rank, int R, float* c1, cudaStream_t st);
 // global top-ITOPK of the R candidate lists g1 [R][T][CW] (R = 1: c1 itself); every rank keeps every winner (positions)
 void k_topk_merge_all(const float* g1, int T, int R, int* sel, int* nsel, cudaStream_t st);
-// selected rows older than the ring -> line cache (or the overflow area / host RAM); src [T][ITOPK]: row of each entry
-// (< nr + nc: kb/vb row, < nr + nc + no: overflow row, < 0: host row -src - 1). Two launches (claim, fill).
+// selected rows older than the ring -> 4-way set-associative line cache (or overflow / host RAM); src [T][ITOPK]
 struct UkvCtl {
     int* tag;                   // [nc] this layer's line-cache tags (-1: empty)
     unsigned long long* claim;  // [nc] (epoch << 32 | position, or 0xffffffff for a hit) of this call
@@ -69,6 +88,7 @@ struct UkvCtl {
     unsigned* ep;               // call epoch (advanced by the fill launch)
     unsigned* ovc;              // overflow rows used this call
     unsigned* done;             // block counter of the fill launch
+    unsigned long long* stats;  // optional [8] counters when M5_UKV_STAT=1 (null in prod: 0 overhead)
 };
 void k_ukv_fill(const int* sel, const int* nsel, int tc, int tend, int pos0, const int* dpos, int nr, int nc, int lognc, int no, UkvCtl c, bf16* kb,
                 bf16* vb, bf16* ok, bf16* ov, const bf16* hk, const bf16* hv, int* src, cudaStream_t st);

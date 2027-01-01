@@ -3,6 +3,7 @@
 // and the next drafts), greedy or exact speculative sampling, draft length gated by the drafter's confidence.
 #include "engine.h"
 #include "tier_lane.h"
+#include "xray_m5.h"
 #include <immintrin.h>
 #include <algorithm>
 #include <cmath>
@@ -175,11 +176,12 @@ void dist_from_cands(const std::vector<LogitCand>& vc, float m, float temp, floa
     for (double v : d.p) s += v;
     for (double& v : d.p) v /= s;
 }
-// Exact provable zero-copy top_p nucleus from GPU-gathered candidates (margin = 6.0) when min_p == 0 and temp <= 1.0:
-// Uses exact GPU z_t1 = sum_{all V} exp(x - m) to bound excluded tail R_T <= (z_t1 - S_1) * exp(-6 * (1/temp - 1)).
-// Returns true iff the exact global top_p prefix is mathematically proven identical to a prefix of vc!
-bool dist_from_cands_topp_exact(const std::vector<LogitCand>& vc, float m, double z_t1, float temp, float top_p, Dist& d) {
-    if (vc.empty() || top_p >= 1.f || temp > 1.f) return false;
+// Exact provable zero-copy top_p nucleus from GPU-gathered candidates (margin = 6.0) when min_p == 0:
+// Uses exact GPU z_t1 = sum_{all V} exp(x - m) (when temp <= 1.0) and/or the top_k cardinality bound
+// (when top_k > 0 and |vc| < top_k: at most (top_k - |vc|) missing tokens each <= exp(-6.0 / temp)).
+// Returns true iff the exact global (top_k + top_p) prefix is mathematically proven bit-identical to a prefix of vc!
+bool dist_from_cands_topp_exact(const std::vector<LogitCand>& vc, float m, double z_t1, float temp, float top_p, int top_k, Dist& d) {
+    if (vc.empty() || top_p >= 1.f || (top_k <= 0 && temp > 1.f)) return false;
     const size_t n = vc.size();
     std::vector<int> ord(n);
     std::iota(ord.begin(), ord.end(), 0);
@@ -194,8 +196,16 @@ bool dist_from_cands_topp_exact(const std::vector<LogitCand>& vc, float m, doubl
         ps[i] = std::exp(dv / temp);
         sT += ps[i];
     }
-    const double r1 = std::max(0.0, z_t1 - s1);
-    const double rT_max = (temp < 1.f) ? (r1 * std::exp(-6.0 * (1.0 / temp - 1.0))) : r1;
+    double rT_max = INFINITY;
+    if (temp <= 1.f) {
+        const double r1 = std::max(0.0, z_t1 - s1);
+        rT_max = (temp < 1.f) ? (r1 * std::exp(-6.0 * (1.0 / (double)temp - 1.0))) : r1;
+    }
+    if (top_k > 0 && (int)n < top_k) {
+        const double rT_topk = (double)(top_k - (int)n) * std::exp(-6.0 / (double)temp);
+        rT_max = std::min(rT_max, rT_topk);
+    }
+    if (!std::isfinite(rT_max)) return false;
     const double tgt_lo = (double)top_p * sT;
     const double tgt_hi = (double)top_p * (sT + rT_max);
     if (sT < tgt_hi) return false;
@@ -214,7 +224,7 @@ bool dist_from_cands_topp_exact(const std::vector<LogitCand>& vc, float m, doubl
     for (double& v : d.p) v /= s;
     return true;
 }
-// Fast exact GPU-candidate dist for verify row t (zero-copy for min_p>0, top_k>0, and certified top_p<1; fast fallback otherwise)
+// Fast exact GPU-candidate dist for verify row t (zero-copy for min_p>0, top_k>0, and certified top_k+top_p; exact fallback otherwise)
 void dist_row(Engine* e, int t, float temp, float top_p, int top_k, float min_p, Dist& d, std::vector<LogitCand>& cbuf) {
     float m = 0.f;
     double z = 1.0;
@@ -224,7 +234,7 @@ void dist_row(Engine* e, int t, float temp, float top_p, int top_k, float min_p,
     } else if (top_k > 0 || (top_p < 1.f && temp <= 1.f)) {
         if (row_cands(e, t, 6.0f, cbuf, m, z)) {
             if (top_k > 0 && (int)cbuf.size() >= top_k) { dist_from_cands(cbuf, m, temp, top_p, top_k, d); return; }
-            if (top_k <= 0 && dist_from_cands_topp_exact(cbuf, m, z, temp, top_p, d)) return;
+            if (dist_from_cands_topp_exact(cbuf, m, z, temp, top_p, top_k, d)) return;
         }
     }
     dist(fetch_row_logits(e, t), temp, top_p, top_k, min_p, d);
@@ -246,7 +256,7 @@ void dist_mtp(Engine* e, float temp, float top_p, int top_k, float min_p, Dist& 
                 dist_from_cands(cbuf, max_v, temp, top_p, top_k, d);
                 return;
             }
-            if (top_k <= 0 && dist_from_cands_topp_exact(cbuf, max_v, z_t1, temp, top_p, d)) {
+            if (dist_from_cands_topp_exact(cbuf, max_v, z_t1, temp, top_p, top_k, d)) {
                 have_t1 = true;
                 return;
             }
@@ -268,7 +278,7 @@ static int env_i(const char* k, int d) { const char* v = getenv(k); return v && 
 
 struct SpecKnobs {
     bool init = false;
-    int df_opt = 0;
+    int df_opt = 0;   // 0=flat tau, 1=static marginal-cost, 2=2-param Huber-clamped online RLS + [1.0, 1.8] cal_eff
     int lookup = 1;
     int lk_min = 6;
     int lk_hi = 12;
@@ -276,6 +286,7 @@ struct SpecKnobs {
     double t_fixed = 7.0;
     double t_row = 5.2;
     double t_draft = 1.0;
+    M5DfOpt rls;
     void ensure() {
         if (init) return;
         init = true;
@@ -287,6 +298,8 @@ struct SpecKnobs {
         t_fixed = (double)env_f("M5_DF_FIXED_MS", 7.0f);
         t_row = (double)env_f("M5_DF_ROW_MS", 5.2f);
         t_draft = (double)env_f("M5_DF_DRAFT_MS", 1.0f);
+        rls.set_priors(t_fixed, t_row, t_draft);
+        rls.reset();
     }
 };
 SpecKnobs K;
@@ -296,6 +309,8 @@ struct SpecState {
     std::mt19937_64 rng;
     int tok = -1, pos = 0, nd = 0, kmax_eff = 0;
     bool used_lookup = false;
+    double pred_acc = 0.0;
+    double last_draft_ms = 0.0;
     int d[VMAX - 1] = {};
     Dist q[VMAX - 1], pt;
     std::vector<int> tmp;
@@ -325,7 +340,11 @@ void draft(Engine* e, const int* ct, int n, int pos0, int hrow0) {
     K.ensure();
     S.nd = 0;
     S.used_lookup = false;
-    const bool df_opt = (S.c.tau < 0.f) || (K.df_opt != 0);
+    S.pred_acc = 0.0;
+    S.last_draft_ms = 0.0;
+    const int df_mode = (S.c.tau < 0.f && K.df_opt == 0) ? 2 : K.df_opt;
+    const bool df_opt = (df_mode != 0);
+    const bool df_rls = (df_mode >= 2);
     const bool greedy = (S.c.temperature <= 0.f) || (S.c.top_k == 1);
     const bool lookup_on = greedy && (K.lookup != 0);
     const int lk_min = K.lk_min;
@@ -340,7 +359,9 @@ void draft(Engine* e, const int* ct, int n, int pos0, int hrow0) {
             // Strong prompt/history match (>= lk_hi tokens): update MTP KV only (~0.1 ms) and copy directly!
             const double t0 = now_s();
             mtp_kv_update(e, ct, n, pos0, hrow0);
-            S.t[3] += now_s() - t0;
+            const double dms = (now_s() - t0) * 1e3;
+            S.t[3] += dms * 1e-3;
+            S.last_draft_ms += dms;
             for (int j = 0; j < lk_n; j++) S.d[j] = lk_buf[j];
             S.nd = lk_n;
             S.used_lookup = true;
@@ -348,16 +369,18 @@ void draft(Engine* e, const int* ct, int n, int pos0, int hrow0) {
         }
         if (lk_n > S.kmax_eff) lk_n = S.kmax_eff;
     }
-    const double t_fixed = K.t_fixed;
-    const double t_row = K.t_row;
-    const double t_draft = K.t_draft;
+    const double t_fixed = df_rls ? K.rls.a : K.t_fixed;
+    const double t_row   = df_rls ? K.rls.b : K.t_row;
+    const double t_draft = df_rls ? K.rls.t_draft : K.t_draft;
+    const double cal_eff = df_rls ? K.rls.cal_eff : 1.0;
     double cum = 1.0;
     double exp_tok = 1.0;                      // guaranteed 1 token from main verify row 0
     double cost_cur = t_fixed + t_row + t_draft;  // catch-up pass j=0 always runs
     for (int j = 0; j < S.kmax_eff; j++) {
         // Pre-launch pruning for chained drafts j >= 1: don't even run the drafter if p_j=1.0 can't improve tok/ms!
         if (df_opt && j > 0) {
-            const double max_rate = (exp_tok + cum) / (cost_cur + t_draft + t_row);
+            const double max_inc = std::min(1.0, cum * cal_eff);
+            const double max_rate = (exp_tok + max_inc) / (cost_cur + t_draft + t_row);
             const double cur_rate = exp_tok / cost_cur;
             if (max_rate <= cur_rate) break;
             cost_cur += t_draft;
@@ -366,7 +389,10 @@ void draft(Engine* e, const int* ct, int n, int pos0, int hrow0) {
         if (j == 0) mtp_pass(e, ct, n, pos0, hrow0);
         else mtp_pass(e, &S.d[j - 1], 1, pos0 + n - 1 + j, -1);
         const double t1 = now_s();
-        S.t[3] += t1 - t0;
+        const double pass_dms = (t1 - t0) * 1e3;
+        S.t[3] += (t1 - t0);
+        S.last_draft_ms += pass_dms;
+        if (df_rls && j > 0) K.rls.observe_draft_ms(pass_dms);
         struct Tm { double t1; ~Tm() { S.t[4] += now_s() - t1; } } tm{t1};
         float cf;
         if (greedy) {  // from the GPU's logit stats (no host scan of the VOCAB logits)
@@ -401,14 +427,17 @@ void draft(Engine* e, const int* ct, int n, int pos0, int hrow0) {
         }
         cum *= cf;
         if (df_opt) {
-            const double next_rate = (exp_tok + cum) / (cost_cur + t_row);
+            const double eff_cum = std::min(1.0, cum * cal_eff);
+            const double next_rate = (exp_tok + eff_cum) / (cost_cur + t_row);
             const double cur_rate = exp_tok / cost_cur;
             if (next_rate <= cur_rate) break;
-            exp_tok += cum;
+            exp_tok += eff_cum;
+            S.pred_acc += cum;
             cost_cur += t_row;
             S.nd = j + 1;
         } else {
             if (S.c.tau > 0.f && cum < S.c.tau) break;
+            S.pred_acc += cum;
             S.nd = j + 1;
         }
     }
@@ -419,8 +448,8 @@ void draft(Engine* e, const int* ct, int n, int pos0, int hrow0) {
 int spec_begin(Engine* e, const SpecCfg& c) {
     S.c = c;
     S.c.kmax = std::max(0, std::min(VMAX - 1, c.kmax));
-    // GPU top-K candidates make full VOCAB D2H unnecessary even for T > 0 (exact fallback via fetch_*_logits if needed)
-    set_copy_logits(e, false);
+    // GPU top-K candidates make full VOCAB D2H unnecessary even for T > 0 (unless M5_XRAY_BEH=1 needs full logits)
+    set_copy_logits(e, xray_beh_on(e));
     S.rng.seed(c.seed ? c.seed : std::random_device{}());
     S.steps = S.drafted = S.accepted = 0;
     for (double& v : S.t) v = 0;
@@ -474,9 +503,17 @@ int spec_step(Engine* e, int* out) {
     }
     const double t2 = now_s();
     accept(e, a);
+    const double t3 = now_s();
     S.t[0] += t1 - t0;
     S.t[1] += t2 - t1;
-    S.t[2] += now_s() - t2;
+    S.t[2] += t3 - t2;
+    const double pass_ms = (t3 - t0) * 1e3;
+    const double prev_draft_ms = S.last_draft_ms;
+    K.ensure();
+    if (K.df_opt >= 2 || (S.c.tau < 0.f && K.df_opt == 0)) {
+        K.rls.observe_pass(nd + 1, pass_ms);
+        if (!S.used_lookup) K.rls.observe_accept(nd, a, S.pred_acc);
+    }
     int n = 0;
     int ct[VMAX];
     for (int j = 0; j < a; j++) { out[n++] = S.d[j]; ct[j] = S.d[j]; }
@@ -490,6 +527,7 @@ int spec_step(Engine* e, int* out) {
     const int p0 = S.pos;
     S.pos += a + 1;
     S.tok = nxt;
+    xray_record_step(e, nd + 1, a, n, pass_ms, prev_draft_ms, S.pos, S.used_lookup);
     S.kmax_eff = (has_mtp(e) && S.pos + 2 * S.c.kmax + 2 < max_ctx(e)) ? S.c.kmax : 0;
     S.nd = 0;
     if (S.kmax_eff > 0) draft(e, ct, a + 1, p0, 0);
@@ -500,14 +538,14 @@ void set_spec_knob(const char* key, const char* val) {
     if (!key || !val) return;
     K.ensure();
     auto eq = [&](const char* k) { return strcmp(key, k) == 0; };
-    if (eq("M5_DF_OPT")) K.df_opt = atoi(val);
+    if (eq("M5_DF_OPT")) { K.df_opt = atoi(val); K.rls.reset(); }
     else if (eq("M5_LOOKUP")) K.lookup = atoi(val);
     else if (eq("M5_LK_MIN")) K.lk_min = atoi(val);
     else if (eq("M5_LK_HI")) K.lk_hi = atoi(val);
     else if (eq("M5_LK_MAX")) K.lk_max = std::max(1, std::min(VMAX - 1, atoi(val)));
-    else if (eq("M5_DF_FIXED_MS")) K.t_fixed = atof(val);
-    else if (eq("M5_DF_ROW_MS")) K.t_row = atof(val);
-    else if (eq("M5_DF_DRAFT_MS")) K.t_draft = atof(val);
+    else if (eq("M5_DF_FIXED_MS")) { K.t_fixed = atof(val); K.rls.set_priors(K.t_fixed, K.t_row, K.t_draft); }
+    else if (eq("M5_DF_ROW_MS"))   { K.t_row   = atof(val); K.rls.set_priors(K.t_fixed, K.t_row, K.t_draft); }
+    else if (eq("M5_DF_DRAFT_MS")) { K.t_draft = atof(val); K.rls.set_priors(K.t_fixed, K.t_row, K.t_draft); }
 }
 
 void spec_times(Engine*, double* t) {

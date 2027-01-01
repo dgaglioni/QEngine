@@ -6,6 +6,9 @@
 #include "format_w8.h"
 #include "attention.h"
 #include "kv_disk.h"
+#include "m5flash_wisdom.h"
+#include "xray_m5.h"
+#include "../../common/perf_tuner/hw_probe_cuda.cuh"
 #include <cuda.h>
 #include "../../common/json.h"
 #include "../../common/load_safetensors.h"
@@ -128,17 +131,27 @@ static void vr_reserve(VRange& v, size_t bytes, int dev) {
     v.reserved = (bytes + g - 1) / g * g;
     CU(vmm_drv().reserve(&v.va, v.reserved, 0, 0, 0));
 }
-static void vr_grow(VRange& v, size_t bytes, int dev) {
+static void vr_grow(VRange& v, size_t bytes, int dev, const std::vector<int>* peer_devs = nullptr) {
     if (v.mapped + bytes > v.reserved) { fprintf(stderr, "[m5] VMM range full\n"); abort(); }
     CUmemAllocationProp p = vprop(dev);
     CUmemGenericAllocationHandle h;
     CU(vmm_drv().create(&h, bytes, &p, 0));
     CU(vmm_drv().map(v.va + v.mapped, bytes, 0, h, 0));
-    CUmemAccessDesc a = {};
-    a.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    a.location.id = dev;
-    a.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    CU(vmm_drv().access(v.va + v.mapped, bytes, &a, 1));
+    if (peer_devs && peer_devs->size() > 1) {
+        std::vector<CUmemAccessDesc> ad(peer_devs->size());
+        for (size_t i = 0; i < peer_devs->size(); i++) {
+            ad[i].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            ad[i].location.id = (*peer_devs)[i];
+            ad[i].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        }
+        CU(vmm_drv().access(v.va + v.mapped, bytes, ad.data(), ad.size()));
+    } else {
+        CUmemAccessDesc a = {};
+        a.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        a.location.id = dev;
+        a.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        CU(vmm_drv().access(v.va + v.mapped, bytes, &a, 1));
+    }
     v.h.push_back(h);
     v.hsz.push_back(bytes);
     v.mapped += bytes;
@@ -153,7 +166,108 @@ static void vr_shrink_last(VRange& v) {
 }
 constexpr int KV_PAGE = 8192;  // positions per KV growth step (K and V pages 4 MB, indexer keys 2 MB per layer)
 constexpr int PF_AR_SLOTS = 4;
-constexpr size_t PF_AR_STRIPE = 256 * (size_t)D;  // 2.88 MB BF16 / 5.76 MB FP32 per GPU (fits inside CPU L3!)
+constexpr size_t PF_AR_STRIPE = 256 * (size_t)D;   // 2.88 MB BF16 / 5.76 MB FP32 per GPU (fits inside CPU L3!)
+
+// 16 MiB slab allocator for permanent small/medium static tensors on each GPU (eliminates 2 MiB CUDA page
+// fragmentation across ~1,200 norm/scale/bias/Q8 allocations -> reclaims extra VRAM expert slots).
+struct StaticArena {
+    static constexpr size_t SLAB = 16ULL << 20;
+    std::vector<void*> slabs;
+    char* cur = nullptr;
+    size_t off = 0, cap = 0;
+    void* alloc(size_t bytes) {
+        const size_t n = bytes ? bytes : 16;
+        const size_t an = (n + 255) & ~(size_t)255;
+        if (an > SLAB / 2) {
+            void* p = nullptr;
+            CK(cudaMalloc(&p, n));
+            slabs.push_back(p);
+            return p;
+        }
+        if (!cur || off + an > cap) {
+            void* p = nullptr;
+            CK(cudaMalloc(&p, SLAB));
+            slabs.push_back(p);
+            cur = (char*)p;
+            off = 0;
+            cap = SLAB;
+        }
+        void* r = cur + off;
+        off += an;
+        return r;
+    }
+    void free_all() {
+        for (void* p : slabs) if (p) cudaFree(p);
+        slabs.clear();
+        cur = nullptr;
+        off = cap = 0;
+    }
+};
+
+// Startup P2P data-integrity SM peer-store verification kernel (4 KB unique pattern per ordered card pair)
+__global__ static void k_m5_p2p_probe_store(uint32_t* __restrict__ dst_peer, const uint32_t* __restrict__ src_local, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst_peer[i] = src_local[i] ^ 0xA5A55A5Au;
+}
+
+// Async Ring PeerDMA Prefill AllReduce helpers:
+// Hop 0 sends BF16 when use_bf16=true (-11.1% PCIe bytes, matching host-avx2's exact single input BF16 rounding),
+// Hops 1..R-2 stay exact FP32 (0 cancellation!), and Phase 2 All-Gather sends BF16 (or exact FP32 for ar_lat_cpu).
+__global__ static void k_m5_ring_acc_bf16_to_f32(const float* __restrict__ part, const bf16* __restrict__ rx,
+                                                 float* __restrict__ tx, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        tx[i] = __bfloat162float(__float2bfloat16(part[i])) + __bfloat162float(rx[i]);
+}
+__global__ static void k_m5_ring_acc_bf16in_f32_to_tx(const float* __restrict__ part, const float* __restrict__ rx,
+                                                      float* __restrict__ tx, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        tx[i] = __bfloat162float(__float2bfloat16(part[i])) + rx[i];
+}
+__global__ static void k_m5_ring_final_bf16_to_bf16(const float* __restrict__ part, const bf16* __restrict__ rx,
+                                                    float* __restrict__ out, bf16* __restrict__ tx, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const bf16 b = __float2bfloat16(__bfloat162float(__float2bfloat16(part[i])) + __bfloat162float(rx[i]));
+        tx[i] = b;
+        out[i] = __bfloat162float(b);
+    }
+}
+__global__ static void k_m5_ring_acc_f32_to_tx(const float* __restrict__ part, const float* __restrict__ rx,
+                                               float* __restrict__ tx, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        tx[i] = part[i] + rx[i];
+}
+__global__ static void k_m5_ring_final_f32_to_bf16(const float* __restrict__ part, const float* __restrict__ rx,
+                                                   float* __restrict__ out, bf16* __restrict__ tx, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const bf16 b = __float2bfloat16(__bfloat162float(__float2bfloat16(part[i])) + rx[i]);
+        tx[i] = b;
+        out[i] = __bfloat162float(b);
+    }
+}
+__global__ static void k_m5_ring_final_f32(const float* __restrict__ part, const float* __restrict__ rx,
+                                           float* __restrict__ out, float* __restrict__ tx, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = part[i] + rx[i];
+        tx[i] = v;
+        out[i] = v;
+    }
+}
+__global__ static void k_m5_ring_final_f32_add3(const float* __restrict__ part, const float* __restrict__ rx,
+                                                const float* __restrict__ cpu, float* __restrict__ out,
+                                                float* __restrict__ tx, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = part[i] + rx[i] + cpu[i];
+        tx[i] = v;
+        out[i] = v;
+    }
+}
 struct PfBarrier {
     std::atomic<int> cnt{0};
     std::atomic<unsigned> gen{0};
@@ -269,21 +383,41 @@ struct Rank {
     cudaStream_t cst = nullptr;
     cudaEvent_t ev_copy[4] = {}, ev_free[4] = {};
     cudaEvent_t ev_d2h[PF_AR_SLOTS] = {}, ev_h2d[PF_AR_SLOTS] = {}, ev_pf_done = nullptr;
+    cudaEvent_t ev_pf_route = nullptr, ev_pf_rows = nullptr;
+    cudaEvent_t ev_pf_cpu_h2d[2] = {};
+    bool pf_cpu_h2d_live[2] = {};
+    int pf_cpu_slot = 0;
+    cudaEvent_t ev_pf_t0 = nullptr, ev_pf_t1 = nullptr, ev_pf_t2 = nullptr;
+    bool pf_have_prev_ev = false;
+    int pf_prev_mix_kind = 0, pf_prev_nhot = 0, pf_prev_ncold = 0, pf_prev_ncpu = 0;
+    bool pf_prev_early = false;
+    float pf_prev_cpu_pred = 0.f;
+    double pf_prev_cpu_us = 0.0;
     bool pf_h2d_live[PF_AR_SLOTS] = {};
     int xchg_slot = 0;            // double-buffered pf_in/pf_out slot for host-merged top-k prefill exchange
     bool pf_has_cpu_moe = false;  // this layer ran hybrid CPU+GPU tail experts (add e->pf_lat_cpu in ar_lat!)
-    double pf_t_moe0 = 0.0;       // r==0 wall-clock start of moe_prefill_gpu for closed-loop hybrid balancing
+    bool pf_planned = false;      // early-dispatched parallel-shortcut CPU hybrid prefill already planned this layer
+    bool pf_was_early = false;
+    int pf_mix_kind = 0;          // 0=GDP, 1=MQA
+    double pf_t_moe0 = 0.0, pf_t_cpu0 = 0.0;
     int pf_ncold_gpu = 0, pf_nhot_gpu = 0, pf_ncpu_exp = 0;
     float pf_cpu_pred_raw_us = 0.f;
+    std::vector<int> pf_cnt, pf_off, pf_gpu_used;
+    size_t qkvz_bytes = 0;        // bytes backing K.qkvz (reused at 0 B extra VRAM for full-shard Ring PeerDMA!)
     int *h_ids = nullptr, *h_rows = nullptr;
     int8_t* pfl = nullptr;  // per-pair owner flags (decode)
     std::vector<const uint8_t*> hexp;  // device view of the pinned host experts, per MoE layer
     float *h_wts = nullptr, *h_rw = nullptr;
+    StaticArena arena;                 // 16 MiB slab packer for permanent static trunk/state tensors
+    cudaEvent_t ev_hop[2] = {}, ev_rx_free[2] = {};
+    int ring_pos = 0, ring_nxt = 0, ring_prv = 0;
 };
 
 struct Engine {
     Config cfg;
     int R = 1;
+    std::vector<int> dev_ids;          // active CUDA device IDs (for peer VMM access on K.pfr)
+    size_t min_qkvz_bytes = 0;         // min K.qkvz_bytes across all R ranks (safe Ring PeerDMA stripe cap)
     std::vector<int> tp_weights;       // M5_TP_GROUPS weights (default uniform {1,...,1})
     bool tp_uniform = true;
     size_t expr_max = 0;               // max per-rank expert slice bytes
@@ -323,12 +457,18 @@ struct Engine {
     bool ar_dec = true;
     bool pf_ar = true;  // M5_AR_PF: full-duplex pipelined DMA + 24-core AVX2 host all-reduce for prefill (4x less PCIe bytes!)
     bool pf_hybrid = true;  // M5_PF_HYBRID: hybrid CPU+GPU tail-expert prefill using L2/L3-blocked lossless INT16 vpmaddwd!
+    bool pf_early = true;   // M5_PF_EARLY: early-dispatch parallel-shortcut CPU hybrid prefill right after router!
     bool pf_adaptive = true;  // M5_PF_ADAPT: closed-loop wall-clock feedback so CPU never stalls GPUs on any rig/prompt!
     int pf_cpu_maxn = 48;
-    float pf_cpu_tbase = 110.f, pf_cpu_ttok = 14.0f, pf_gpu_texp = 115.f, pf_cpu_maxfrac = 0.30f;
+    float pf_cpu_tbase = 110.f, pf_cpu_ttok = 14.0f, pf_gpu_texp = 115.f, pf_cpu_maxfrac = 0.30f, pf_early_maxfrac = 0.85f;
+    int pf_early_maxn = 0;                               // M5_PF_EARLY_MAXN override (0 = auto min(1024, max(256, T/24)))
     float pf_cpu_scale = 1.0f, pf_gpu_texp_est = 115.f;  // updated deterministically on r==0 before pf_bar!
-    uint16_t* pf_xlat_bf = nullptr;  // pinned [max_chunk][LAT] BF16 latent inputs for CPU hybrid prefill
-    float* pf_lat_cpu = nullptr;     // [max_chunk][LAT] FP32 CPU hybrid prefill partial (added in ar_lat on host, 0 extra PCIe!)
+    int pf_adapt_n = 0;                                  // fast convergence over first 4 MoE layers on any rig
+    float pf_headstart_us[2] = {0.f, 0.f};               // measured mixer+ar_mix+shared head-start (0=GDP, 1=MQA)
+    uint16_t* pf_xlat_bf = nullptr;     // pinned [max_chunk][LAT] BF16 latent inputs for CPU hybrid prefill
+    float* pf_lat_cpu[2] = {};          // double-buffered [2][max_chunk][LAT] FP32 CPU partial (eliminates cross-layer K.cst race!)
+    uint8_t pf_cpu_mask[NE] = {};       // rank-0 broadcast mask: 1 = expert assigned to CPU lane (100% identical across all R ranks!)
+    int pf_cpu_count = 0;
     void* pf_in[PF_AR_SLOTS][MAXG] = {};
     void* pf_out[PF_AR_SLOTS] = {};
     PfBarrier pf_bar;
@@ -402,7 +542,12 @@ struct Engine {
     int lds = 0;           // local KV capacity per rank (rows)
     int kv_ring = 0;       // RAM tier (split only): VRAM ring of the last kv_ring local K/V rows, every row in host RAM; 0 = all rows in VRAM
     bool kv_uni = true;    // M5_KV_UNI: unified KV (m5_attn.h) in place of the split / replicated caches
-    int u_nr = 4096, u_nc = 65536, u_lognc = 16, u_nc_cur = 0, u_lognc_cur = 0, u_no = 16384, u_irep = 65536, u_fsub = 64;
+    int u_nr = 4096, u_nc = 65536, u_lognc = 16, u_nc_cur = 0, u_lognc_cur = 0, u_no = 32768, u_irep = 65536, u_fsub = 64;
+    bool ik_i8 = true;                     // M5_IK_I8=1: per-128-dim symmetric INT8 indexer keys (144 B/row, 2x IMMA TOPS, +1.42 GiB VRAM @ 4M!)
+    bool ik_filt = true;                   // M5_IK_FILT=1: zero-global-atomic sample-filtered prefill indexer (eliminates 5-pass topk!)
+    bool ukv_stat = false;                 // M5_UKV_STAT=1: opt-in GPU hit/miss/overflow/bad-row diagnostics (0 overhead when off)
+    double arch_oom_log_ms = -1e18;        // Rate-limit timestamp for archive MemAvailable skip warning
+    size_t ik_row_b() const { return ik_i8 ? (size_t)IK_I8_RB : (size_t)IHD * 2; }
     int u_rep = 0, u_spl = 0, u_host = 0;  // mapped: replicated key positions, split key rows per rank, registered host positions
     std::vector<int> u_host_segs;          // starting position of each registered host K/V segment (1-to-1 with cudaHostRegister)
     bool u_lc_mapped = false;              // whether any unified KV line-cache tier is currently mapped in VRAM
@@ -419,9 +564,9 @@ struct Engine {
     std::vector<int> ver_ids, ver_T;                    // deferred verify-row routing IDs until accept()
     bool ver_uncommitted = false;
     bool dual_ema = true;          // M5_DUAL_EMA: DualEMA score = fast + ema_wslow * slow
-    float ema_fast = 0.85f;        // M5_EMA_FAST: fast decay per rebalance
+    float ema_fast = 0.75f;        // M5_EMA_FAST: fast decay per rebalance (tuned via Probe H Belady oracle)
     float ema_slow = 0.96f;        // M5_EMA_SLOW: slow decay per rebalance (protects globally hot experts)
-    float ema_wslow = 0.50f;       // M5_EMA_WSLOW: slow EMA weight
+    float ema_wslow = 0.20f;       // M5_EMA_WSLOW: slow EMA weight (faster domain-switch adaptation)
     float demand_boost = 2.0f;     // M5_DEMAND_BOOST: extra fast-EMA priority for multi-row (m>=2) cold misses
     int admit_prefill = 384;       // M5_ADMIT_PREFILL: cap prefill evictions (prevents 2400-expert short-prompt wipes!)
     int pf_min_hit = 2;            // M5_PF_MIN_HIT: min prefill hits to evict a warm expert when pool is full
@@ -436,11 +581,13 @@ struct Engine {
     int* h_smap[2] = {};                    // pinned staging of res_slot for the smap copies
     int smap_sel = 0;
     bool admit_async = true;   // M5_ADMIT_ASYNC: uploads on the copy stream while decode goes on
-    int bg_bound = 1;          // M5_BG_BOUND: 1 = step-boundary NBIO-2-first bounded batches (zero mid-step PCIe/DDR4 contention), 0 = async overlap
-    int mtp_floor = 0;         // M5_MTP_FLOOR: dedicated VRAM slots reserved for MTP layer (0 = off, 384/512 = pinned drafter)
+    int bg_bound = 0;          // M5_BG_BOUND: 0 = async overlap (default), 1 = step-boundary bounded batches
+    int mtp_floor = 256;       // M5_MTP_FLOOR: dedicated lower-pool VRAM slots for MTP drafter (immune to lend() & prefill flood)
+    int admit_pf_sync = 512;   // M5_ADMIT_PF_SYNC: cap sync free-slot refills right after unlend() (0 = unlimited)
+    int admit_free_decode = 256;// M5_ADMIT_FREE: cap async free-slot refills per decode rebalance step (0 = unlimited)
     bool force_logits = false; // copy full VOCAB logits D2H during captured graphs (temp > 0 or --logits-out)
     int rebal_every = 4;       // M5_REBAL_EVERY: decode tokens between rebalances
-    int admit_decode = 8;      // M5_ADMIT_DECODE: evictions per decode rebalance (step-boundary bounded)
+    int admit_decode = 16;     // M5_ADMIT_DECODE: evictions per decode rebalance
     float rebal_decay = 0.9f;  // M5_REBAL_DECAY: routing-count decay per decode rebalance
     unsigned long long admit_bytes = 0;
     // M5_ADMIT_BG (default on): decode rebalances planned by a background thread from a snapshot (counts, residency);
@@ -452,11 +599,23 @@ struct Engine {
     bool adm_req = false, adm_ready = false, adm_quit = false;
     std::vector<float> adm_counts;
     std::vector<int> adm_res, adm_owner;
-    int adm_ns = 0, adm_budget = 0;
+    int adm_ns = 0, adm_budget = 0, adm_max_free = 0;
     std::vector<std::array<int, 3>> adm_out;  // (slot, expert, victim or -1)
     double t_fwd = 0;
     long n_fwd_tok = 0;
+    // Perf-Tuner L2 + X-Ray + dashboard live prefill + busy-aware disk pause state
+    bool decode_comm_host = true;          // M5_DECODE_COMM=auto|p2p|host (false = GPU0 P2P decode AR; true = pinned host AR)
+    bool pf_comm_p2p = false;              // M5_PF_COMM=auto|p2p|host (true = topology-optimal Ring PeerDMA prefill AR)
+    std::vector<int> pf_ring_ord;          // winning Hamiltonian ring order discovered by L2 (e.g. {0,2,1,3})
+    bool warmup_graphs = true;             // M5_WARMUP_GRAPHS=1: pre-capture decode/verify/MTP graphs at boot
+    bool disk_pause_busy = true;           // M5_DISK_PAUSE_BUSY=1: pause background .m5k writes during active forward()
+    std::atomic<int> pf_live_done{-1};     // lock-free live prefill progress for :9393 dashboard (-1 = idle)
+    std::atomic<int> pf_live_reused{0};
+    M5XrayState xray;
 };
+
+#include "m5flash_wisdom_tune.cuh"
+#include "xray_m5_gpu.cuh"
 
 // ---------- loading ----------
 static const TensorInfo& T_(Engine* e, const std::string& n) {
@@ -482,15 +641,15 @@ static void up_cols(bf16* dst, const TensorInfo& t, long c0, long nc, cudaStream
     const long N = t.shape[0], K = t.shape[1];
     CK(cudaMemcpy2DAsync(dst, nc * 2, t.data + c0 * 2, K * 2, nc * 2, N, cudaMemcpyHostToDevice, st));
 }
-static bf16* up_all(const TensorInfo& t, cudaStream_t st) {
-    bf16* p = (bf16*)dalloc(t.nbytes);
+static bf16* up_all(const TensorInfo& t, cudaStream_t st, StaticArena* arena = nullptr) {
+    bf16* p = (bf16*)(arena ? arena->alloc(t.nbytes) : dalloc(t.nbytes));
     CK(cudaMemcpyAsync(p, t.data, t.nbytes, cudaMemcpyHostToDevice, st));
     return p;
 }
-static float* up_f32(const TensorInfo& t, size_t i0, size_t n, cudaStream_t st) {  // BF16 or F32 -> device fp32
+static float* up_f32(const TensorInfo& t, size_t i0, size_t n, cudaStream_t st, StaticArena* arena = nullptr) {  // BF16 or F32 -> device fp32
     std::vector<float> h(n);
     for (size_t i = 0; i < n; i++) h[i] = t.dtype == "F32" ? ((const float*)t.data)[i0 + i] : bf2f(t.data, i0 + i);
-    float* p = (float*)dalloc(n * 4);
+    float* p = (float*)(arena ? arena->alloc(n * 4) : dalloc(n * 4));
     CK(cudaMemcpyAsync(p, h.data(), n * 4, cudaMemcpyHostToDevice, st));
     CK(cudaStreamSynchronize(st));
     return p;
@@ -504,9 +663,10 @@ static void logits3(Engine* e, const std::string& n, float* out, int kind) {  //
 }
 
 static bool g_w8mma = true;
-static void q8_frag(Q8& q, long N, long Kd, cudaStream_t st) {  // row-major INT8 -> MMA fragment order (rows padded to 16)
+static void q8_frag(Q8& q, long N, long Kd, cudaStream_t st, StaticArena* arena = nullptr) {  // row-major INT8 -> MMA fragment order (rows padded to 16)
     if (!g_w8mma) return;
-    int8_t* f = (int8_t*)dalloc((size_t)((N + 15) / 16 * 16) * Kd);
+    const size_t fb = (size_t)((N + 15) / 16 * 16) * Kd;
+    int8_t* f = (int8_t*)(arena ? arena->alloc(fb) : dalloc(fb));
     k_w8_to_frag(q.q, (int)N, (int)Kd, f, st);
     CK(cudaStreamSynchronize(st));
     CK(cudaFree(q.q));
@@ -531,7 +691,9 @@ static size_t acts_bind(Engine* e, Rank& K, char* base, size_t T, bool pf) {
     b.take(K.streams, T * NS * D * 4);
     b.take(K.part, T * D * 4);
     b.take(K.upd, T * D * 4);
-    b.take(K.qkvz, T * (CC + GZ + gh + gh * NHH) * 4);
+    const size_t qkvz_b = T * (size_t)(CC + GZ + gh + gh * NHH) * 4;
+    b.take(K.qkvz, qkvz_b);
+    if (base) K.qkvz_bytes = qkvz_b;
     b.take(K.db, T * (gh + gh * NHH) * 4);
     b.take(K.co, T * CC * 4);
     b.take(K.ldec, T * gh * 4);
@@ -605,7 +767,7 @@ static void load_rank(Engine* e, int r) {
         const Block& B = e->blocks[b];
         BlockW& W = K.bw[b];
         const std::string m = B.mbase + ".";
-        W.anorm = up_all(T_(e, m + "attention_norm.weight"), st);
+        W.anorm = up_all(T_(e, m + "attention_norm.weight"), st, &K.arena);
         if (B.mt == 'M') {
             const std::string a = m + "attention.";
             const int h0 = K.gh0;
@@ -625,13 +787,13 @@ static void load_rank(Engine* e, int r) {
                 for (int i = 0; i < GQ * CONVW; i++) cw[o++] = bf2f(qc.data, (size_t)h0 * GK * CONVW + i);
                 for (int i = 0; i < GKR * CONVW; i++) cw[o++] = bf2f(kc.data, (size_t)h0 * NHH * GK * CONVW + i);
                 for (int i = 0; i < GVR * CONVW; i++) cw[o++] = bf2f(vc.data, (size_t)h0 * NHH * GV * CONVW + i);
-                W.conv = (float*)dalloc(cw.size() * 4);
+                W.conv = (float*)K.arena.alloc(cw.size() * 4);
                 CK(cudaMemcpyAsync(W.conv, cw.data(), cw.size() * 4, cudaMemcpyHostToDevice, st));
                 CK(cudaStreamSynchronize(st));
             }
-            W.alog = up_f32(T_(e, a + "decay.A_log"), h0, gh, st);
-            W.dtb = up_f32(T_(e, a + "decay.dt_bias"), h0, gh, st);
-            W.onorm = (bf16*)dalloc((size_t)GZ * 2);
+            W.alog = up_f32(T_(e, a + "decay.A_log"), h0, gh, st, &K.arena);
+            W.dtb = up_f32(T_(e, a + "decay.dt_bias"), h0, gh, st, &K.arena);
+            W.onorm = (bf16*)K.arena.alloc((size_t)GZ * 2);
             CK(cudaMemcpyAsync(W.onorm, T_(e, a + "o_norm.weight").data + (size_t)h0 * GV * 2, (size_t)GZ * 2, cudaMemcpyHostToDevice, st));
             W.wo = (bf16*)dalloc((size_t)D * GZ * 2);
             up_cols(W.wo, T_(e, a + "wo.weight"), (long)h0 * GV, GZ, st);
@@ -645,17 +807,17 @@ static void load_rank(Engine* e, int r) {
             W.owo = (bf16*)dalloc((size_t)D * hq * HD * 2);
             up_cols(W.owo, T_(e, a + "wo.weight"), (long)q0 * HD, hq * HD, st);
             const std::string x = a + "indexer.";
-            W.iqn_w = up_all(T_(e, x + "q_input_norm.weight"), st);
-            W.iqn_b = up_all(T_(e, x + "q_input_norm.bias"), st);
+            W.iqn_w = up_all(T_(e, x + "q_input_norm.weight"), st, &K.arena);
+            W.iqn_b = up_all(T_(e, x + "q_input_norm.bias"), st, &K.arena);
             W.iwq = up_all(T_(e, x + "wq_b.weight"), st);
             up_rows(W.wqkv + (size_t)(hq * HD + 2 * HD) * D, T_(e, x + "wk.weight"), 0, IHD, st);
             up_rows(W.wqkv + (size_t)(hq * HD + 2 * HD + IHD) * D, T_(e, x + "weights_proj.weight"), 0, IH, st);
-            W.ikn_w = up_all(T_(e, x + "k_norm.weight"), st);
-            W.ikn_b = up_all(T_(e, x + "k_norm.bias"), st);
+            W.ikn_w = up_all(T_(e, x + "k_norm.weight"), st, &K.arena);
+            W.ikn_b = up_all(T_(e, x + "k_norm.bias"), st, &K.arena);
         }
         if (B.ft) {
             const std::string f = B.fbase + ".";
-            W.fnorm = up_all(T_(e, f + "ffn_norm.weight"), st);
+            W.fnorm = up_all(T_(e, f + "ffn_norm.weight"), st, &K.arena);
             if (B.ft == '-') {
                 W.dw1 = (bf16*)dalloc((size_t)K.nf * D * 2);
                 up_rows(W.dw1, T_(e, f + "ffn.ffn.w1.weight"), K.nf0, K.nf, st);
@@ -667,15 +829,15 @@ static void load_rank(Engine* e, int r) {
                 W.down = (bf16*)dalloc((size_t)(NE + LAT) * D * 2);
                 up_rows(W.down, T_(e, f + "gate.weight"), 0, NE, st);
                 up_rows(W.down + (size_t)NE * D, T_(e, f + "routed_expert_down_proj.weight"), 0, LAT, st);
-                W.rbias = up_f32(T_(e, f + "router_biases"), 0, NE, st);
-                W.lnorm = up_all(T_(e, f + "routed_expert_norm.weight"), st);
+                W.rbias = up_f32(T_(e, f + "router_biases"), 0, NE, st, &K.arena);
+                W.lnorm = up_all(T_(e, f + "routed_expert_norm.weight"), st, &K.arena);
                 W.up = (bf16*)dalloc((size_t)D * K.nl * 2);
                 up_cols(W.up, T_(e, f + "routed_expert_up_proj.weight"), K.nl0, K.nl, st);
                 W.sw1 = (bf16*)dalloc((size_t)K.ns * D * 2);
                 up_rows(W.sw1, T_(e, f + "shared_experts.w1.weight"), K.ns0, K.ns, st);
                 W.sw2 = (bf16*)dalloc((size_t)D * K.ns * 2);
                 up_cols(W.sw2, T_(e, f + "shared_experts.w2.weight"), K.ns0, K.ns, st);
-                if (!B.mtp) W.snorm = up_all(T_(e, f + "shortcut_moe_pre_norm.weight"), st);
+                if (!B.mtp) W.snorm = up_all(T_(e, f + "shortcut_moe_pre_norm.weight"), st, &K.arena);
             }
         }
         CK(cudaStreamSynchronize(st));
@@ -683,10 +845,10 @@ static void load_rank(Engine* e, int r) {
             auto q8 = [&](bf16*& w, Q8& q, long N, long Kd, bool keep = false) {
                 if (Kd % W8G != 0) return;  // e.g. R=8: GZ=320, nl=192 stay exact native BF16
                 q.q = (int8_t*)dalloc((size_t)N * Kd);
-                q.s = (bf16*)dalloc((size_t)N * (Kd / W8G) * 2);
+                q.s = (bf16*)K.arena.alloc((size_t)N * (Kd / W8G) * 2);
                 k_w8_quant(w, (int)N, (int)Kd, q.q, q.s, st);
                 CK(cudaStreamSynchronize(st));
-                q8_frag(q, N, Kd, st);
+                q8_frag(q, N, Kd, st, &K.arena);
                 K.wtmp_n = std::max(K.wtmp_n, (size_t)N * Kd);
                 if (!keep) { CK(cudaFree(w)); w = nullptr; }
             };
@@ -700,7 +862,7 @@ static void load_rank(Engine* e, int r) {
             if (W.down) {  // gate rows stay BF16; the latent down projection [LAT, D] goes INT8
                 bf16* dn = W.down + (size_t)NE * D;
                 q8(dn, W.qdn, LAT, D, true);
-                bf16* g = (bf16*)dalloc((size_t)NE * D * 2);
+                bf16* g = (bf16*)K.arena.alloc((size_t)NE * D * 2);
                 CK(cudaMemcpyAsync(g, W.down, (size_t)NE * D * 2, cudaMemcpyDeviceToDevice, st));
                 CK(cudaStreamSynchronize(st));
                 CK(cudaFree(W.down));
@@ -722,16 +884,16 @@ static void load_rank(Engine* e, int r) {
             CK(cudaMemcpy2DAsync(K.mtpl, (size_t)kc * 2, mt.data + (size_t)K.dc0 * 2, (size_t)(2 * D) * 2, (size_t)K.dc * 2, D, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpy2DAsync(K.mtpl + K.dc, (size_t)kc * 2, mt.data + (size_t)(D + K.dc0) * 2, (size_t)(2 * D) * 2, (size_t)K.dc * 2, D, cudaMemcpyHostToDevice, st));
         }
-        K.mnorm_e = up_all(T_(e, "mtp_norm_e.weight"), st);
-        K.mnorm_h = up_all(T_(e, "mtp_norm_h.weight"), st);
-        K.mnorm = up_all(T_(e, "mtp_norm.weight"), st);
+        K.mnorm_e = up_all(T_(e, "mtp_norm_e.weight"), st, &K.arena);
+        K.mnorm_h = up_all(T_(e, "mtp_norm_h.weight"), st, &K.arena);
+        K.mnorm = up_all(T_(e, "mtp_norm.weight"), st, &K.arena);
         CK(cudaStreamSynchronize(st));
         if (e->w8 && kc % W8G == 0) {
             K.qmtpl.q = (int8_t*)dalloc((size_t)D * kc);
-            K.qmtpl.s = (bf16*)dalloc((size_t)D * (kc / W8G) * 2);
+            K.qmtpl.s = (bf16*)K.arena.alloc((size_t)D * (kc / W8G) * 2);
             k_w8_quant(K.mtpl, D, kc, K.qmtpl.q, K.qmtpl.s, st);
             CK(cudaStreamSynchronize(st));
-            q8_frag(K.qmtpl, D, kc, st);
+            q8_frag(K.qmtpl, D, kc, st, &K.arena);
             CK(cudaFree(K.mtpl));
             K.mtpl = nullptr;
             K.wtmp_n = std::max(K.wtmp_n, (size_t)D * kc);
@@ -743,20 +905,20 @@ static void load_rank(Engine* e, int r) {
     if (e->w8) {
         CK(cudaStreamSynchronize(st));
         K.qhead.q = (int8_t*)dalloc((size_t)nv * D);
-        K.qhead.s = (bf16*)dalloc((size_t)nv * (D / W8G) * 2);
+        K.qhead.s = (bf16*)K.arena.alloc((size_t)nv * (D / W8G) * 2);
         k_w8_quant(K.head, nv, D, K.qhead.q, K.qhead.s, st);
         CK(cudaStreamSynchronize(st));
-        q8_frag(K.qhead, nv, D, st);
+        q8_frag(K.qhead, nv, D, st, &K.arena);
         CK(cudaStreamSynchronize(st));
         CK(cudaFree(K.head));
         K.head = nullptr;
     }
-    K.fnorm = up_all(T_(e, "norm.weight"), st);
+    K.fnorm = up_all(T_(e, "norm.weight"), st, &K.arena);
     // state
     const int CC = GQ + GKR + GVR;
     for (int i = 0; i < e->ngdp; i++) {
-        K.conv.push_back((float*)dalloc((size_t)(CONVW - 1) * CC * 4));
-        K.ssm.push_back((float*)dalloc((size_t)gh * GV * GK * 4));
+        K.conv.push_back((float*)K.arena.alloc((size_t)(CONVW - 1) * CC * 4));
+        K.ssm.push_back((float*)K.arena.alloc((size_t)gh * GV * GK * 4));
     }
     for (int i = 0; i < e->natt; i++) {
         if (e->kv_uni) {  // ring mapped now, line cache VMM-mapped lazily when L > u_nr, indexer keys VMM-grown (kv_fit), host K/V shared
@@ -776,13 +938,15 @@ static void load_rank(Engine* e, int r) {
             CK(cudaMemsetAsync(tg, 0xff, (size_t)e->u_nc * 4, st));
             K.utag.push_back(tg);
             VRange a, b;
+            const size_t ik_rb = e->ik_row_b();
+            auto ik_al = [&](int rows) -> size_t { return rows > 0 ? (((size_t)rows * ik_rb + g - 1) / g * g) : 0; };
             const int rep_res = (std::min(e->u_irep, e->cfg.max_ctx) + 8191) / 8192 * 8192;
-            vr_reserve(a, (size_t)rep_res * IHD * 2, K.dev);
+            vr_reserve(a, ik_al(rep_res), K.dev);
             const int splr_fit = e->cfg.max_ctx > e->u_irep
                 ? (((e->cfg.max_ctx - e->u_irep + KB * R - 1) / (KB * R) * KB + 8191) / 8192 * 8192)
                 : 0;
             const int splr = e->cfg.max_ctx > e->u_irep ? std::max(std::max(0, e->lds - e->u_irep / R), splr_fit) : 0;
-            if (splr > 0) vr_reserve(b, (size_t)splr * IHD * 2, K.dev);
+            if (splr > 0) vr_reserve(b, ik_al(splr), K.dev);
             K.ikrr.push_back(a);
             K.iksr.push_back(b);
             K.ikr.push_back((bf16*)a.va);
@@ -848,6 +1012,12 @@ static void load_rank(Engine* e, int r) {
         CK(cudaMemsetAsync(K.uctl.ftok, 0, (size_t)e->u_nc * 4, st));
         CK(cudaMemsetAsync(K.uctl.ov_key, 0, (size_t)e->u_no * 8, st));
         CK(cudaMemsetAsync(ctl, 0, 16, st));
+        if (e->ukv_stat) {
+            K.uctl.stats = (unsigned long long*)dalloc(8 * sizeof(unsigned long long));
+            CK(cudaMemsetAsync(K.uctl.stats, 0, 8 * sizeof(unsigned long long), st));
+        } else {
+            K.uctl.stats = nullptr;
+        }
         K.rpart = (float*)dalloc(mqa_rep_part_floats(ARB, hq) * 4);
     }
     if (e->kv_split && e->kv_rep > 0) {
@@ -990,8 +1160,8 @@ static void check_memlock(size_t est_pin_bytes) {
 }
 static bool probe_and_enable_p2p(Engine* e) {
     if (e->R <= 1) return false;
-    if (env_i("M5_NOP2P", 0) != 0) {
-        if (e->cfg.verbose) fprintf(stderr, "[m5] P2P: disabled via M5_NOP2P=1 -> host-RAM collectives\n");
+    if (env_i("M5_NOP2P", 0) != 0 || env_i("QE_NOP2P", 0) != 0) {
+        if (e->cfg.verbose) fprintf(stderr, "[m5] P2P: disabled via M5_NOP2P/QE_NOP2P=1 -> host-RAM collectives\n");
         return false;
     }
     for (int i = 0; i < e->R; i++) {
@@ -1006,6 +1176,13 @@ static bool probe_and_enable_p2p(Engine* e) {
         }
     }
     std::vector<std::pair<int, int>> enabled;
+    auto rollback = [&]() {
+        for (auto& pr : enabled) {
+            cudaSetDevice(pr.first);
+            cudaDeviceDisablePeerAccess(pr.second);
+        }
+        (void)cudaGetLastError();
+    };
     for (int i = 0; i < e->R; i++) {
         CK(cudaSetDevice(e->rk[i].dev));
         for (int j = 0; j < e->R; j++) {
@@ -1017,11 +1194,7 @@ static bool probe_and_enable_p2p(Engine* e) {
             }
             if (err != cudaSuccess) {
                 (void)cudaGetLastError();
-                for (auto& pr : enabled) {
-                    cudaSetDevice(pr.first);
-                    cudaDeviceDisablePeerAccess(pr.second);
-                }
-                (void)cudaGetLastError();
+                rollback();
                 if (e->cfg.verbose)
                     fprintf(stderr, "[m5] P2P: enable failed mid-way (%d->%d: %s) -> rolled back %zu pairs to host-RAM collectives\n",
                             e->rk[i].dev, e->rk[j].dev, cudaGetErrorString(err), enabled.size());
@@ -1030,7 +1203,67 @@ static bool probe_and_enable_p2p(Engine* e) {
             enabled.emplace_back(e->rk[i].dev, e->rk[j].dev);
         }
     }
-    if (e->cfg.verbose) fprintf(stderr, "[m5] P2P: enabled (full mesh across %d GPUs; M5_NOP2P=1 to disable)\n", e->R);
+    // <1 ms 4 KB unique-pattern cudaMemcpyPeer + SM-store data-integrity check across every ordered (i, j) pair
+    // (catches silent ACS/IOMMU/bad-riser peer corruption before loading any weights!).
+    constexpr int N32 = 1024;
+    constexpr size_t TB = (size_t)N32 * 4;
+    std::vector<uint32_t*> d_src(e->R, nullptr), d_dst(e->R, nullptr);
+    bool ok = true;
+    for (int i = 0; i < e->R && ok; i++) {
+        if (cudaSetDevice(e->rk[i].dev) != cudaSuccess ||
+            cudaMalloc(&d_src[i], TB) != cudaSuccess ||
+            cudaMalloc(&d_dst[i], TB) != cudaSuccess) {
+            ok = false;
+            (void)cudaGetLastError();
+        }
+    }
+    std::vector<uint32_t> h_exp(N32), h_got(N32);
+    int bad_i = -1, bad_j = -1;
+    const char* bad_kind = "";
+    for (int i = 0; i < e->R && ok; i++) {
+        for (int j = 0; j < e->R && ok; j++) {
+            if (i == j) continue;
+            for (int q = 0; q < N32; q++) h_exp[q] = (uint32_t)((i << 24) ^ (j << 16) ^ (q * 2654435761u));
+            cudaSetDevice(e->rk[i].dev);
+            if (cudaMemcpy(d_src[i], h_exp.data(), TB, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpyPeer(d_dst[j], e->rk[j].dev, d_src[i], e->rk[i].dev, TB) != cudaSuccess) {
+                ok = false; bad_i = i; bad_j = j; bad_kind = "cudaMemcpyPeer"; (void)cudaGetLastError(); break;
+            }
+            cudaSetDevice(e->rk[j].dev);
+            if (cudaMemcpy(h_got.data(), d_dst[j], TB, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                memcmp(h_exp.data(), h_got.data(), TB) != 0) {
+                ok = false; bad_i = i; bad_j = j; bad_kind = "cudaMemcpyPeer verify"; (void)cudaGetLastError(); break;
+            }
+            cudaSetDevice(e->rk[i].dev);
+            k_m5_p2p_probe_store<<<4, 256>>>(d_dst[j], d_src[i], N32);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                ok = false; bad_i = i; bad_j = j; bad_kind = "SM peer store"; (void)cudaGetLastError(); break;
+            }
+            cudaSetDevice(e->rk[j].dev);
+            if (cudaMemcpy(h_got.data(), d_dst[j], TB, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                ok = false; bad_i = i; bad_j = j; bad_kind = "SM peer store D2H"; (void)cudaGetLastError(); break;
+            }
+            for (int q = 0; q < N32; q++) {
+                if (h_got[q] != (h_exp[q] ^ 0xA5A55A5Au)) {
+                    ok = false; bad_i = i; bad_j = j; bad_kind = "SM peer store verify"; break;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < e->R; i++) {
+        if (cudaSetDevice(e->rk[i].dev) == cudaSuccess) {
+            if (d_src[i]) cudaFree(d_src[i]);
+            if (d_dst[i]) cudaFree(d_dst[i]);
+        }
+    }
+    (void)cudaGetLastError();
+    if (!ok) {
+        rollback();
+        fprintf(stderr, "[m5] WARNING: P2P %s failed (%d->%d) -> rolled back to host-RAM collectives (check ACS/IOMMU)\n",
+                bad_kind, bad_i >= 0 ? e->rk[bad_i].dev : -1, bad_j >= 0 ? e->rk[bad_j].dev : -1);
+        return false;
+    }
+    if (e->cfg.verbose) fprintf(stderr, "[m5] P2P: enabled & data-integrity verified (full mesh across %d GPUs; M5_NOP2P=1 to disable)\n", e->R);
     return true;
 }
 static void load_experts(Engine* e) {
@@ -1205,7 +1438,7 @@ static void pool_run(Engine* e, const std::function<void(int)>& f) {
     e->cv_done.wait(lk, [&] { return e->done == e->R; });
 }
 static void pool_worker(Engine* e, int r, int core) {
-    if (core >= 0) {
+    if (core >= 0 && cpu_pin_enabled()) {
         cpu_set_t cs;
         CPU_ZERO(&cs);
         CPU_SET(core, &cs);
@@ -1369,11 +1602,13 @@ static std::vector<float> build_scores(const Engine* e) {
 // The rebalance plan from a snapshot (scores, residency): (slot, expert, victim or -1) per upload, best first.
 // Supports dedicated MTP floor (M5_MTP_FLOOR), optional min_pf_hits filter for prefill evictions, and lower-slot placement for hot experts.
 static void adm_plan(const Engine* e, std::vector<float>& wc, const std::vector<int>& res_slot, const std::vector<int>& slot_owner, int ns, int budget,
-                     std::vector<std::array<int, 3>>& plan, const std::vector<float>* pf_hits = nullptr, int pf_min_hit = 0) {
+                     std::vector<std::array<int, 3>>& plan, const std::vector<float>* pf_hits = nullptr, int pf_min_hit = 0, int max_free = 0) {
     const int N = e->nmoe * NE;
     const int mtp_base = (e->nmoe - 1) * NE;
-    const int mtp_fl = (e->mtp && e->mtp_floor > 0) ? std::min({e->mtp_floor, NE, ns}) : 0;
-    if (e->mtp && e->mtp_cw != 1.f && mtp_fl == 0)
+    // Clamp MTP floor to at most ns/6 so constrained-VRAM rigs keep >=83% of pool for main MoE layers
+    const int mtp_fl = (e->mtp && e->mtp_floor > 0 && ns >= 6) ? std::min({e->mtp_floor, NE, ns / 6}) : 0;
+    // Always apply mtp_cw so MTP experts beyond the floor can still compete for extra slots when hot!
+    if (e->mtp && e->mtp_cw != 1.f)
         for (int i = mtp_base; i < N; i++) wc[i] *= e->mtp_cw;
     const float* c = wc.data();
     const float hyst = e->hyst;
@@ -1381,20 +1616,28 @@ static void adm_plan(const Engine* e, std::vector<float>& wc, const std::vector<
     std::vector<char> want(N, 0);
     std::vector<int> missing, victims, freeslots;
     if (mtp_fl > 0) {
+        // True floor (not a ceiling!): guarantee the top mtp_fl MTP experts stay pinned, then let
+        // all remaining experts (main layers + additional hot MTP experts) compete for remaining slots.
         std::vector<int> mord(NE);
         for (int i = 0; i < NE; i++) mord[i] = mtp_base + i;
         if (mtp_fl < NE) std::nth_element(mord.begin(), mord.begin() + mtp_fl, mord.end(), hi);
+        int picked = 0;
         for (int i = 0; i < mtp_fl; i++) {
             const int g = mord[i];
-            want[g] = 1;
-            if (res_slot[g] < 0 && (mtp_fl == NE || c[g] > 0)) missing.push_back(g);
+            if (mtp_fl == NE || c[g] > 0) {
+                want[g] = 1;
+                picked++;
+                if (res_slot[g] < 0) missing.push_back(g);
+            }
         }
-        const int main_ns = ns - mtp_fl;
-        if (main_ns > 0 && mtp_base > 0) {
-            std::vector<int> ord(mtp_base);
-            for (int i = 0; i < mtp_base; i++) ord[i] = i;
-            if (main_ns < mtp_base) std::nth_element(ord.begin(), ord.begin() + main_ns, ord.end(), hi);
-            for (int i = 0; i < std::min(main_ns, mtp_base); i++) {
+        const int rem_ns = ns - picked;
+        if (rem_ns > 0) {
+            std::vector<int> ord;
+            ord.reserve(N - picked);
+            for (int i = 0; i < N; i++) if (!want[i]) ord.push_back(i);
+            const int take = std::min(rem_ns, (int)ord.size());
+            if (take < (int)ord.size()) std::nth_element(ord.begin(), ord.begin() + take, ord.end(), hi);
+            for (int i = 0; i < take; i++) {
                 const int g = ord[i];
                 want[g] = 1;
                 if (res_slot[g] < 0 && c[g] > 0) missing.push_back(g);
@@ -1421,9 +1664,14 @@ static void adm_plan(const Engine* e, std::vector<float>& wc, const std::vector<
     for (int g = 0; g < N; g++) if (res_slot[g] >= 0 && !want[g]) victims.push_back(g);
     std::sort(victims.begin(), victims.end(), [&](int a, int b) { return c[a] < c[b] || (c[a] == c[b] && a > b); });
     size_t vi = 0, fi = 0;
-    int evictions = 0;
+    int evictions = 0, filled_free = 0;
     for (int g : missing) {
-        if (fi < freeslots.size()) { plan.push_back({freeslots[fi++], g, -1}); continue; }
+        if (fi < freeslots.size()) {
+            if (max_free > 0 && filled_free >= max_free) break;
+            plan.push_back({freeslots[fi++], g, -1});
+            filled_free++;
+            continue;
+        }
         if (evictions >= budget || vi >= victims.size()) break;
         if (pf_hits && pf_min_hit > 0 && (*pf_hits)[g] < (float)pf_min_hit) continue;
         const int v = victims[vi];
@@ -1481,41 +1729,36 @@ static void adm_apply(Engine* e, const std::vector<std::array<int, 3>>& plan, bo
         }
         CK(cudaEventRecord(K.ev_up, K.cst));
     };
-    if (sync_bound && e->R == 4) {
-        // Stagger NBIO-2 ranks (1, 3) immediately, then NBIO-3/0 (0, 2)
-        const int order[4] = {1, 3, 0, 2};
-        for (int r : order) run_rank_upload(r);
-    } else {
-        pool_run(e, run_rank_upload);
-    }
+    // Always launch all ranks concurrently via pool_run so bulk refills never serialize GPUs 1-by-1!
+    pool_run(e, run_rank_upload);
     e->admit_bytes += (unsigned long long)moves.size() * EXPB;
     e->pend = moves;
     if (sync_bound) admit_poll(e, true);  // finishes at boundary -> 0 dead slots, 0 mid-step PCIe/DDR4 contention!
     if (e->cfg.verbose > 1) fprintf(stderr, "[m5] rebalance: %zu uploads (%d evictions)%s\n", moves.size(), evictions, sync_bound ? " bound-sync" : " queued");
 }
-static void rebalance(Engine* e, int budget, bool async, const std::vector<float>* pf_hits = nullptr, int pf_min_hit = 0) {
-    if (e->nslots <= 0) return;
+static void rebalance(Engine* e, int budget, bool async, const std::vector<float>* pf_hits = nullptr, int pf_min_hit = 0, int max_free = 0) {
+    if (e->nslots <= 0 || e->xray.tier_freeze) return;
     if (!admit_poll(e, !async)) return;  // the previous batch is still uploading: next time
     const double t0 = now_s();
     std::vector<float> wc = build_scores(e);
     std::vector<std::array<int, 3>> plan;
-    adm_plan(e, wc, e->res_slot, e->slot_owner, e->nslots, budget, plan, pf_hits, pf_min_hit);
+    adm_plan(e, wc, e->res_slot, e->slot_owner, e->nslots, budget, plan, pf_hits, pf_min_hit, max_free);
     adm_apply(e, plan, async);
     e->t_rebalance += now_s() - t0;
 }
 static void adm_main(Engine* e) {
     const int core = getenv("M5_ADMIT_CORE") ? atoi(getenv("M5_ADMIT_CORE")) : e->admit_core;
-    if (core >= 0) pin_current_thread(core);
+    if (core >= 0 && cpu_pin_enabled()) pin_current_thread(core);
     std::unique_lock<std::mutex> lk(e->adm_mu);
     for (;;) {
         e->adm_cv.wait(lk, [&] { return e->adm_req || e->adm_quit; });
         if (e->adm_quit) return;
         std::vector<float> wc = std::move(e->adm_counts);
         std::vector<int> res = std::move(e->adm_res), own = std::move(e->adm_owner);
-        const int ns = e->adm_ns, budget = e->adm_budget;
+        const int ns = e->adm_ns, budget = e->adm_budget, max_free = e->adm_max_free;
         lk.unlock();
         std::vector<std::array<int, 3>> plan;
-        adm_plan(e, wc, res, own, ns, budget, plan);
+        adm_plan(e, wc, res, own, ns, budget, plan, nullptr, 0, max_free);
         lk.lock();
         e->adm_out = std::move(plan);
         e->adm_ready = true;
@@ -1524,7 +1767,7 @@ static void adm_main(Engine* e) {
 }
 // decode: apply a finished background plan (once the previous uploads are committed); request = snapshot for the next
 static void rebalance_bg(Engine* e, bool request) {
-    if (e->nslots <= 0) return;
+    if (e->nslots <= 0 || e->xray.tier_freeze) return;
     if (!e->pend.empty() && !admit_poll(e, false)) return;
     const double t0 = now_s();
     std::vector<std::array<int, 3>> plan;
@@ -1544,6 +1787,7 @@ static void rebalance_bg(Engine* e, bool request) {
                 e->adm_owner = e->slot_owner;
                 e->adm_ns = e->nslots;
                 e->adm_budget = e->admit_decode;
+                e->adm_max_free = e->admit_free_decode;
                 e->adm_req = true;
                 queued = true;
             }
@@ -1622,6 +1866,21 @@ static void commit_verify_counts(Engine* e, int keep) {
                 if (hit_cnt[ex] >= 2) e->counts[(size_t)l * NE + ex] += boost;
             }
         }
+#if M5_XRAY_BUILD
+        if (M5_XRAY_UNLIKELY(e->xray.futrec_fp != nullptr)) {
+            for (int t = 0; t < kr; t++) {
+                struct FutRec { int32_t layer; int32_t pos; uint16_t ids[TOPK]; uint8_t res[TOPK]; } rec{};
+                rec.layer = (int32_t)l;
+                rec.pos = (int32_t)(e->vpos + t);
+                for (int k = 0; k < TOPK; k++) {
+                    const int ex = ids[t * TOPK + k];
+                    rec.ids[k] = (uint16_t)ex;
+                    rec.res[k] = (uint8_t)(e->res_slot[(size_t)l * NE + ex] >= 0 ? 1 : 0);
+                }
+                fwrite(&rec, sizeof(rec), 1, e->xray.futrec_fp);
+            }
+        }
+#endif
         e->ver_T[l] = 0;
     }
 }
@@ -1643,7 +1902,11 @@ static void setup_experts_gpu(Engine* e) {
             CK(cudaMemsetAsync(K.mws, 0, moe_ws_bytes(), K.st));
         }
         CK(cudaEventCreateWithFlags(&K.ev_cut, cudaEventDisableTiming));
-        CK(cudaStreamCreateWithFlags(&K.pst, cudaStreamNonBlocking));
+        {
+            int lo_p = 0, hi_p = 0;
+            CK(cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p));
+            CK(cudaStreamCreateWithPriority(&K.pst, cudaStreamNonBlocking, hi_p));
+        }
         CK(cudaEventCreateWithFlags(&K.ev_route, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&K.ev_pub, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&K.ev_up, cudaEventDisableTiming));
@@ -1673,7 +1936,7 @@ static void setup_experts_gpu(Engine* e) {
     if (e->kv_dyn) {
         // Reserve generous virtual address space (VA costs 0 physical VRAM!) per rank proportional to K.expr
         // so pool_grow() after runtime margin shrink & lazy KV unmapping always fits (including heterogeneous M5_TP_GROUPS).
-        const size_t kvb = e->kv_uni ? ((size_t)e->u_rep + e->u_spl) * e->natt * IHD * 2 : (size_t)e->kv_lcap * e->natt * (2 * HD + IHD) * 2;
+        const size_t kvb = e->kv_uni ? ((size_t)e->u_rep + e->u_spl) * e->natt * e->ik_row_b() : (size_t)e->kv_lcap * e->natt * (2 * HD + IHD) * 2;
         const size_t extra_va = kvb + (e->vmargin > e->vmargin_rt ? e->vmargin - e->vmargin_rt : 0) + (512ULL << 20);
         const size_t CH = e->pool_chunk;
         long ns_cap = (long)e->nmoe * NE;
@@ -1715,17 +1978,22 @@ static void setup_experts_gpu(Engine* e) {
     CK(cudaHostAlloc((void**)&e->h_pfl, e->dec_rows * TOPK, cudaHostAllocMapped | cudaHostAllocPortable));
     e->coop = env_i("M5_COOP", 0);
     e->admit_async = env_i("M5_ADMIT_ASYNC", 1) != 0;
-    e->bg_bound = env_i("M5_BG_BOUND", 0);  // async decode admission (16/4) hides rebalance latency (prefill stays sync & capped at 384!)
-    e->mtp_floor = env_i("M5_MTP_FLOOR", 0);
-    e->rebal_every = std::max(1, env_i("M5_REBAL_EVERY", 4));
-    e->admit_decode = env_i("M5_ADMIT_DECODE", e->bg_bound ? 12 : 16);
+    e->bg_bound = env_i("M5_BG_BOUND", 0);  // async decode admission hides rebalance latency (prefill stays sync & bounded!)
+    e->mtp_floor = env_i("M5_MTP_FLOOR", 256);
+    e->admit_pf_sync = env_i("M5_ADMIT_PF_SYNC", 512);
+    e->admit_free_decode = env_i("M5_ADMIT_FREE", 256);
+    const int def_rebal_every = active_m5_wisdom().active ? active_m5_wisdom().p.rebal_every : 4;
+    const int def_admit_dec = active_m5_wisdom().active ? active_m5_wisdom().p.admit_decode : (e->bg_bound ? 12 : 16);
+    const int def_admit_pf = active_m5_wisdom().active ? active_m5_wisdom().p.admit_prefill : 384;
+    e->rebal_every = std::max(1, env_i("M5_REBAL_EVERY", def_rebal_every));
+    e->admit_decode = env_i("M5_ADMIT_DECODE", def_admit_dec);
     e->adm_bg = env_i("M5_ADMIT_BG", 1) != 0;
     e->dual_ema = env_i("M5_DUAL_EMA", 1) != 0;
     if (const char* v = getenv("M5_EMA_FAST")) e->ema_fast = (float)atof(v);
     if (const char* v = getenv("M5_EMA_SLOW")) e->ema_slow = (float)atof(v);
     if (const char* v = getenv("M5_EMA_WSLOW")) e->ema_wslow = (float)atof(v);
     if (const char* v = getenv("M5_DEMAND_BOOST")) e->demand_boost = (float)atof(v);
-    e->admit_prefill = env_i("M5_ADMIT_PREFILL", 384);
+    e->admit_prefill = env_i("M5_ADMIT_PREFILL", def_admit_pf);
     e->pf_min_hit = env_i("M5_PF_MIN_HIT", 2);
     if (const char* v = getenv("M5_PF_WEIGHT")) e->pf_weight = (float)atof(v);
     if (e->adm_bg) e->adm_th = std::thread(adm_main, e);
@@ -1742,13 +2010,19 @@ static void setup_experts_gpu(Engine* e) {
                 e->nslots, e->nslots / std::max(e->nmoe, 1), 100.0 * e->nslots / ((double)e->nmoe * NE), (double)e->nslots * expr_max / (1 << 30), e->kv_cap);
 }
 
-// GPU prefill of the routed experts of one MoE block: every expert the chunk uses, resident slices from VRAM,
-// the rest streamed from pinned host RAM through a 4-deep staging ring. Writes this rank's latent partial.
-static void moe_prefill_gpu(Engine* e, Rank& K, int r, int layer, int T) {
-    CK(cudaMemcpyAsync(K.h_ids, K.rid, (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost, K.st));
-    CK(cudaMemcpyAsync(K.h_wts, K.rw, (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost, K.st));
-    CK(cudaStreamSynchronize(K.st));
-    std::vector<int> cnt(NE, 0), off(NE + 1, 0);
+// Deterministic closed-loop routing plan + early/late CPU hybrid prefill dispatch.
+// Called either right after mixer enqueue (early=true: CPU gets full GDP/MQA + ar_mix + shared head-start!)
+// or at the start of moe_prefill_gpu (early=false: fallback for host-avx2 AR or MQA with xchg > 65K).
+static void moe_prefill_plan(Engine* e, Rank& K, int r, int layer, int T, bool early, bool is_mqa) {
+    if (!early) {
+        CK(cudaMemcpyAsync(K.h_ids, K.rid, (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost, K.st));
+        CK(cudaMemcpyAsync(K.h_wts, K.rw, (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost, K.st));
+        CK(cudaStreamSynchronize(K.st));
+    }
+    K.pf_cnt.assign(NE, 0);
+    K.pf_off.assign(NE + 1, 0);
+    auto& cnt = K.pf_cnt;
+    auto& off = K.pf_off;
     for (int i = 0; i < T * TOPK; i++) cnt[K.h_ids[i]]++;
     if (r == 0 && !e->counts_pf.empty()) {
         float* cpf = e->counts_pf.data() + (size_t)layer * NE;
@@ -1761,66 +2035,118 @@ static void moe_prefill_gpu(Engine* e, Rank& K, int r, int layer, int T) {
         K.h_rows[p] = i / TOPK;
         K.h_rw[p] = K.h_wts[i];
     }
-    CK(cudaMemcpyAsync(K.rowsd, K.h_rows, (size_t)T * TOPK * 4, cudaMemcpyHostToDevice, K.st));
-    CK(cudaMemcpyAsync(K.rwd, K.h_rw, (size_t)T * TOPK * 4, cudaMemcpyHostToDevice, K.st));
-    CK(cudaMemsetAsync(K.lat, 0, (size_t)T * LAT * 4, K.st));
-    std::vector<int> gpu_used, cold_all, cpu_exps;
-    gpu_used.reserve(NE);
-    cold_all.reserve(NE);
-    for (int x = 0; x < NE; x++) {
-        if (!cnt[x]) continue;
-        if (e->res_slot[(size_t)layer * NE + x] >= 0) gpu_used.push_back(x);
-        else cold_all.push_back(x);
+    cudaStream_t row_st = early ? K.cst : K.st;
+    CK(cudaMemcpyAsync(K.rowsd, K.h_rows, (size_t)T * TOPK * 4, cudaMemcpyHostToDevice, row_st));
+    CK(cudaMemcpyAsync(K.rwd, K.h_rw, (size_t)T * TOPK * 4, cudaMemcpyHostToDevice, row_st));
+    if (early) CK(cudaEventRecord(K.ev_pf_rows, K.cst));
+
+    const int cslot = layer & 1;
+    // Wait for any 2-layers-earlier async H2D from e->pf_lat_cpu[cslot] on K.cst to finish before rank 0 reuses it!
+    if (K.pf_cpu_h2d_live[cslot]) {
+        CK(cudaEventSynchronize(K.ev_pf_cpu_h2d[cslot]));
+        K.pf_cpu_h2d_live[cslot] = false;
     }
-    // Deterministic closed-loop makespan split (identical on all R ranks!): offload smallest-n tail cold experts to idle
-    // CPU AVX2 cores in parallel with GPU PCIe, targeting t_cpu <= 0.80 * t_gpu so CPU NEVER stalls GPUs on any rig/prompt!
-    const int nhot_gpu = (int)gpu_used.size();
+
+    std::vector<int> cpu_exps;
+    int nhot_gpu = 0, ncold_all = 0;
     float t_cpu_raw = 0.f;
-    if (e->pf_hybrid && (e->pf_ar || e->R == 1) && e->pf_xlat_bf && e->pf_lat_cpu && T >= 64 && !cold_all.empty()) {
-        std::sort(cold_all.begin(), cold_all.end(), [&](int a, int b) {
-            return cnt[a] < cnt[b] || (cnt[a] == cnt[b] && a < b);
-        });
-        const float gpu_texp = e->pf_adaptive ? e->pf_gpu_texp_est : e->pf_gpu_texp;
-        const float cpu_scale = e->pf_adaptive ? e->pf_cpu_scale : 1.0f;
-        const int max_cpu = (int)(cold_all.size() * e->pf_cpu_maxfrac);
-        float t_gpu = (float)nhot_gpu * 15.f + (float)cold_all.size() * gpu_texp;
-        size_t split = 0;
-        while (split < cold_all.size() && (int)split < max_cpu) {
-            const int n = cnt[cold_all[split]];
-            if (n > e->pf_cpu_maxn) break;
-            const float dt_raw = e->pf_cpu_tbase + e->pf_cpu_ttok * (float)n;
-            if ((t_cpu_raw + dt_raw) * cpu_scale > 0.80f * (t_gpu - gpu_texp)) break;
-            t_cpu_raw += dt_raw;
-            t_gpu -= gpu_texp;
-            split++;
+    if (r == 0) {
+        std::memset(e->pf_cpu_mask, 0, sizeof(e->pf_cpu_mask));
+        std::vector<int> cold_all;
+        cold_all.reserve(NE);
+        for (int x = 0; x < NE; x++) {
+            if (!cnt[x]) continue;
+            if (e->res_slot[(size_t)layer * NE + x] >= 0) nhot_gpu++;
+            else cold_all.push_back(x);
         }
-        if (split > 0) {
-            cpu_exps.assign(cold_all.begin(), cold_all.begin() + split);
-            for (size_t i = split; i < cold_all.size(); i++) gpu_used.push_back(cold_all[i]);
-        } else {
-            for (int x : cold_all) gpu_used.push_back(x);
+        ncold_all = (int)cold_all.size();
+        if (e->pf_hybrid && (e->pf_ar || e->R == 1) && e->pf_xlat_bf && e->pf_lat_cpu[0] && T >= 64 && !cold_all.empty()) {
+            std::sort(cold_all.begin(), cold_all.end(), [&](int a, int b) {
+                return cnt[a] < cnt[b] || (cnt[a] == cnt[b] && a < b);
+            });
+            const float gpu_texp = e->pf_adaptive ? e->pf_gpu_texp_est : e->pf_gpu_texp;
+            const float cpu_scale = e->pf_adaptive ? e->pf_cpu_scale : 1.0f;
+            const float mfrac = early ? e->pf_early_maxfrac : e->pf_cpu_maxfrac;
+            const int max_cpu = (int)(cold_all.size() * mfrac);
+            const int eff_maxn = early
+                ? (e->pf_early_maxn > 0 ? e->pf_early_maxn : std::min(1024, std::max(256, T / 24)))
+                : std::min(128, (T > 8192) ? (e->pf_cpu_maxn * (T / 8192)) : e->pf_cpu_maxn);
+            const int mk = is_mqa ? 1 : 0;
+            const float head_us = early
+                ? (e->pf_headstart_us[mk] > 100.f ? e->pf_headstart_us[mk] : ((is_mqa ? 28000.f : 16000.f) * ((float)T / 8192.f)))
+                : 0.f;
+            float t_gpu = (float)nhot_gpu * 15.f + (float)cold_all.size() * gpu_texp;
+            const float target_frac = early ? 0.88f : 0.80f;
+            size_t split = 0;
+            while (split < cold_all.size() && (int)split < max_cpu) {
+                const int n = cnt[cold_all[split]];
+                if (n > eff_maxn) break;
+                const float dt_raw = e->pf_cpu_tbase + e->pf_cpu_ttok * (float)n;
+                if ((t_cpu_raw + dt_raw) * cpu_scale > target_frac * (head_us + t_gpu - gpu_texp)) break;
+                t_cpu_raw += dt_raw;
+                t_gpu -= gpu_texp;
+                split++;
+            }
+            if (split > 0) {
+                cpu_exps.assign(cold_all.begin(), cold_all.begin() + split);
+                for (int x : cpu_exps) e->pf_cpu_mask[x] = 1;
+            }
         }
-    } else {
-        for (int x : cold_all) gpu_used.push_back(x);
+        e->pf_cpu_count = (int)cpu_exps.size();
     }
-    K.pf_has_cpu_moe = !cpu_exps.empty();
+    // Single cross-rank barrier guarantees (1) all R ranks finished reading pf_lat_cpu[cslot] from 2 layers ago, and
+    // (2) all R ranks see the exact same pf_cpu_mask[NE] even on heterogeneous GPUs or cuBLAS tie-breaks!
+    if (e->R > 1) e->pf_bar.wait(e->R);
+
+    K.pf_gpu_used.clear();
+    K.pf_gpu_used.reserve(NE);
+    std::vector<int> cold_gpu;
+    cold_gpu.reserve(NE);
+    for (int x = 0; x < NE; x++) {
+        if (!cnt[x] || e->pf_cpu_mask[x]) continue;
+        if (e->res_slot[(size_t)layer * NE + x] >= 0) K.pf_gpu_used.push_back(x);
+        else cold_gpu.push_back(x);
+    }
+    for (int x : cold_gpu) K.pf_gpu_used.push_back(x);
+
+    K.pf_has_cpu_moe = (e->pf_cpu_count > 0);
+    K.pf_cpu_slot = cslot;
+    K.pf_planned = true;
+    K.pf_was_early = early;
+    K.pf_mix_kind = is_mqa ? 1 : 0;
     if (r == 0) {
         K.pf_nhot_gpu = nhot_gpu;
-        K.pf_ncold_gpu = (int)cold_all.size() - (int)cpu_exps.size();
+        K.pf_ncold_gpu = ncold_all - (int)cpu_exps.size();
         K.pf_ncpu_exp = (int)cpu_exps.size();
         K.pf_cpu_pred_raw_us = t_cpu_raw;
     }
     if (K.pf_has_cpu_moe && r == 0) {
-        // Pack xlat [T][LAT] FP32 -> BF16 (24 MB at T=8192 -> ~0.9 ms on Rank 0) and wake CPU lane threads immediately!
-        k_f32_to_bf(K.xlat, T * LAT, K.xg, K.st);
-        CK(cudaMemcpyAsync(e->pf_xlat_bf, K.xg, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, K.st));
-        CK(cudaStreamSynchronize(K.st));
-        K.pf_t_moe0 = now_s();
-        e->lane.start_pf_moe(layer, T, e->pf_xlat_bf, e->pf_lat_cpu, std::move(cpu_exps), off, K.h_rows, K.h_rw);
+        if (!early) {
+            k_f32_to_bf(K.xlat, T * LAT, K.xg, K.st);
+            CK(cudaMemcpyAsync(e->pf_xlat_bf, K.xg, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, K.st));
+            CK(cudaStreamSynchronize(K.st));
+        }
+        K.pf_t_cpu0 = now_s();
+        e->lane.start_pf_moe(layer, T, e->pf_xlat_bf, e->pf_lat_cpu[cslot], std::move(cpu_exps), off, K.h_rows, K.h_rw);
     } else if (r == 0) {
-        K.pf_t_moe0 = now_s();
+        K.pf_t_cpu0 = now_s();
     }
-    const auto& used = gpu_used;
+}
+
+// GPU prefill of the routed experts of one MoE block: every expert the chunk uses, resident slices from VRAM,
+// the rest streamed from pinned host RAM through a 4-deep staging ring. Writes this rank's latent partial.
+static void moe_prefill_gpu(Engine* e, Rank& K, int r, int layer, int T) {
+    if (!K.pf_planned) moe_prefill_plan(e, K, r, layer, T, false, false);
+    else CK(cudaStreamWaitEvent(K.st, K.ev_pf_rows, 0));
+    K.pf_planned = false;
+    if (r == 0) {
+        K.pf_t_moe0 = now_s();
+        CK(cudaEventRecord(K.ev_pf_t1, K.st));
+    }
+    CK(cudaMemsetAsync(K.lat, 0, (size_t)T * LAT * 4, K.st));
+    const auto& cnt = K.pf_cnt;
+    const auto& off = K.pf_off;
+    const auto& used = K.pf_gpu_used;
     // VRAM-resident experts are already placed first in gpu_used while K.cst prefills staging ring stg[0..3] with cold experts!
     std::vector<int> stage_of(used.size(), -1);
     size_t issued = 0;
@@ -1857,6 +2183,7 @@ static void moe_prefill_gpu(Engine* e, Rank& K, int r, int layer, int T) {
         gemm(K, K.ab2, ehr, K.w2b, LAT, ehr, K.yy, LAT, n);
         k_scatter_add(K.yy, K.rowsd + off[x], K.rwd + off[x], n, K.lat, K.st);
     }
+    if (r == 0) CK(cudaEventRecord(K.ev_pf_t2, K.st));
 }
 
 static void kv_fit(Engine* e, int need, bool allow_lc = true);
@@ -1875,6 +2202,7 @@ Engine* create(const Config& cfg) {
         devs.resize(cfg.ngpu);
     }
     e->R = (int)devs.size();
+    e->dev_ids = devs;
     const int R = e->R;
     if (R < 1 || R > MAXG) {
         fprintf(stderr, "[m5] unsupported TP GPU count %d (supported: 1..%d)\n", R, MAXG);
@@ -1922,6 +2250,63 @@ Engine* create(const Config& cfg) {
     e->kv_rep = env_i("M5_KV_REP", 16384);
     std::string kv_ram_mode = cfg.kv_ram.empty() ? "auto" : cfg.kv_ram;
     if (const char* v = getenv("M5_KV_RAM"); v && *v) kv_ram_mode = v;
+    e->kv_uni = e->kv_split && e->kv_dyn && env_i("M5_KV_UNI", 1) != 0;
+
+    // Early rank device list + P2P integrity probe (before L1+L2 Perf-Tuner so L2 knows verified P2P state)
+    e->rk.resize(R);
+    for (int r = 0; r < R; r++) e->rk[r].dev = devs[r];
+    e->p2p = probe_and_enable_p2p(e);
+    e->decode_comm_host = !e->p2p;
+    e->pf_comm_p2p = false;
+
+    // ---- Shared Perf-Tuner L1 (Hardware_Profiler) + Per-Model L2 (MW_Mistral5_Flash) ----
+    // Strictly respects active GPU power/clock caps; 0 B permanent VRAM tax (all probes run before weight load).
+    active_m5_wisdom().active = false;
+    {
+        const bool no_pt = cfg.no_perf_tuner || (getenv("QE_PERF_TUNER") && atoi(getenv("QE_PERF_TUNER")) == 0);
+        const bool recal_all = cfg.recalibrate || (getenv("QE_RECALIBRATE") && atoi(getenv("QE_RECALIBRATE")) != 0);
+        const bool recal_hw = recal_all || cfg.recalibrate_hw || (getenv("QE_RECALIBRATE_HW") && atoi(getenv("QE_RECALIBRATE_HW")) != 0);
+        const bool recal_mod = recal_all || cfg.recalibrate_model || (getenv("QE_RECALIBRATE_MODEL") && atoi(getenv("QE_RECALIBRATE_MODEL")) != 0);
+        std::string pt_cache = cfg.perf_cache_dir;
+        if (pt_cache.empty()) {
+            if (const char* v = getenv("QE_PERF_CACHE_DIR"); v && *v) pt_cache = v;
+        }
+        if (!no_pt) {
+            // Propagate M5_NOP2P=1 into L1 Hardware_Profiler (which inspects QE_NOP2P) without touching shared L1 code.
+            bool temp_qe_nop2p = false;
+            if (env_i("M5_NOP2P", 0) != 0 && !getenv("QE_NOP2P")) {
+                setenv("QE_NOP2P", "1", 0);
+                temp_qe_nop2p = true;
+            }
+            qe_pt::HwProfileOptions hopt;
+            hopt.gpu_ids = devs;
+            hopt.cache_dir = pt_cache;
+            hopt.force_recalibrate = recal_hw;
+            hopt.quiet = (cfg.verbose <= 0);
+            qe_pt::HwProfile hw = qe_pt::load_or_probe_hw_profile_cuda(hopt);
+            if (temp_qe_nop2p) unsetenv("QE_NOP2P");
+
+            M5ModelWisdom wis = load_or_tune_m5_wisdom(e, hw, devs, e->p2p, pt_cache, recal_mod, false);
+            apply_m5_wisdom(e, hw, wis);
+            if (kv_ram_mode == "auto" && !getenv("M5_KV_RAM") && !wis.plan.kv_ram_mode.empty())
+                kv_ram_mode = wis.plan.kv_ram_mode;
+        } else if (cfg.verbose) {
+            fprintf(stderr, "[perf-tuner] disabled via --no-perf-tuner / QE_PERF_TUNER=0 (using static defaults)\n");
+        }
+    }
+    // Explicit env overrides always win over L2 Model Wisdom:
+    if (const char* v = getenv("M5_DECODE_COMM"); v && *v) {
+        if (!strcmp(v, "host")) e->decode_comm_host = true;
+        else if (!strcmp(v, "p2p")) e->decode_comm_host = !e->p2p;
+    }
+    if (const char* v = getenv("M5_PF_COMM"); v && *v) {
+        if (!strcmp(v, "p2p")) e->pf_comm_p2p = e->p2p;
+        else if (!strcmp(v, "host")) e->pf_comm_p2p = false;
+    }
+    if (const char* v = getenv("M5_RELAYOUT_BLOCKS"); v && *v) k_moe_set_relayout_blocks(atoi(v));
+    if (const char* v = getenv("M5_WARMUP_GRAPHS"); v && *v) e->warmup_graphs = atoi(v) != 0;
+    if (const char* v = getenv("M5_DISK_PAUSE_BUSY"); v && *v) e->disk_pause_busy = atoi(v) != 0;
+
     if (kv_ram_mode == "vram") {
         if ((R == 1 || (e->tp_uniform && (NHQ % R == 0))) && e->kv_dyn) {
             e->kv_uni = false;
@@ -1948,15 +2333,26 @@ Engine* create(const Config& cfg) {
         e->kv_ring = 0;
         e->kv_rep = 0;
         e->u_nr = std::max(env_i("M5_KV_URING", 4096), ITOPK + 2 * VMAX);
-        int lg = 14;  // default max line-cache tier 65536 (832 MiB when >32K; lazily tiered 0 -> 16K -> 32K -> 64K!)
-        const int lc_req = env_i("M5_KV_LCACHE", 65536);
+        int lg = 14;  // default max line-cache tier: 262144 on >=20 GiB GPUs (lazy 0->16K->32K->64K->128K->256K), 65536 on <20 GiB!
+        size_t min_tot_vram = SIZE_MAX;
+        for (int r = 0; r < R; r++) {
+            size_t fr = 0, tot = 0;
+            CK(cudaSetDevice(e->rk[r].dev));
+            CK(cudaMemGetInfo(&fr, &tot));
+            min_tot_vram = std::min(min_tot_vram, tot);
+        }
+        const int def_lc = (min_tot_vram >= (20ULL << 30)) ? 524288 : 65536;
+        const int lc_req = env_i("M5_KV_LCACHE", def_lc);
         while (lg > 8 && (1 << lg) > lc_req) lg--;
         while ((1 << (lg + 1)) <= lc_req && lg < 20) lg++;
         e->u_lognc = lg;
         e->u_nc = 1 << lg;
         e->u_nc_cur = 0;
         e->u_lognc_cur = 0;
-        e->u_no = std::max(env_i("M5_KV_OVF", 16384), 64);
+        e->u_no = std::max(env_i("M5_KV_OVF", 32768), 64);
+        e->ik_i8 = env_i("M5_IK_I8", 1) != 0;
+        e->ik_filt = env_i("M5_IK_FILT", 1) != 0;
+        e->ukv_stat = env_i("M5_UKV_STAT", 0) != 0;
         // Align u_irep to lcm(8192, KB*R) so both 8192-pos VMM pages and per-rank split offset (u_irep/R) are exact for all R=1..8!
         auto gcd_i = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
         const int irep_align = (8192 / gcd_i(8192, KB * R)) * (KB * R);
@@ -1965,8 +2361,8 @@ Engine* create(const Config& cfg) {
         e->u_fsub = std::min(std::max(env_i("M5_KV_FSUB", 64), VMAX), ARB);
         e->isc_ld = std::max(e->lds, std::min(e->u_irep, cfg.max_ctx));
         e->kv_init = 8192;
-        fprintf(stderr, "[m5] unified KV: ring %d, max line cache %d (tiered lazy), overflow %d rows/layer; indexer keys replicated below %d\n", e->u_nr, e->u_nc,
-                e->u_no, e->u_irep);
+        fprintf(stderr, "[m5] unified KV: ring %d, max line cache %d (4-way tiered lazy), overflow %d rows/layer; indexer keys %s replicated below %d\n", e->u_nr, e->u_nc,
+                e->u_no, e->ik_i8 ? "INT8-144B" : "BF16-256B", e->u_irep);
     }
     e->td = std::max(VMAX, std::min(8, env_i("M5_DEC_ROWS", 8)));
     e->vmargin = (size_t)env_i("M5_VRAM_MARGIN_MB", 512) << 20;
@@ -2033,18 +2429,21 @@ Engine* create(const Config& cfg) {
     }
     logits3(e, "wide_residual_readout.read_logit", e->ro, 0);
     e->tok_emb = (const bf16*)T_(e, "tok_embeddings.weight").data;
-    // mapped host buffers
+    // mapped host buffers (honors L2 Model Wisdom values already applied; explicit M5_* env overrides still win)
     e->pf_ar = env_i("M5_AR_PF", 1) != 0;
-    e->pf_hybrid = env_i("M5_PF_HYBRID", 1) != 0;
+    if (const char* v = getenv("M5_PF_HYBRID"); v && *v) e->pf_hybrid = atoi(v) != 0;
+    e->pf_early = env_i("M5_PF_EARLY", 1) != 0;
     e->pf_adaptive = env_i("M5_PF_ADAPT", 1) != 0;
-    e->pf_cpu_maxn = env_i("M5_PF_CPU_MAXN", 48);
-    if (const char* v = getenv("M5_PF_CPU_TBASE")) e->pf_cpu_tbase = (float)atof(v);
-    if (const char* v = getenv("M5_PF_CPU_TTOK")) e->pf_cpu_ttok = (float)atof(v);
-    if (const char* v = getenv("M5_PF_GPU_TEXP")) e->pf_gpu_texp = (float)atof(v);
-    if (const char* v = getenv("M5_PF_CPU_MAXFRAC")) e->pf_cpu_maxfrac = (float)atof(v);
+    if (const char* v = getenv("M5_PF_CPU_MAXN"); v && *v) e->pf_cpu_maxn = atoi(v);
+    if (const char* v = getenv("M5_PF_CPU_TBASE"); v && *v) e->pf_cpu_tbase = (float)atof(v);
+    if (const char* v = getenv("M5_PF_CPU_TTOK"); v && *v) e->pf_cpu_ttok = (float)atof(v);
+    if (const char* v = getenv("M5_PF_GPU_TEXP"); v && *v) e->pf_gpu_texp = (float)atof(v);
+    if (const char* v = getenv("M5_PF_CPU_MAXFRAC"); v && *v) e->pf_cpu_maxfrac = (float)atof(v);
+    if (const char* v = getenv("M5_PF_EARLY_MAXFRAC"); v && *v) e->pf_early_maxfrac = (float)atof(v);
+    if (const char* v = getenv("M5_PF_EARLY_MAXN"); v && *v) e->pf_early_maxn = atoi(v);
     e->pf_gpu_texp_est = e->pf_gpu_texp;
     // When pipelined host-DMA allreduce handles T > VMAX, cap e->hb to 2048 rows so --chunk 8192/16384 needs minimal pinned RAM!
-    e->maxn = (size_t)(e->pf_ar ? std::min(cfg.max_chunk, 2048) : cfg.max_chunk) * D;
+    e->maxn = (size_t)(e->pf_ar ? std::min(e->cfg.max_chunk, 2048) : e->cfg.max_chunk) * D;
     CK(cudaHostAlloc((void**)&e->hb, sizeof(float) * 2 * (R + 1) * e->maxn, cudaHostAllocMapped | cudaHostAllocPortable));
     if (e->pf_ar && R > 1) {
         for (int s = 0; s < PF_AR_SLOTS; s++) {
@@ -2053,8 +2452,9 @@ Engine* create(const Config& cfg) {
         }
     }
     if (e->pf_hybrid && (e->pf_ar || R == 1)) {
-        CK(cudaHostAlloc((void**)&e->pf_xlat_bf, sizeof(uint16_t) * (size_t)cfg.max_chunk * LAT, cudaHostAllocPortable));
-        if (posix_memalign((void**)&e->pf_lat_cpu, 64, sizeof(float) * (size_t)cfg.max_chunk * LAT)) abort();
+        CK(cudaHostAlloc((void**)&e->pf_xlat_bf, sizeof(uint16_t) * (size_t)e->cfg.max_chunk * LAT, cudaHostAllocPortable));
+        for (int s = 0; s < 2; s++)
+            CK(cudaHostAlloc((void**)&e->pf_lat_cpu[s], sizeof(float) * (size_t)e->cfg.max_chunk * LAT, cudaHostAllocPortable));
     }
     CK(cudaHostAlloc((void**)&e->fl, 4096, cudaHostAllocMapped | cudaHostAllocPortable));
     memset(e->fl, 0, 4096);
@@ -2062,10 +2462,8 @@ Engine* create(const Config& cfg) {
     e->ar_cpu = env_i("M5_AR_CPU", 1);
     e->fuse_wide = env_i("M5_AR_WIDE", 1);
     e->route1 = env_i("M5_ROUTE1", 1) != 0;
-    e->rk.resize(R);
-    for (int r = 0; r < R; r++) e->rk[r].dev = devs[r];
-    e->p2p = probe_and_enable_p2p(e);
-    if (e->p2p) {
+    const bool use_p2p_dec = e->p2p && !e->decode_comm_host;
+    if (use_p2p_dec) {
         CK(cudaSetDevice(e->rk[0].dev));
         CK(cudaMalloc((void**)&e->ll, sizeof(uint4) * 8 * R * 1024));
         CK(cudaMemset(e->ll, 0, sizeof(uint4) * 8 * R * 1024));
@@ -2085,10 +2483,10 @@ Engine* create(const Config& cfg) {
     }
     CK(cudaHostAlloc((void**)&e->job, 4096, cudaHostAllocMapped | cudaHostAllocPortable));
     memset((void*)e->job, 0, 4096);
-    CK(cudaHostAlloc((void**)&e->h_ids, sizeof(int) * cfg.max_chunk * TOPK, cudaHostAllocMapped | cudaHostAllocPortable));
-    CK(cudaHostAlloc((void**)&e->h_wts, sizeof(float) * cfg.max_chunk * TOPK, cudaHostAllocMapped | cudaHostAllocPortable));
-    CK(cudaHostAlloc((void**)&e->h_xlat, sizeof(float) * cfg.max_chunk * LAT, cudaHostAllocMapped | cudaHostAllocPortable));
-    CK(cudaHostAlloc((void**)&e->h_emb, sizeof(bf16) * cfg.max_chunk * D, cudaHostAllocPortable));
+    CK(cudaHostAlloc((void**)&e->h_ids, sizeof(int) * e->cfg.max_chunk * TOPK, cudaHostAllocMapped | cudaHostAllocPortable));
+    CK(cudaHostAlloc((void**)&e->h_wts, sizeof(float) * e->cfg.max_chunk * TOPK, cudaHostAllocMapped | cudaHostAllocPortable));
+    CK(cudaHostAlloc((void**)&e->h_xlat, sizeof(float) * e->cfg.max_chunk * LAT, cudaHostAllocMapped | cudaHostAllocPortable));
+    CK(cudaHostAlloc((void**)&e->h_emb, sizeof(bf16) * e->cfg.max_chunk * D, cudaHostAllocPortable));
     CK(cudaHostAlloc((void**)&e->h_logits, sizeof(float) * VOCAB * VMAX, cudaHostAllocPortable));
     CK(cudaHostAlloc((void**)&e->h_mlogits, sizeof(float) * VOCAB, cudaHostAllocPortable));
     CK(cudaHostAlloc((void**)&e->h_lstat, sizeof(float) * 4 * VMAX * MAXG, cudaHostAllocPortable));
@@ -2121,20 +2519,43 @@ Engine* create(const Config& cfg) {
             K.mtp_kc = 2 * K.dc;
         }
         CK(cudaSetDevice(K.dev));
-        CK(cudaStreamCreateWithFlags(&K.st, cudaStreamNonBlocking));
-        CK(cudaStreamCreateWithFlags(&K.cst, cudaStreamNonBlocking));
+        int lo_prio = 0, hi_prio = 0;
+        CK(cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio));
+        // Strictly ordered 3-tier stream priorities: K.pst (hi_prio, publishes CPU lane jobs) > K.st (mid_prio) > K.cst (lo_prio).
+        // Giving K.st == hi_prio deadlocks k_allreduce_cpu spinning on K.st against k_publish_async on K.pst!
+        const int st_prio = std::min(lo_prio, hi_prio + 1);
+        CK(cudaStreamCreateWithPriority(&K.st, cudaStreamNonBlocking, st_prio));
+        CK(cudaStreamCreateWithPriority(&K.cst, cudaStreamNonBlocking, lo_prio));
+        if (e->p2p && R > 1) {
+            for (int s = 0; s < 2; s++) {
+                CK(cudaEventCreateWithFlags(&K.ev_hop[s], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&K.ev_rx_free[s], cudaEventDisableTiming));
+                CK(cudaEventRecord(K.ev_rx_free[s], K.st));
+            }
+        }
         for (int s = 0; s < PF_AR_SLOTS; s++) {
             CK(cudaEventCreateWithFlags(&K.ev_d2h[s], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&K.ev_h2d[s], cudaEventDisableTiming));
             K.pf_h2d_live[s] = false;
         }
         CK(cudaEventCreateWithFlags(&K.ev_pf_done, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&K.ev_pf_route, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&K.ev_pf_rows, cudaEventDisableTiming));
+        for (int s = 0; s < 2; s++) {
+            CK(cudaEventCreateWithFlags(&K.ev_pf_cpu_h2d[s], cudaEventDisableTiming));
+            K.pf_cpu_h2d_live[s] = false;
+        }
+        if (r == 0) {
+            CK(cudaEventCreate(&K.ev_pf_t0));
+            CK(cudaEventCreate(&K.ev_pf_t1));
+            CK(cudaEventCreate(&K.ev_pf_t2));
+        }
         CB(cublasCreate(&K.cb));
         CB(cublasSetStream(K.cb, K.st));
         CB(cublasSetMathMode(K.cb, CUBLAS_DEFAULT_MATH));
         CK(cudaHostGetDevicePointer((void**)&e->hb_dev[r], e->hb, 0));
         CK(cudaHostGetDevicePointer((void**)&e->fl_dev[r], e->fl, 0));
-        if (e->p2p) {
+        if (use_p2p_dec) {
             e->ll_dev[r] = e->ll;
             e->bfb_dev[r] = e->bfb;
             e->llf_dev[r] = e->llf;
@@ -2146,18 +2567,36 @@ Engine* create(const Config& cfg) {
             CK(cudaHostGetDevicePointer((void**)&e->arfl_dev[r], e->arfl, 0));
         }
     }
+    // Initialize topology-optimal P2P ring neighbor indices (from L2 Model Wisdom or identity 0..R-1)
+    if ((int)e->pf_ring_ord.size() != R) {
+        e->pf_ring_ord.resize(R);
+        for (int r = 0; r < R; r++) e->pf_ring_ord[r] = r;
+    }
+    for (int k = 0; k < R; k++) {
+        const int rk_id = e->pf_ring_ord[k];
+        if (rk_id >= 0 && rk_id < R) {
+            e->rk[rk_id].ring_pos = k;
+            e->rk[rk_id].ring_nxt = e->pf_ring_ord[(k + 1) % R];
+            e->rk[rk_id].ring_prv = e->pf_ring_ord[(k + R - 1) % R];
+        }
+    }
     {
         std::vector<std::thread> th;
         for (int r = 0; r < R; r++) th.emplace_back(load_rank, e, r);
         load_experts(e);
         for (auto& t : th) t.join();
     }
+    e->min_qkvz_bytes = SIZE_MAX;
+    for (int r = 0; r < R; r++) e->min_qkvz_bytes = std::min(e->min_qkvz_bytes, e->rk[r].qkvz_bytes);
+    if (e->min_qkvz_bytes == SIZE_MAX) e->min_qkvz_bytes = 0;
     if (cfg.verbose) fprintf(stderr, "[m5] trunk loaded on %d GPUs (%d blocks: %d GDP, %d attention, %d MoE)\n", R, (int)e->blocks.size(), e->ngdp, e->natt, e->nmoe);
-    // Topology-aware CPU core partitioning (honors explicit M5_TP_CORES / M5_LANE_CORES / M5_ADMIT_CORE / M5_CPU_THREADS)
+    // Topology-aware CPU core partitioning (honors explicit M5_TP_CORES / M5_LANE_CORES / M5_ADMIT_CORE / M5_CPU_THREADS / L2 Wisdom)
     int req_threads = cfg.cpu_threads;
     if (req_threads <= 0) {
         if (const char* v = getenv("M5_CPU_THREADS"); v && *v) req_threads = atoi(v);
         else if (const char* v2 = getenv("M5_LANE_THREADS"); v2 && *v2) req_threads = atoi(v2);
+        else if (!cfg.cpu_threads_set && active_m5_wisdom().active && active_m5_wisdom().p.cpu_threads > 0)
+            req_threads = active_m5_wisdom().p.cpu_threads;
     }
     e->cpu_map = build_cpu_core_map(R, req_threads);
     e->admit_core = e->cpu_map.admit_cpu;
@@ -2173,13 +2612,14 @@ Engine* create(const Config& cfg) {
         tp_lane_shared = false;
         for (int tc : tpc) for (int lc : lane_cores) if (tc == lc) tp_lane_shared = true;
     }
-    const int spin_us = env_i("M5_CPU_SPIN_US", tp_lane_shared ? 0 : e->cpu_map.default_spin_us);
+    const int def_spin_us = tp_lane_shared ? 0 : (active_m5_wisdom().active ? active_m5_wisdom().p.cpu_spin_us : e->cpu_map.default_spin_us);
+    const int spin_us = env_i("M5_CPU_SPIN_US", def_spin_us);
     if (cfg.verbose) {
-        fprintf(stderr, "[m5] CPU topology: %d phys (%d P, %d E%s), %d L3 domains, %d socket(s) -> tp=%zu%s, lane=%d, admit=%d, isa=%s, spin_us=%d%s\n",
+        fprintf(stderr, "[m5] CPU topology: %d phys (%d P, %d E%s), %d L3 domains, %d socket(s) -> tp=%zu%s, lane=%d, admit=%d, isa=%s, pin=%d, spin_us=%d%s\n",
                 e->cpu_map.phys_cores, e->cpu_map.p_cores, e->cpu_map.e_cores, e->cpu_map.hybrid_intel ? " hybrid" : "",
                 e->cpu_map.l3_domains, e->cpu_map.sockets, tpc.size(), e->cpu_map.compact_tp ? "(compact)" : "",
                 lane_nth, getenv("M5_ADMIT_CORE") ? atoi(getenv("M5_ADMIT_CORE")) : e->admit_core,
-                cpu_isa_name(), spin_us, tp_lane_shared ? " (tp_lane_shared)" : "");
+                cpu_isa_name(), cpu_pin_enabled() ? 1 : 0, spin_us, tp_lane_shared ? " (tp_lane_shared)" : "");
     }
     for (int r = 0; r < R; r++) e->workers.emplace_back(pool_worker, e, r, r < (int)tpc.size() ? tpc[r] : -1);
     // CPU lane
@@ -2201,7 +2641,7 @@ Engine* create(const Config& cfg) {
     L.ehr.resize(R);
     for (int r = 0; r < R; r++) { L.eh0[r] = e->rk[r].eh0; L.ehr[r] = e->rk[r].ehr; }
     L.maxn = e->maxn;
-    L.max_rows = cfg.max_chunk;
+    L.max_rows = e->cfg.max_chunk;
     e->dec_rows = env_i("M5_DEC_ROWS", 8);
     k_moe_set_frag(env_i("M5_MOE_FRAG", 1) != 0);  // VRAM expert slots in tensor-core fragment order
     if (moe_frag() && e->dec_rows > 8) e->dec_rows = 8;
@@ -2280,9 +2720,52 @@ Engine* create(const Config& cfg) {
         if (const char* v = getenv("M5_DISK_RESERVE_GB"); v && *v) res_gb = std::max(0.0, atof(v));
         const int min_toks = std::max(0, env_i("M5_DISK_MIN_TOKENS", 2048));
         const std::string fp = m5_disk::checkpoint_fingerprint(cfg.model_dir, e->ngdp, e->natt, e->mtp ? 1 : 0);
-        e->disk.open_dir(dd, fp, gb, res_gb, min_toks, cfg.max_ctx);
+        e->disk.open_dir(dd, fp, gb, res_gb, min_toks, e->cfg.max_ctx);
     }
-    if (cfg.verbose) fprintf(stderr, "[m5] ready in %.1fs (TP=%d, max_ctx %d, chunk %d, %d lane threads)\n", now_s() - t0, R, cfg.max_ctx, cfg.max_chunk, L.nth);
+    e->disk.set_pause_on_busy(e->disk_pause_busy);
+    m5_xray_init_gpu(e);
+    if (e->xray.beh_on) e->force_logits = true;
+    // Optional startup CUDA graph warm-up (M5_WARMUP_GRAPHS=1): pre-captures decode/verify/MTP graphs at boot
+    // so the first user request sees 0 capture stall (~0.3s once, cleanly restores counts/stats/position afterward).
+    if (e->warmup_graphs && e->graph_on && e->xray.stamp == 0) {
+        const double tw = now_s();
+        const bool prev_fr = e->xray.tier_freeze;
+        const std::vector<float> saved_c = e->counts, saved_cs = e->counts_slow;
+        e->xray.tier_freeze = true;
+        int dummy[VMAX] = {1, 1, 1, 1};
+        (void)forward(e, dummy, 1, nullptr);
+        for (int T = 2; T <= VMAX; T++) {
+            int am[VMAX];
+            (void)forward_rows(e, dummy, T, am);
+            accept(e, 0);
+        }
+        if (e->mtp) {
+            for (int T = 1; T <= VMAX; T++) {
+                (void)mtp_pass(e, dummy, T, 0, 0);
+                mtp_kv_update(e, dummy, T, 0, 0);
+            }
+        }
+        reset(e);
+        e->counts = saved_c;
+        e->counts_slow = saved_cs;
+        e->tok_since_rebalance = 0;
+        e->tok_since_save = 0;
+        e->ver_uncommitted = false;
+        e->lane.jobs_done.store(0, std::memory_order_relaxed);
+        e->lane.experts_done.store(0, std::memory_order_relaxed);
+        e->lane.ns_busy.store(0, std::memory_order_relaxed);
+        e->lane.pairs_cpu.store(0, std::memory_order_relaxed);
+        e->lane.pairs_all.store(0, std::memory_order_relaxed);
+        e->lane.drafter_misses.store(0, std::memory_order_relaxed);
+        e->lane.drafter_total.store(0, std::memory_order_relaxed);
+        e->xray.tier_freeze = prev_fr;
+        e->xray.reset_stats();
+        if (cfg.verbose) fprintf(stderr, "[m5] CUDA graphs pre-warmed in %.2fs (T=1..%d%s)\n", now_s() - tw, VMAX, e->mtp ? " + MTP" : "");
+    }
+    if (cfg.verbose) fprintf(stderr, "[m5] ready in %.1fs (TP=%d, max_ctx %d, chunk %d, %d lane threads, dec_ar=%s, pf_ar=%s)\n",
+                             now_s() - t0, R, e->cfg.max_ctx, e->cfg.max_chunk, L.nth,
+                             use_p2p_dec ? "p2p" : "host",
+                             (e->p2p && e->pf_comm_p2p) ? "p2p-ring" : "host-avx2");
     return e;
 }
 
@@ -2306,18 +2789,24 @@ void destroy(Engine* e) {
     e->cv.notify_all();
     for (auto& t : e->workers) t.join();
     e->lane.stop();
+    m5_xray_free_gpu(e);
+    for (int r = 0; r < (int)e->rk.size(); r++) {
+        if (cudaSetDevice(e->rk[r].dev) == cudaSuccess) {
+            e->rk[r].arena.free_all();
+        }
+    }
     delete e;  // process exit frees the rest
 }
 
 // ---------- forward ----------
 static void gemm(Rank& K, const bf16* X, int ldx, const bf16* W, int N, int Kd, float* Y, int ldy, int M, float beta) {
     static const bool own = env_i("M5_BF_GEMV", 1) != 0;
-    if (own && M <= 2 && Kd % 32 == 0 && ldx % 8 == 0 && (size_t)M * Kd * 2 <= 48 * 1024) { k_bf_gemv(X, ldx, W, N, Kd, Y, ldy, M, beta, K.st); return; }
+    if (own && M <= 4 && Kd % 32 == 0 && ldx % 8 == 0 && (M > 2 || (size_t)M * Kd * 2 <= 48 * 1024)) { k_bf_gemv(X, ldx, W, N, Kd, Y, ldy, M, beta, K.st); return; }
     const float alpha = 1.f;
     CB(cublasGemmEx(K.cb, CUBLAS_OP_T, CUBLAS_OP_N, N, M, Kd, &alpha, W, CUDA_R_16BF, Kd, X, CUDA_R_16BF, ldx, &beta, Y, CUDA_R_32F, ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
-// y = x W^T for a trunk weight: INT8 (GEMV for M <= 8; BF16 hi + lo GEMMs for prefill) or plain BF16 (cuBLAS)
+// y = x W^T for a trunk weight: INT8 (GEMV for M <= 8; BF16 hi (+ optional lo) GEMM for prefill) or plain BF16 (cuBLAS)
 static void lin(Rank& K, const bf16* X, int ldx, const bf16* Wb, const Q8& Wq, int N, int Kd, float* Y, int ldy, int M, float beta = 0.f) {
     if (!Wq.q) { gemm(K, X, ldx, Wb, N, Kd, Y, ldy, M, beta); return; }
     if (M <= 8) {
@@ -2326,21 +2815,32 @@ static void lin(Rank& K, const bf16* X, int ldx, const bf16* Wb, const Q8& Wq, i
         return;
     }
     if ((size_t)N * Kd > K.wtmp_n || !K.wtmp) { fprintf(stderr, "[m5] INT8 GEMM of %d rows without the prefill slab\n", M); abort(); }
+    static const bool pf_hi_only = env_i("M5_W8_PF_HI", 1) != 0;
     if (Wq.frag) k_w8_dequant_frag(Wq.q, Wq.s, N, Kd, 0, K.wtmp, K.st);
     else k_w8_dequant(Wq.q, Wq.s, N, Kd, 0, K.wtmp, K.st);
     gemm(K, X, ldx, K.wtmp, N, Kd, Y, ldy, M, beta);
-    if (Wq.frag) k_w8_dequant_frag(Wq.q, Wq.s, N, Kd, 1, K.wtmp, K.st);
-    else k_w8_dequant(Wq.q, Wq.s, N, Kd, 1, K.wtmp, K.st);
-    gemm(K, X, ldx, K.wtmp, N, Kd, Y, ldy, M, 1.f);
+    if (!pf_hi_only) {
+        if (Wq.frag) k_w8_dequant_frag(Wq.q, Wq.s, N, Kd, 1, K.wtmp, K.st);
+        else k_w8_dequant(Wq.q, Wq.s, N, Kd, 1, K.wtmp, K.st);
+        gemm(K, X, ldx, K.wtmp, N, Kd, Y, ldy, M, 1.f);
+    }
 }
 // Closed-loop hybrid prefill calibration (called on r==0 BEFORE pf_bar so all R ranks read identical updated estimates).
-static void pf_adapt_update(Engine* e, const Rank& K, double actual_gpu_us, double actual_cpu_us) {
+static void pf_adapt_update(Engine* e, const Rank& K, double actual_gpu_us, double actual_cpu_us, double actual_head_us = 0.0) {
     if (!e->pf_adaptive) return;
+    if (K.pf_was_early && actual_head_us > 500.0) {
+        const int mk = K.pf_mix_kind & 1;
+        const float clamped = std::clamp((float)actual_head_us, 1000.f, 250000.f);
+        e->pf_headstart_us[mk] = (e->pf_headstart_us[mk] > 100.f) ? (0.75f * e->pf_headstart_us[mk] + 0.25f * clamped) : clamped;
+    }
+    const double total_win_us = actual_gpu_us + (K.pf_was_early ? actual_head_us : 0.0);
     if (K.pf_ncpu_exp > 0 && K.pf_cpu_pred_raw_us > 100.f && actual_cpu_us > 50.0) {
-        const float obs = std::clamp((float)(actual_cpu_us / (double)K.pf_cpu_pred_raw_us), 0.25f, 12.0f);
-        e->pf_cpu_scale = 0.70f * e->pf_cpu_scale + 0.30f * obs;
-        if (actual_cpu_us > 0.90 * actual_gpu_us && actual_gpu_us > 500.0) {
-            e->pf_cpu_scale = std::clamp(std::max(e->pf_cpu_scale, obs * 1.15f), 0.25f, 12.0f);
+        const float obs = std::clamp((float)(actual_cpu_us / (double)K.pf_cpu_pred_raw_us), 0.08f, 12.0f);
+        const float alpha = (e->pf_adapt_n < 4) ? 0.55f : 0.30f;
+        e->pf_cpu_scale = (1.0f - alpha) * e->pf_cpu_scale + alpha * obs;
+        e->pf_adapt_n++;
+        if (actual_cpu_us > 0.90 * total_win_us && total_win_us > 500.0) {
+            e->pf_cpu_scale = std::clamp(std::max(e->pf_cpu_scale, obs * 1.15f), 0.08f, 12.0f);
         }
     }
     if (K.pf_ncold_gpu >= 16 && actual_gpu_us > 500.0) {
@@ -2428,6 +2928,184 @@ static void allreduce_pf(Engine* e, Rank& K, int r, const float* part, float* ou
     CK(cudaStreamWaitEvent(K.st, K.ev_pf_done, 0));
     if (use_bf16) k_bf_to_f32(K.ar_bf, n, out, K.st);
 }
+// Topology-Optimal Full-Shard Async Ring PeerDMA Prefill AllReduce (zero permanent VRAM: reuses K.qkvz inside K.pfr!).
+// Hop 0 sends BF16 when use_bf16=true (-11.1% PCIe bytes, 0 double-rounding, KL < 1e-4), zero extra D2D copies on Step 0
+// and All-Gather, full-shard single stripe (eliminating stripe drain bubbles), and 4-rank parallel overlapped add_cpu H2D!
+static void allreduce_pf_p2p_ring(Engine* e, Rank& K, int r, const float* part, float* out, int n,
+                                  bool use_bf16, const float* add_cpu = nullptr) {
+    const int R = e->R;
+    const int k = K.ring_pos, dst_r = K.ring_nxt, prv_r = K.ring_prv;
+    Rank& Dst = e->rk[dst_r];
+    Rank& Prv = e->rk[prv_r];
+    const size_t shard_b = (e->min_qkvz_bytes / 3) & ~(size_t)255;
+    uint8_t* base_buf = reinterpret_cast<uint8_t*>(K.qkvz);
+    uint8_t* dst_buf = reinterpret_cast<uint8_t*>(Dst.qkvz);
+    uint8_t* tx = base_buf;
+    uint8_t* rx[2] = {base_buf + shard_b, base_buf + 2 * shard_b};
+    uint8_t* dst_rx[2] = {dst_buf + shard_b, dst_buf + 2 * shard_b};
+
+    // Ensure every rank's K.st has finished reading/writing K.qkvz (e.g. gdp_out) BEFORE any peer PeerDMAs into it!
+    CK(cudaEventRecord(K.ev_rx_free[0], K.st));
+    CK(cudaEventRecord(K.ev_rx_free[1], K.st));
+
+    // Hybrid CPU MoE (exact FP32): rank 0 waits CPU lane (0 ms when early-dispatched!) and harvests exact GPU event
+    // timings from the previous MoE layer (already completed, 0 cudaStreamSynchronize!) BEFORE pf_bar so ALL R ranks stay bit-identical!
+    if (!use_bf16 && (add_cpu || K.pf_t_moe0 > 0.0)) {
+        if (r == 0) {
+            if (add_cpu) e->lane.wait_pf_moe();
+            if (K.pf_have_prev_ev && cudaEventQuery(K.ev_pf_t2) == cudaSuccess) {
+                float head_ms = 0.f, moe_ms = 0.f;
+                if (K.pf_prev_early && cudaEventElapsedTime(&head_ms, K.ev_pf_t0, K.ev_pf_t1) != cudaSuccess) head_ms = 0.f;
+                if (cudaEventElapsedTime(&moe_ms, K.ev_pf_t1, K.ev_pf_t2) != cudaSuccess) moe_ms = 0.f;
+                Rank tmpK;
+                tmpK.pf_was_early = K.pf_prev_early;
+                tmpK.pf_mix_kind = K.pf_prev_mix_kind;
+                tmpK.pf_nhot_gpu = K.pf_prev_nhot;
+                tmpK.pf_ncold_gpu = K.pf_prev_ncold;
+                tmpK.pf_ncpu_exp = K.pf_prev_ncpu;
+                tmpK.pf_cpu_pred_raw_us = K.pf_prev_cpu_pred;
+                if (moe_ms > 0.5f) pf_adapt_update(e, tmpK, (double)moe_ms * 1000.0, K.pf_prev_cpu_us, (double)head_ms * 1000.0);
+                K.pf_have_prev_ev = false;
+            }
+            if (K.pf_t_moe0 > 0.0) {
+                K.pf_prev_early = K.pf_was_early;
+                K.pf_prev_mix_kind = K.pf_mix_kind;
+                K.pf_prev_nhot = K.pf_nhot_gpu;
+                K.pf_prev_ncold = K.pf_ncold_gpu;
+                K.pf_prev_ncpu = K.pf_ncpu_exp;
+                K.pf_prev_cpu_pred = K.pf_cpu_pred_raw_us;
+                K.pf_prev_cpu_us = add_cpu ? (double)e->lane.last_pf_cpu_ns.load(std::memory_order_acquire) * 1e-3 : 0.0;
+                K.pf_have_prev_ev = true;
+                K.pf_t_moe0 = 0.0;
+            }
+        }
+    }
+    e->pf_bar.wait(R);
+
+    const size_t eb_ag = use_bf16 ? 2 : 4;
+    const size_t max_sh_el = (shard_b / 4) & ~(size_t)7;
+    const size_t stripe_el = (size_t)R * (max_sh_el > 16 ? (max_sh_el - 16) : max_sh_el);
+    bool first_stripe = true;
+    for (size_t off = 0; off < (size_t)n; off += stripe_el) {
+        const size_t len = std::min(stripe_el, (size_t)n - off);
+        size_t sh_off[MAXG + 1];
+        sh_off[0] = off;
+        for (int i = 1; i < R; i++) sh_off[i] = off + (((len * (size_t)i) / (size_t)R) & ~(size_t)7);
+        sh_off[R] = off + len;
+        auto sh_len = [&](int idx) -> size_t { return sh_off[idx + 1] - sh_off[idx]; };
+        auto blk_of = [](size_t m) -> int { return std::min<int>(512, std::max<int>(64, (int)((m + 255) / 256))); };
+
+        const int owned = (k + 1) % R;
+        const size_t own_len = sh_len(owned);
+        // Overlap each rank's 1/R shard of add_cpu H2D on K.cst with Phase 1 Reduce-Scatter on K.st!
+        if (!use_bf16 && add_cpu && own_len) {
+            if (!first_stripe) CK(cudaStreamWaitEvent(K.cst, K.ev_pf_rows, 0));
+            CK(cudaMemcpyAsync(K.upd, add_cpu + sh_off[owned], own_len * 4, cudaMemcpyHostToDevice, K.cst));
+            CK(cudaEventRecord(K.ev_pf_done, K.cst));
+            CK(cudaEventRecord(K.ev_pf_cpu_h2d[K.pf_cpu_slot], K.cst));
+            K.pf_cpu_h2d_live[K.pf_cpu_slot] = true;
+        }
+        first_stripe = false;
+
+        // Phase 1: Reduce-Scatter (R - 1 hops; Hop 0 BF16 when use_bf16=true, Hops 1..R-2 exact FP32!)
+        for (int step = 0; step < R - 1; step++) {
+            const int sidx = (k - step + R) % R;
+            const size_t slen = sh_len(sidx);
+            const int sl = step & 1;
+            const void* send_ptr = tx;
+            size_t hop_b = slen * 4;
+            if (step == 0) {
+                if (use_bf16) {
+                    if (slen) k_f32_to_bf(part + sh_off[sidx], (int)slen, reinterpret_cast<bf16*>(tx), K.st);
+                    hop_b = slen * 2;
+                } else {
+                    send_ptr = part + sh_off[sidx];  // direct PeerDMA from part (0 D2D copy!)
+                }
+            } else {
+                const int psl = (step - 1) & 1;
+                CK(cudaStreamWaitEvent(K.st, Prv.ev_hop[psl], 0));
+                if (slen) {
+                    if (use_bf16 && step == 1)
+                        k_m5_ring_acc_bf16_to_f32<<<blk_of(slen), 256, 0, K.st>>>(
+                            part + sh_off[sidx], reinterpret_cast<const bf16*>(rx[psl]), reinterpret_cast<float*>(tx), slen);
+                    else if (use_bf16)
+                        k_m5_ring_acc_bf16in_f32_to_tx<<<blk_of(slen), 256, 0, K.st>>>(
+                            part + sh_off[sidx], reinterpret_cast<const float*>(rx[psl]), reinterpret_cast<float*>(tx), slen);
+                    else
+                        k_m5_ring_acc_f32_to_tx<<<blk_of(slen), 256, 0, K.st>>>(
+                            part + sh_off[sidx], reinterpret_cast<const float*>(rx[psl]), reinterpret_cast<float*>(tx), slen);
+                }
+                CK(cudaEventRecord(K.ev_rx_free[psl], K.st));
+                e->pf_bar.wait(R);
+            }
+            CK(cudaStreamWaitEvent(K.st, Dst.ev_rx_free[sl], 0));
+            if (slen) CK(cudaMemcpyPeerAsync(dst_rx[sl], Dst.dev, send_ptr, K.dev, hop_b, K.st));
+            CK(cudaEventRecord(K.ev_hop[sl], K.st));
+            e->pf_bar.wait(R);
+        }
+
+        // Phase 2: Final exact FP32 reduce of owned shard (+ fused overlapped add_cpu shard!) + All-Gather
+        {
+            const int psl = (R - 2) & 1;
+            CK(cudaStreamWaitEvent(K.st, Prv.ev_hop[psl], 0));
+            if (!use_bf16 && add_cpu && own_len) CK(cudaStreamWaitEvent(K.st, K.ev_pf_done, 0));
+            if (own_len) {
+                if (use_bf16 && R == 2)
+                    k_m5_ring_final_bf16_to_bf16<<<blk_of(own_len), 256, 0, K.st>>>(
+                        part + sh_off[owned], reinterpret_cast<const bf16*>(rx[psl]), out + sh_off[owned], reinterpret_cast<bf16*>(tx), own_len);
+                else if (use_bf16)
+                    k_m5_ring_final_f32_to_bf16<<<blk_of(own_len), 256, 0, K.st>>>(
+                        part + sh_off[owned], reinterpret_cast<const float*>(rx[psl]), out + sh_off[owned], reinterpret_cast<bf16*>(tx), own_len);
+                else if (add_cpu)
+                    k_m5_ring_final_f32_add3<<<blk_of(own_len), 256, 0, K.st>>>(
+                        part + sh_off[owned], reinterpret_cast<const float*>(rx[psl]), K.upd, out + sh_off[owned], reinterpret_cast<float*>(tx), own_len);
+                else
+                    k_m5_ring_final_f32<<<blk_of(own_len), 256, 0, K.st>>>(
+                        part + sh_off[owned], reinterpret_cast<const float*>(rx[psl]), out + sh_off[owned], reinterpret_cast<float*>(tx), own_len);
+            }
+            if (!use_bf16 && add_cpu && own_len) CK(cudaEventRecord(K.ev_pf_rows, K.st));
+            CK(cudaEventRecord(K.ev_rx_free[psl], K.st));
+            e->pf_bar.wait(R);
+        }
+        // All-Gather (R - 1 hops; Steps 1..R-2 PeerDMA directly from rx[psl] -> dst_rx[sl], zero D2D copy!)
+        for (int step = 0; step < R - 1; step++) {
+            const int sidx = (k + 1 - step + R) % R;
+            const size_t slen = sh_len(sidx);
+            const int sl = (R - 1 + step) & 1;
+            if (step == 0) {
+                CK(cudaStreamWaitEvent(K.st, Dst.ev_rx_free[sl], 0));
+                if (slen) CK(cudaMemcpyPeerAsync(dst_rx[sl], Dst.dev, tx, K.dev, slen * eb_ag, K.st));
+                CK(cudaEventRecord(K.ev_hop[sl], K.st));
+                e->pf_bar.wait(R);
+            } else {
+                const int psl = (R - 1 + step - 1) & 1;
+                CK(cudaStreamWaitEvent(K.st, Prv.ev_hop[psl], 0));
+                CK(cudaStreamWaitEvent(K.st, Dst.ev_rx_free[sl], 0));
+                if (slen) {
+                    if (use_bf16) k_bf_to_f32(reinterpret_cast<const bf16*>(rx[psl]), (int)slen, out + sh_off[sidx], K.st);
+                    else CK(cudaMemcpyAsync(out + sh_off[sidx], rx[psl], slen * 4, cudaMemcpyDeviceToDevice, K.st));
+                    CK(cudaMemcpyPeerAsync(dst_rx[sl], Dst.dev, rx[psl], K.dev, slen * eb_ag, K.st));
+                }
+                CK(cudaEventRecord(K.ev_rx_free[psl], K.st));
+                CK(cudaEventRecord(K.ev_hop[sl], K.st));
+                e->pf_bar.wait(R);
+            }
+        }
+        // Final All-Gather unpack of last received shard
+        {
+            const int sidx = (k + 2) % R;
+            const size_t slen = sh_len(sidx);
+            const int psl = (2 * R - 3) & 1;
+            CK(cudaStreamWaitEvent(K.st, Prv.ev_hop[psl], 0));
+            if (slen) {
+                if (use_bf16) k_bf_to_f32(reinterpret_cast<const bf16*>(rx[psl]), (int)slen, out + sh_off[sidx], K.st);
+                else CK(cudaMemcpyAsync(out + sh_off[sidx], rx[psl], slen * 4, cudaMemcpyDeviceToDevice, K.st));
+            }
+            CK(cudaEventRecord(K.ev_rx_free[psl], K.st));
+            e->pf_bar.wait(R);
+        }
+    }
+}
 // returns true when ep (the wide write of the result) ran inside the all-reduce kernel; out is then not written
 static bool allreduce(Engine* e, Rank& K, int r, const float* part, float* out, int n, int has_cpu, const WideEp* ep = nullptr,
                       const int* ncpu = nullptr, bool ar_bf = true, bool allow_pf = false) {
@@ -2454,7 +3132,9 @@ static bool allreduce(Engine* e, Rank& K, int r, const float* part, float* out, 
             }
             if (out != part) CK(cudaMemcpyAsync(out, part, (size_t)n * 4, cudaMemcpyDeviceToDevice, K.st));
             if (had_cpu) {
-                CK(cudaMemcpyAsync(K.upd, e->pf_lat_cpu, (size_t)n * 4, cudaMemcpyHostToDevice, K.st));
+                CK(cudaMemcpyAsync(K.upd, e->pf_lat_cpu[K.pf_cpu_slot], (size_t)n * 4, cudaMemcpyHostToDevice, K.st));
+                CK(cudaEventRecord(K.ev_pf_cpu_h2d[K.pf_cpu_slot], K.st));
+                K.pf_cpu_h2d_live[K.pf_cpu_slot] = true;
                 k_add_f32(out, K.upd, (size_t)n, K.st);
             }
             return false;
@@ -2473,10 +3153,16 @@ static bool allreduce(Engine* e, Rank& K, int r, const float* part, float* out, 
         else k_allreduce_cpu32(part, out, n, r, e->R, K.dseq, e->llf_dev[r], 2048, e->hb_dev[r], e->fl_dev[r], e->maxn, K.st);
         return false;
     }
-    // Prefill (T > dec_rows, K.ar_bf lent & CPU lane idle when gpu_pf): full-duplex pipelined DMA + AVX2 host reduce!
+    // Prefill (T > dec_rows): Full-Shard Topology-Optimal Async Ring PeerDMA (inside K.qkvz, 0 B permanent VRAM!)
     // Must never trigger for T <= dec_rows (when a CPU decode job owns e->lane and expects K.dseq to increment!).
+    if (!has_cpu && allow_pf && e->p2p && e->pf_comm_p2p && e->R > 1 && e->min_qkvz_bytes >= (3ULL << 20) && (n % 8 == 0)) {
+        const float* add_cpu = (!ar_bf && K.pf_has_cpu_moe) ? e->pf_lat_cpu[K.pf_cpu_slot] : nullptr;
+        if (!ar_bf) K.pf_has_cpu_moe = false;
+        allreduce_pf_p2p_ring(e, K, r, part, out, n, ar_bf && e->ar_dec, add_cpu);
+        return false;
+    }
     if (!has_cpu && allow_pf && e->pf_ar && e->R > 1 && K.ar_bf && e->rk[0].stg[0]) {
-        const float* add_cpu = (!ar_bf && K.pf_has_cpu_moe) ? e->pf_lat_cpu : nullptr;
+        const float* add_cpu = (!ar_bf && K.pf_has_cpu_moe) ? e->pf_lat_cpu[K.pf_cpu_slot] : nullptr;
         if (!ar_bf) K.pf_has_cpu_moe = false;
         allreduce_pf(e, K, r, part, out, n, ar_bf && e->ar_dec, add_cpu);
         return false;
@@ -2564,11 +3250,18 @@ static bool xchg_now(const Engine* e, int L) {
 static int attn_rounds(const Engine* e, int L) { return e->kv_uni ? (xchg_now(e, L) ? 1 : 0) : (xchg_now(e, L) ? 2 : 0); }
 static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& W, int T, int pos0, const int* dp, int L, cudaStream_t st, bool kv_only = false) {
     const int R = e->R, hq = K.hq, LDA = hq * HD + 2 * HD + IHD + IH;
+    const bool PA = (r == 0 && !dp && g_prof.on && T > e->dec_rows);
+    auto MA = [&](const char* n) { if (PA) g_prof.mark(n, st); };
             lin(K, K.hb_, D, W.wqkv, W.qwqkv, LDA, D, K.qkv, LDA, T);
+            MA("mqa_wqkv");
           if (e->kv_uni) {
             const int a = B.att, nr = e->u_nr, nc = e->u_nc_cur, lognc = e->u_lognc_cur;
             k_ukv_store(K.qkv, LDA, hq * HD, T, K.ukb[a], K.uvb[a], nr, nc, K.utag[a], e->uhk[a], e->uhv[a], pos0, dp, r, R, st);
-            k_ukv_ikey(K.qkv + hq * HD + 2 * HD, LDA, W.ikn_w, W.ikn_b, T, K.ikr[a], K.iks[a], e->u_irep, pos0, dp, r, R, K.iwt, st);
+            if (e->ik_i8)
+                k_ukv_ikey_i8(K.qkv + hq * HD + 2 * HD, LDA, W.ikn_w, W.ikn_b, T, reinterpret_cast<uint8_t*>(K.ikr[a]),
+                              reinterpret_cast<uint8_t*>(K.iks[a]), e->u_irep, pos0, dp, r, R, K.iwt, st);
+            else
+                k_ukv_ikey(K.qkv + hq * HD + 2 * HD, LDA, W.ikn_w, W.ikn_b, T, K.ikr[a], K.iks[a], e->u_irep, pos0, dp, r, R, K.iwt, st);
             if (kv_only) return;
             if (B.mtp && e->mtp_win) {
                 // Windowed MTP attention over the last ITOPK=2048 VRAM-ring rows (0 indexer/topk/xchg/fill, lossless main verify!)
@@ -2584,22 +3277,58 @@ static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& 
             if (sparse) {
                 k_layernorm_bf(K.hb_, W.iqn_w, W.iqn_b, T, D, IEPS, K.lnb, st);
                 lin(K, K.lnb, D, W.iwq, W.qiwq, IH * IHD, D, K.iq, IH * IHD, T);
+                MA("mqa_iq");
             }
             UkvCtl uc = K.uctl;
             uc.tag = K.utag[a];
             const bool direct_lc = (!B.mtp && sparse && !dp && nc > 0 && L <= nc && pos0 <= e->u_lc_contig);
             const int fsub = (direct_lc || (T > VMAX && nc > 0 && L <= nc)) ? ARB : e->u_fsub;
+            const bool p2p_xch = (!dp && T > e->dec_rows && xch && e->p2p && e->pf_comm_p2p && R > 1);
             for (int t0 = 0; t0 < T; t0 += ARB) {
                 const int tc = std::min(ARB, T - t0);
+                const int iter = t0 / ARB;
+                const int sl = iter & 1, prev_sl = (iter - 1) & 1;
                 if (sparse) {
-                    k_iscore_mma(K.iq + (size_t)t0 * IH * IHD, K.iwt + (size_t)t0 * IH, K.ikr[a], K.iks[a], e->u_irep, tc, pos0 + t0, dp, r, R, xch ? 1 : 0,
-                                 e->isc_ld, K.isc, st);
-                    k_topk_cand(K.isc, e->isc_ld, tc, pos0 + t0, dp, xch ? r : 0, xch ? R : 1, K.s1, st);
+                    if (p2p_xch && iter > 0) {
+                        for (int q = 0; q < R; q++)
+                            if (q != r) CK(cudaStreamWaitEvent(st, e->rk[q].ev_rx_free[prev_sl], 0));
+                    }
+                    const int n_loc_est = xch ? kv_local_n(pos0 + t0 + tc, r, R) : (pos0 + t0 + tc);
+                    const bool use_filt = (e->ik_i8 && e->ik_filt && !dp && T > e->dec_rows && n_loc_est > 24576 &&
+                                           K.qkvz != nullptr && K.qkvz_bytes >= iscore_filt_scratch_bytes(tc));
+                    if (use_filt) {
+                        k_iscore_i8_filt_topk(K.iq + (size_t)t0 * IH * IHD, K.iwt + (size_t)t0 * IH,
+                                              reinterpret_cast<const uint8_t*>(K.ikr[a]), reinterpret_cast<const uint8_t*>(K.iks[a]),
+                                              e->u_irep, tc, pos0 + t0, r, R, xch ? 1 : 0, e->isc_ld, K.isc, K.qkvz, K.s1,
+                                              K.uctl.stats ? (K.uctl.stats + 7) : nullptr, st);
+                        MA("mqa_iscore");
+                    } else {
+                        if (e->ik_i8)
+                            k_iscore_i8_mma(K.iq + (size_t)t0 * IH * IHD, K.iwt + (size_t)t0 * IH,
+                                            reinterpret_cast<const uint8_t*>(K.ikr[a]), reinterpret_cast<const uint8_t*>(K.iks[a]),
+                                            e->u_irep, tc, pos0 + t0, dp, r, R, xch ? 1 : 0, e->isc_ld, K.isc, st);
+                        else
+                            k_iscore_mma(K.iq + (size_t)t0 * IH * IHD, K.iwt + (size_t)t0 * IH, K.ikr[a], K.iks[a], e->u_irep, tc, pos0 + t0, dp, r, R,
+                                         xch ? 1 : 0, e->isc_ld, K.isc, st);
+                        MA("mqa_iscore");
+                        k_topk_cand(K.isc, e->isc_ld, tc, pos0 + t0, dp, xch ? r : 0, xch ? R : 1, K.s1, st);
+                    }
                     if (xch) {
-                        // Use host-merged prefill exchange ONLY when T > e->dec_rows (gpu_pf, CPU lane idle).
-                        // For T <= e->dec_rows (incl. T=5..8), k_route_decode already accounted for +1 K.dseq in 'plus'
-                        // and dispatched a decode job to e->lane; skipping k_xchg would deadlock allreduce(..., has_cpu=1)!
-                        if (!dp && T > e->dec_rows && e->pf_ar && R > 1 && e->pf_in[0][0]) {
+                        if (p2p_xch) {
+                            // Zero-sync async P2P all-gather of K.s1 -> K.g1 (0 cudaStreamSynchronize, 0 CPU e->lane contention!)
+                            CK(cudaEventRecord(K.ev_hop[sl], st));
+                            e->pf_bar.wait(R);
+                            const size_t xbytes = (size_t)tc * CW * sizeof(float);
+                            CK(cudaMemcpyAsync(K.g1 + (size_t)r * tc * CW, K.s1, xbytes, cudaMemcpyDeviceToDevice, st));
+                            for (int d = 1; d < R; d++) {
+                                const int q = (r + d) % R;
+                                CK(cudaStreamWaitEvent(st, e->rk[q].ev_hop[sl], 0));
+                                CK(cudaMemcpyPeerAsync(K.g1 + (size_t)q * tc * CW, K.dev, e->rk[q].s1, e->rk[q].dev, xbytes, st));
+                            }
+                            CK(cudaEventRecord(K.ev_rx_free[sl], st));
+                            e->pf_bar.wait(R);
+                            k_topk_merge_all(K.g1, tc, R, K.sel, K.nsel, st);
+                        } else if (!dp && T > e->dec_rows && e->pf_ar && R > 1 && e->pf_in[0][0]) {
                             xchg_merge_pf(e, K, r, tc, st);
                         } else {
                             k_xchg(K.s1, K.g1, tc, CW, 0, CW, 0, CW, r, R, K.dseq, e->hb_dev[r], e->fl_dev[r], e->maxn, K.ctr, st);
@@ -2608,6 +3337,7 @@ static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& 
                     } else {
                         k_topk_merge_all(K.s1, tc, 1, K.sel, K.nsel, st);
                     }
+                    MA("mqa_topk");
                 }
                 for (int u0 = 0; u0 < tc; u0 += fsub) {
                     const int un = std::min(fsub, tc - u0);
@@ -2615,12 +3345,15 @@ static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& 
                         k_mqa_uni(K.qkv + (size_t)(t0 + u0) * LDA, LDA, un, hq, K.ukb[a], K.uvb[a], nr, nc, K.uok, K.uov, e->uhk[a], e->uhv[a], pos0 + t0 + u0, dp,
                                   K.sel + (size_t)u0 * ITOPK, K.nsel + u0, 3, K.rpart, K.ob + (size_t)(t0 + u0) * hq * HD, st);
                     } else {
-                        if (sparse)
+                        if (sparse) {
                             k_ukv_fill(K.sel + (size_t)u0 * ITOPK, K.nsel + u0, un, T - t0 - u0, pos0 + t0 + u0, dp, nr, nc, lognc, e->u_no, uc, K.ukb[a],
                                        K.uvb[a], K.uok, K.uov, e->uhk[a], e->uhv[a], K.usrc, st);
+                            MA("mqa_fill");
+                        }
                         k_mqa_uni(K.qkv + (size_t)(t0 + u0) * LDA, LDA, un, hq, K.ukb[a], K.uvb[a], nr, nc, K.uok, K.uov, e->uhk[a], e->uhv[a], pos0 + t0 + u0, dp,
                                   K.usrc, K.nsel + u0, sparse ? 0 : 1, K.rpart, K.ob + (size_t)(t0 + u0) * hq * HD, st);
                     }
+                    MA("mqa_core");
                 }
             }
           } else if (e->kv_split) {
@@ -2728,12 +3461,14 @@ static void rank_forward(Engine* e, int r, int T, int pos0, FILE* dump, bool gra
     for (size_t b = 0; b < (size_t)e->nb_main; b++) {
         const Block& B = e->blocks[b];
         const BlockW& W = K.bw[b];
+        m5_xray_stamp_rec(e, r, (int)b, 0, st);
         if (!have) {
             k_wide_read_norm(K.streams, T, B.a_read, W.anorm, K.hb_, nullptr, st);
             if (B.ft == 'E') k_wide_read_norm(K.streams, T, B.s_read, W.snorm, K.scb, nullptr, st);
             M("read");
         }
         have = false;
+        bool early_pf = false;
         if (B.ft == 'E') {
             if (W.qdn.q) {  // [router logits (BF16 gate) | latent input (INT8)]
                 gemm(K, K.scb, D, W.down, NE, D, K.rlog, NE + LAT, T);
@@ -2752,6 +3487,23 @@ static void rank_forward(Engine* e, int r, int T, int pos0, FILE* dump, bool gra
                 if (K.pool && T <= e->dec_rows) k_moe_assign(K.rid, K.smap + (size_t)B.moe * NE, T, e->coop, K.pfl, r == 0 ? e->h_pfl : nullptr, st, moe_frag() ? K.mws : nullptr, K.xlat);
                 if (r == 0 && need_cpu)
                     k_publish_route(K.rid, K.rw, K.xlat, T, K.dseq, plus, B.moe, 0, e->h_ids, e->h_wts, e->h_xlat, e->job, st);
+            }
+            // Early-dispatch parallel-shortcut CPU hybrid prefill: start async D2H of routing + BF16 xlat right after router
+            // so 24 idle CPU cores run cold experts during the entire GDP/MQA + ar_mix + shared window!
+            // With zero-sync P2P candidate exchange (p2p_xch), e->lane is never touched during MQA -> unlocked on ALL 12 MQA blocks up to 4M!
+            early_pf = gpu_pf && e->pf_early && e->pf_hybrid && ((e->p2p && e->pf_comm_p2p) || e->R == 1) &&
+                       e->pf_xlat_bf && e->pf_lat_cpu[0] && T >= 64;
+            if (early_pf) {
+                if (r == 0) {
+                    k_f32_to_bf(K.xlat, T * LAT, K.xg, st);
+                    CK(cudaEventRecord(K.ev_pf_t0, st));
+                }
+                CK(cudaEventRecord(K.ev_route, st));
+                CK(cudaStreamWaitEvent(K.cst, K.ev_route, 0));
+                CK(cudaMemcpyAsync(K.h_ids, K.rid, (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost, K.cst));
+                CK(cudaMemcpyAsync(K.h_wts, K.rw, (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost, K.cst));
+                if (r == 0) CK(cudaMemcpyAsync(e->pf_xlat_bf, K.xg, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, K.cst));
+                CK(cudaEventRecord(K.ev_pf_route, K.cst));
             }
             M("router");
         }
@@ -2776,8 +3528,13 @@ static void rank_forward(Engine* e, int r, int T, int pos0, FILE* dump, bool gra
             attn_block(e, K, r, B, W, T, pos0, dp, L, st);
             M("mqa");
         }
+        if (early_pf) {
+            CK(cudaEventSynchronize(K.ev_pf_route));
+            moe_prefill_plan(e, K, r, B.moe, T, true, B.mt == '*');
+        }
         if (B.ft) ar_wide(e, K, r, T, B.a_wr, B.a_ret, 1, B.f_read, W.fnorm, K.fb, nullptr, nullptr, nullptr);
         else next_reads(b, B.a_wr, B.a_ret);
+        m5_xray_stamp_rec(e, r, (int)b, 1, st);
         M("ar_mix");
         if (B.ft) {
             if (B.ft == '-') {
@@ -2801,6 +3558,7 @@ static void rank_forward(Engine* e, int r, int T, int pos0, FILE* dump, bool gra
                 // During GPU prefill (gpu_pf) or CPU-lane-disabled decode, 100% of experts ran on GPU: skip CPU wait!
                 // Keep exact FP32 (ar_bf=false) on MoE latent all-reduce for zero accuracy loss!
                 allreduce(e, K, r, K.lat, K.lat, T * LAT, (gpu_pf || e->decode_no_cpu) ? 0 : 1, nullptr, nullptr, false, gpu_pf);
+                m5_xray_stamp_rec(e, r, (int)b, 2, st);
                 M("ar_lat_cpu");
                 k_rms_bf(K.lat, W.lnorm, T, LAT, EPS, K.latb, st);
                 lin(K, K.latb + K.nl0, LAT, W.up, W.qup, D, nl, K.part, D, T, 1.f);
@@ -2809,6 +3567,8 @@ static void rank_forward(Engine* e, int r, int T, int pos0, FILE* dump, bool gra
             next_reads(b, B.f_wr, B.f_ret);
             M("ar_ffn");
         }
+        m5_xray_stamp_rec(e, r, (int)b, 3, st);
+        m5_xray_beh_block(e, r, (int)b, K.streams, st);
         if (dump && r == 0) {
             std::vector<float> h((size_t)T * NS * D);
             CK(cudaMemcpyAsync(h.data(), K.streams, h.size() * 4, cudaMemcpyDeviceToHost, st));
@@ -2825,11 +3585,22 @@ static void rank_forward(Engine* e, int r, int T, int pos0, FILE* dump, bool gra
     CK(cudaMemcpyAsync(e->h_lstat + (size_t)r * VMAX * 4, K.lstat, (size_t)nh * 16, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(e->h_lcand + (size_t)r * VMAX * LCAND, K.lcand, sizeof(LogitCand) * (size_t)nh * LCAND, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(e->h_lncand + (size_t)r * VMAX, K.lncand, sizeof(int) * (size_t)nh, cudaMemcpyDeviceToHost, st));
-    if (!graph || e->force_logits)
+    if (!graph || e->force_logits || e->xray.beh_on)
         CK(cudaMemcpy2DAsync(e->h_logits + nv0, (size_t)VOCAB * 4, K.logits, (size_t)nv * 4, (size_t)nv * 4, nh, cudaMemcpyDeviceToHost, st));
     M("head");
     if (!graph) CK(cudaStreamSynchronize(st));
     if (P) g_prof.flush();
+    if (r == 0 && !graph && e->ukv_stat && K.uctl.stats && T > e->dec_rows) {
+        unsigned long long s[8] = {};
+        CK(cudaMemcpy(s, K.uctl.stats, sizeof(s), cudaMemcpyDeviceToHost));
+        CK(cudaMemset(K.uctl.stats, 0, sizeof(s)));
+        const unsigned long long tot = s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6];
+        if (tot > 0) {
+            fprintf(stderr,
+                    "[m5][ukv_stat] tot=%llu ring=%.1f%% lc_hit=%.1f%% lc_fill=%llu(dup=%llu) ov_fill=%llu(dup=%llu) host_fb=%llu isc_bad=%llu\n",
+                    tot, 100.0 * s[0] / tot, 100.0 * s[1] / tot, s[2], s[3], s[4], s[5], s[6], s[7]);
+        }
+    }
 }
 // MTP drafter (single residual stream): x = mtp_linear([norm_e(emb) | norm_h(h)]); x += attn(attention_norm(x));
 // x += moe(ffn_norm(x)) + shared(ffn_norm(x)); out = mtp_norm(x); draft logits of the last row. Hidden rows in K.hsrc.
@@ -2925,6 +3696,17 @@ static void rank_mtp(Engine* e, int r, int T, int pos0, bool graph, int ffn = 1)
     M("m_head");
     if (!graph) CK(cudaStreamSynchronize(st));
     if (P) g_prof.flush();
+    if (r == 0 && !graph && e->ukv_stat && K.uctl.stats && T > e->dec_rows) {
+        unsigned long long s[8] = {};
+        CK(cudaMemcpy(s, K.uctl.stats, sizeof(s), cudaMemcpyDeviceToHost));
+        CK(cudaMemset(K.uctl.stats, 0, sizeof(s)));
+        const unsigned long long tot = s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6];
+        if (tot > 0) {
+            fprintf(stderr,
+                    "[m5][ukv_stat] tot=%llu ring=%.1f%% lc_hit=%.1f%% lc_fill=%llu(dup=%llu) ov_fill=%llu(dup=%llu) host_fb=%llu isc_bad=%llu\n",
+                    tot, 100.0 * s[0] / tot, 100.0 * s[1] / tot, s[2], s[3], s[4], s[5], s[6], s[7]);
+        }
+    }
 }
 static void rank_mtp_graph(Engine* e, int r, int pos0, int T) {
     Rank& K = e->rk[r];
@@ -3019,6 +3801,7 @@ static void pool_shrink(Engine* e, size_t bytes) {
 // Map pool chunks into the free VRAM above the margin (supports heterogeneous M5_TP_GROUPS; next rebalance fills empty slots).
 static void pool_grow(Engine* e) {
     if (e->vram_hold_bytes > 0) return;  // vision encoder holds a VRAM loan: never steal borrowed pages back until vram_release()!
+    if (!e->pend.empty()) admit_poll(e, true);  // commit any in-flight async uploads before growing/verifying slot maps
     const size_t CH = e->pool_chunk;
     const size_t margin = eff_margin(e);
     int ns_max = e->nmoe * NE;
@@ -3049,12 +3832,22 @@ static void pool_grow(Engine* e) {
 // keys above irep (8192-row pages), host K/V pages registered (32768 positions, 16 MB per K/V per layer)
 static void kv_fit_uni(Engine* e, int need, bool allow_lc = true) {
     need = std::min(need, e->cfg.max_ctx);
-    // Tiered lazy line cache: 0 (<=4K) -> 16K (<=16K) -> 32K (<=32K) -> u_nc (64K max). Zero hash collisions up to 64K!
+    // Tiered lazy line cache: 0 (<=4K) -> 16K -> 32K -> 64K -> 128K -> 256K (guarded so expert pool keeps >= 1536 slots!).
     int nc_t = e->u_nc_cur, lg_t = e->u_lognc_cur;
     if (allow_lc && need > (e->u_nr - RING_GUARD)) {
         int lg = std::min(14, e->u_lognc);
         while (lg < e->u_lognc && (1 << lg) < need) lg++;
-        if ((1 << lg) > nc_t) { nc_t = 1 << lg; lg_t = lg; }
+        if ((1 << lg) > nc_t) {
+            // Multi-rig safety: protect >=2560 expert slots before stepping to 512K+ line cache (and >=1536 for 128K-256K)
+            while (lg > 16 && (1 << lg) > e->u_nc_cur && e->nslots > 0) {
+                const size_t extra_b = (size_t)((1 << lg) - e->u_nc_cur) * HD * 4 * (size_t)e->natt;
+                const size_t drop_slots = extra_b / std::max<size_t>(e->expr_max, 1);
+                const int slot_floor = (lg >= 19) ? 2560 : 1536;
+                if (e->nslots >= (int)drop_slots + slot_floor) break;
+                lg--;
+            }
+            if ((1 << lg) > nc_t) { nc_t = 1 << lg; lg_t = lg; }
+        }
     }
     const bool grow_lc = nc_t > e->u_nc_cur;
     if (need <= e->kv_cap && !grow_lc) return;
@@ -3072,8 +3865,16 @@ static void kv_fit_uni(Engine* e, int need, bool allow_lc = true) {
     const int spl_t = std::max(e->u_spl, need > irep ? ((need - irep + KB * R - 1) / (KB * R) * KB + 8191) / 8192 * 8192 : 0);
     const int host_t = std::max(e->u_host, (need + 32767) / 32768 * 32768);
     const size_t g = vgran(e->rk[0].dev);
+    const size_t ik_rb = e->ik_row_b();
+    auto ik_al = [&](int rows) -> size_t { return rows > 0 ? (((size_t)rows * ik_rb + g - 1) / g * g) : 0; };
+    const size_t rep_need_b = ik_al(rep_t);
+    const size_t spl_need_b = ik_al(spl_t);
+    const size_t rep_cur_b = e->rk[0].ikrr[0].mapped;
+    const size_t spl_cur_b = e->rk[0].iksr[0].mapped;
     const size_t lc_delta_b = grow_lc ? (((size_t)(nc_t - e->u_nc_cur) * HD * 2 + g - 1) / g * g) : 0;
-    const size_t bytes = ((size_t)(rep_t - e->u_rep) + (size_t)(spl_t - e->u_spl)) * IHD * 2 * e->natt + 2 * lc_delta_b * e->natt;
+    const size_t bytes = ((rep_need_b > rep_cur_b ? rep_need_b - rep_cur_b : 0) +
+                          (spl_need_b > spl_cur_b ? spl_need_b - spl_cur_b : 0)) * (size_t)e->natt +
+                         2 * lc_delta_b * (size_t)e->natt;
     if (bytes && e->nslots > 0) {
         const size_t fmin = free_min(e);
         const size_t margin = eff_margin(e);
@@ -3088,8 +3889,8 @@ static void kv_fit_uni(Engine* e, int need, bool allow_lc = true) {
                 // Preserve existing [0..u_nc_cur-1] entries (since p & (nc_t-1) == p for p < u_nc_cur!); only clear new upper half
                 CK(cudaMemsetAsync(K.utag[i] + e->u_nc_cur, 0xff, (size_t)(nc_t - e->u_nc_cur) * 4, K.st));
             }
-            for (int p = e->u_rep; p < rep_t; p += 8192) vr_grow(K.ikrr[i], (size_t)8192 * IHD * 2, K.dev);
-            for (int p = e->u_spl; p < spl_t; p += 8192) vr_grow(K.iksr[i], (size_t)8192 * IHD * 2, K.dev);
+            while (K.ikrr[i].mapped < rep_need_b) vr_grow(K.ikrr[i], g, K.dev);
+            while (K.iksr[i].mapped < spl_need_b) vr_grow(K.iksr[i], g, K.dev);
         }
         if (grow_lc) {
             CK(cudaStreamSynchronize(K.st));
@@ -3194,12 +3995,14 @@ static void kv_trim(Engine* e) {
     if (e->kv_uni) {  // back to the first page of replicated keys and host rows; unmap lazy line cache & split keys
         ukv_rewind(e, 0);
         if (e->u_rep <= 8192 && e->u_spl == 0 && e->u_host <= 32768 && !e->u_lc_mapped) return;
+        const size_t g = vgran(e->rk[0].dev);
+        const size_t init_rep_b = ((size_t)8192 * e->ik_row_b() + g - 1) / g * g;
         pool_run(e, [&](int r) {
             Rank& K = e->rk[r];
             for (int i = 0; i < e->natt; i++) {
                 while (K.ukbr[i].h.size() > 1) vr_shrink_last(K.ukbr[i]);
                 while (K.uvbr[i].h.size() > 1) vr_shrink_last(K.uvbr[i]);
-                while (K.ikrr[i].h.size() > 1) vr_shrink_last(K.ikrr[i]);
+                while (K.ikrr[i].mapped > init_rep_b && K.ikrr[i].h.size() > 1) vr_shrink_last(K.ikrr[i]);
                 while (!K.iksr[i].h.empty()) vr_shrink_last(K.iksr[i]);
             }
             if (e->u_lc_mapped) {
@@ -3278,9 +4081,12 @@ static void lend(Engine* e, int T) {
     pool_run(e, [&](int r) {
         Rank& K = e->rk[r];
         CK(cudaStreamSynchronize(K.st));
-        vr_grow(K.pfr, bytes, K.dev);
+        vr_grow(K.pfr, bytes, K.dev, (e->p2p && e->R > 1) ? &e->dev_ids : nullptr);
         acts_bind(e, K, (char*)K.pfr.va, (size_t)T, true);
     });
+    e->min_qkvz_bytes = SIZE_MAX;
+    for (int r = 0; r < e->R; r++) e->min_qkvz_bytes = std::min(e->min_qkvz_bytes, e->rk[r].qkvz_bytes);
+    if (e->min_qkvz_bytes == SIZE_MAX) e->min_qkvz_bytes = 0;
     e->lent = true;
 }
 static void unlend(Engine* e) {
@@ -3359,6 +4165,22 @@ int forward(Engine* e, const int* tokens, int T, float* logits) {
     return forward_embeds(e, tokens, T, nullptr, nullptr, 0, logits);
 }
 int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, const uint16_t* img_emb, int n_img, float* logits) {
+    // Pause background NVMe .m5k disk writes while GPU+CPU forward is active (zero PCIe/I/O contention!)
+    struct BusyGuard {
+        Engine* eng;
+        bool track_pf;
+        BusyGuard(Engine* e_, bool pf) : eng(e_), track_pf(pf) {
+            eng->disk.set_busy(true);
+            if (track_pf) {
+                eng->pf_live_reused.store(eng->pos, std::memory_order_relaxed);
+                eng->pf_live_done.store(0, std::memory_order_release);
+            }
+        }
+        ~BusyGuard() {
+            if (track_pf) eng->pf_live_done.store(-1, std::memory_order_release);
+            eng->disk.set_busy(false);
+        }
+    } _busy_guard(e, T > e->dec_rows);
     // Commit any previous verify forward whose caller didn't invoke accept() (e.g., M5_PROF_ROWS)
     if (e->ver_uncommitted) commit_verify_counts(e, e->vrows > 0 ? e->vrows : VMAX);
     if (T > e->dec_rows && !e->pend.empty()) admit_poll(e, true);  // ensure K.cst is free before prefill DMA!
@@ -3370,14 +4192,29 @@ int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, cons
     if (T > e->dec_rows && e->kv_uni && e->pos + T <= e->cfg.max_ctx) {
         kv_fit(e, e->pos + T);
     }
-    const bool lend_now = std::min(T, e->cfg.max_chunk) > e->td && e->kv_dyn && !e->lent;
-    if (lend_now) lend(e, std::min(T, e->cfg.max_chunk));
+    // Auto-step down prefill chunk safely if huge KV context leaves tight VRAM headroom (never OOM at 4M!)
+    int eff_chunk = e->cfg.max_chunk;
+    if (T > e->dec_rows && e->kv_dyn && !e->lent && eff_chunk > 4096) {
+        const size_t fmin = free_min(e);
+        size_t pool_min = SIZE_MAX;
+        for (int r = 0; r < e->R; r++) pool_min = std::min(pool_min, e->rk[r].poolr.mapped);
+        const size_t avail = fmin + pool_min;
+        const size_t margin = eff_margin(e) + (128ULL << 20);
+        while (eff_chunk > 4096) {
+            size_t need_b = 0;
+            for (int r = 0; r < e->R; r++) need_b = std::max(need_b, acts_bind(e, e->rk[r], nullptr, (size_t)std::min(T, eff_chunk), true));
+            if (need_b + margin <= avail) break;
+            eff_chunk /= 2;
+        }
+    }
+    const bool lend_now = std::min(T, eff_chunk) > e->td && e->kv_dyn && !e->lent;
+    if (lend_now) lend(e, std::min(T, eff_chunk));
     while (done < T) {
         if (done > 0 && aborted(e)) {
             if (lend_now) unlend(e);
             return -5;
         }
-        const int n = std::min(T - done, e->cfg.max_chunk);
+        const int n = std::min(T - done, eff_chunk);
         if (e->pos + n > e->cfg.max_ctx) {
             if (lend_now) unlend(e);
             fprintf(stderr, "[m5] context full (%d)\n", e->cfg.max_ctx);
@@ -3390,8 +4227,14 @@ int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, cons
         const int p0 = e->pos;
         for (int r = 0; r < e->R; r++) *e->rk[r].hpos = p0;
         const bool ver = e->verify_next && n <= VMAX;
-        if (n <= (ver ? VMAX : 1) && !dump && !e->lent && e->graph_on) pool_run(e, [&](int r) { rank_decode_graph(e, r, p0, n); });
-        else pool_run(e, [&](int r) { rank_forward(e, r, n, p0, dump, false, ver); });
+        if (n <= (ver ? VMAX : 1) && !dump && !e->lent && e->graph_on && e->xray.stamp != 4)
+            pool_run(e, [&](int r) { rank_decode_graph(e, r, p0, n); });
+        else
+            pool_run(e, [&](int r) { rank_forward(e, r, n, p0, dump, false, ver); });
+        if (M5_XRAY_UNLIKELY(e->xray.stamp == 4 && n <= VMAX && e->xray.stamp_step < M5XrayState::STAMP_MAX_STEPS))
+            e->xray.stamp_step++;
+        if (M5_XRAY_UNLIKELY(e->xray.beh_on && n <= VMAX))
+            m5_xray_beh_logits_host(e, ver ? n : 1);
         e->vrows = ver ? n : 0;
         e->vpos = p0;
         e->last_n = n;
@@ -3418,6 +4261,7 @@ int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, cons
             e->hprev_pos = p0 + n - 1;
         } else e->hprev_pos = -1;
         done += n;
+        if (T > e->dec_rows) e->pf_live_done.store(done, std::memory_order_release);
         // Cold-start multi-chunk VRAM expert warmup: populate empty VRAM expert slots right after Chunk 1 (0 evictions!)
         // so Chunks 2..N immediately hit VRAM (~33% hit rate) instead of streaming 512/512 cold experts for the whole prompt!
         if (done < T && e->nslots > 0 && T > e->dec_rows && !e->counts_pf.empty()) {
@@ -3452,8 +4296,18 @@ int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, cons
                     e->counts_slow[i] += 0.5f * w;
                 }
             }
-            // Synchronous prefill rebalance (bounded <= 384 evictions on warm pool) so zero DMA leaks into decode!
-            rebalance(e, e->admit_prefill, false, &e->counts_pf, e->pf_min_hit);
+            // On cold-start warmup (<25% resident), populate the full pool once synchronously (parallel across all GPUs)
+            // so initial decode starts warm. On warm requests after unlend(), restore MTP floor + hottest admit_pf_sync
+            // synchronously (~110 ms), then immediately launch an overlapped async batch for the remaining empty slots!
+            int n_res = 0;
+            for (int s = 0; s < e->nslots; s++) if (e->slot_owner[s] >= 0) n_res++;
+            const int pf_sync_cap = (n_res < e->nslots / 4) ? 0 : e->admit_pf_sync;
+            rebalance(e, e->admit_prefill, false, &e->counts_pf, e->pf_min_hit, pf_sync_cap);
+            if (pf_sync_cap > 0 && e->admit_async && !e->bg_bound && e->admit_free_decode > 0) {
+                int n_free_rem = 0;
+                for (int s = 0; s < e->nslots; s++) if (e->slot_owner[s] < 0) n_free_rem++;
+                if (n_free_rem > 0) rebalance(e, 0, true, nullptr, 0, e->admit_free_decode);
+            }
             e->tok_since_rebalance = 0;
         } else if (!e->verify_next) {
             // Plain decode (T == 1): verify forwards trigger rebalance from accept() with accepted-only counts!
@@ -3469,7 +4323,7 @@ int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, cons
                     if (e->cfg.verbose && e->nslots != before) fprintf(stderr, "[m5] expert pool grew to %d slots per GPU (runtime margin %zu MB)\n", e->nslots, e->vmargin >> 20);
                 }
                 if (e->adm_bg) rebalance_bg(e, true);
-                else rebalance(e, e->admit_decode, e->admit_async);
+                else rebalance(e, e->admit_decode, e->admit_async, nullptr, 0, e->admit_free_decode);
                 e->tok_since_rebalance = 0;
             } else if (e->adm_bg) rebalance_bg(e, false);
         }
@@ -3708,7 +4562,7 @@ void accept(Engine* e, int a) {
                 if (e->cfg.verbose && e->nslots != before) fprintf(stderr, "[m5] expert pool grew to %d slots per GPU (runtime margin %zu MB)\n", e->nslots, e->vmargin >> 20);
             }
             if (e->adm_bg) rebalance_bg(e, true);
-            else rebalance(e, e->admit_decode, e->admit_async);
+            else rebalance(e, e->admit_decode, e->admit_async, nullptr, 0, e->admit_free_decode);
             e->tok_since_rebalance = 0;
         } else if (e->adm_bg) rebalance_bg(e, false);
     }
@@ -3876,15 +4730,38 @@ static bool seq_save_impl(Engine* e, int slot, std::vector<uint8_t>& blob) {
     });
     p += (size_t)(2 * natt) * kv_layer_b;
     // 4. Indexer keys [natt][pos][IHD] BF16 (replicated [0..n_rep) from rank 0 + split [u_irep..pos) gathered by KB=256 blocks)
+    // When M5_IK_I8=1, converts 144 B/row per-128-dim INT8 <-> 256 B/row BF16 seamlessly so .m5k files stay 100% format-compatible!
+    auto f32_to_bf16_cpu = [](float f) -> bf16 {
+        uint32_t w; memcpy(&w, &f, 4);
+        w += 0x7fffu + ((w >> 16) & 1u);
+        uint16_t u = (uint16_t)(w >> 16);
+        bf16 x; memcpy(&x, &u, 2);
+        return x;
+    };
+    auto ik_i8_to_bf16_row = [&](const uint8_t* src, bf16* dst) {
+        const int8_t* q = reinterpret_cast<const int8_t*>(src);
+        const float s = *reinterpret_cast<const float*>(src + IHD);
+        for (int d = 0; d < IHD; d++) dst[d] = f32_to_bf16_cpu((float)q[d] * s);
+    };
     uint8_t* ik_base = p;
     const size_t ik_layer_b = (size_t)pos * IHD * 2;
     const int n_rep = std::min(pos, e->u_irep);
     if (n_rep > 0) {
         CK(cudaSetDevice(e->rk[0].dev));
-        for (int i = 0; i < natt; i++) {
-            CK(cudaMemcpyAsync(ik_base + (size_t)i * ik_layer_b, e->rk[0].ikr[i], (size_t)n_rep * IHD * 2, cudaMemcpyDeviceToHost, e->rk[0].st));
+        if (e->ik_i8) {
+            std::vector<uint8_t> rtmp((size_t)n_rep * IK_I8_RB);
+            for (int i = 0; i < natt; i++) {
+                CK(cudaMemcpyAsync(rtmp.data(), e->rk[0].ikr[i], rtmp.size(), cudaMemcpyDeviceToHost, e->rk[0].st));
+                CK(cudaStreamSynchronize(e->rk[0].st));
+                bf16* dst = reinterpret_cast<bf16*>(ik_base + (size_t)i * ik_layer_b);
+                for (int row = 0; row < n_rep; row++) ik_i8_to_bf16_row(rtmp.data() + (size_t)row * IK_I8_RB, dst + (size_t)row * IHD);
+            }
+        } else {
+            for (int i = 0; i < natt; i++) {
+                CK(cudaMemcpyAsync(ik_base + (size_t)i * ik_layer_b, e->rk[0].ikr[i], (size_t)n_rep * IHD * 2, cudaMemcpyDeviceToHost, e->rk[0].st));
+            }
+            CK(cudaStreamSynchronize(e->rk[0].st));
         }
-        CK(cudaStreamSynchronize(e->rk[0].st));
     }
     if (pos > e->u_irep) {
         const int irep = e->u_irep;
@@ -3894,16 +4771,32 @@ static bool seq_save_impl(Engine* e, int slot, std::vector<uint8_t>& blob) {
             Rank& K = e->rk[r];
             const int n_spl = kv_local_n(pos, r, R) - irep / R;
             if (n_spl <= 0) return;
-            std::vector<bf16> tmp((size_t)n_spl * IHD);
-            for (int i = 0; i < natt; i++) {
-                CK(cudaMemcpyAsync(tmp.data(), K.iks[i], (size_t)n_spl * IHD * 2, cudaMemcpyDeviceToHost, K.st));
-                CK(cudaStreamSynchronize(K.st));
-                bf16* dst = reinterpret_cast<bf16*>(ik_base + (size_t)i * ik_layer_b);
-                for (int blk = r; blk < nblk; blk += R) {
-                    const int p0 = irep + blk * KB;
-                    const int len = std::min(KB, pos - p0);
-                    const int loc = (blk / R) * KB;
-                    memcpy(dst + (size_t)p0 * IHD, tmp.data() + (size_t)loc * IHD, (size_t)len * IHD * 2);
+            if (e->ik_i8) {
+                std::vector<uint8_t> tmp((size_t)n_spl * IK_I8_RB);
+                for (int i = 0; i < natt; i++) {
+                    CK(cudaMemcpyAsync(tmp.data(), K.iks[i], tmp.size(), cudaMemcpyDeviceToHost, K.st));
+                    CK(cudaStreamSynchronize(K.st));
+                    bf16* dst = reinterpret_cast<bf16*>(ik_base + (size_t)i * ik_layer_b);
+                    for (int blk = r; blk < nblk; blk += R) {
+                        const int p0 = irep + blk * KB;
+                        const int len = std::min(KB, pos - p0);
+                        const int loc = (blk / R) * KB;
+                        for (int j = 0; j < len; j++)
+                            ik_i8_to_bf16_row(tmp.data() + (size_t)(loc + j) * IK_I8_RB, dst + (size_t)(p0 + j) * IHD);
+                    }
+                }
+            } else {
+                std::vector<bf16> tmp((size_t)n_spl * IHD);
+                for (int i = 0; i < natt; i++) {
+                    CK(cudaMemcpyAsync(tmp.data(), K.iks[i], (size_t)n_spl * IHD * 2, cudaMemcpyDeviceToHost, K.st));
+                    CK(cudaStreamSynchronize(K.st));
+                    bf16* dst = reinterpret_cast<bf16*>(ik_base + (size_t)i * ik_layer_b);
+                    for (int blk = r; blk < nblk; blk += R) {
+                        const int p0 = irep + blk * KB;
+                        const int len = std::min(KB, pos - p0);
+                        const int loc = (blk / R) * KB;
+                        memcpy(dst + (size_t)p0 * IHD, tmp.data() + (size_t)loc * IHD, (size_t)len * IHD * 2);
+                    }
                 }
             }
         });
@@ -3981,7 +4874,24 @@ bool seq_load(Engine* e, const std::vector<uint8_t>& blob) {
         }
     });
     p += (size_t)(2 * natt) * kv_layer_b;
-    // 4. Indexer keys -> ikr (all ranks) + iks (split by KB=256 blocks)
+    // 4. Indexer keys -> ikr (all ranks) + iks (split by KB=256 blocks); quantizes BF16 -> per-128-dim INT8 on load when M5_IK_I8=1
+    auto bf16_to_f32_cpu = [](bf16 x) -> float {
+        uint16_t u; memcpy(&u, &x, 2);
+        uint32_t w = (uint32_t)u << 16;
+        float f; memcpy(&f, &w, 4);
+        return f;
+    };
+    auto ik_bf16_to_i8_row = [&](const bf16* src, uint8_t* dst) {
+        int8_t* q = reinterpret_cast<int8_t*>(dst);
+        float v[IHD], mx = 0.f;
+        for (int d = 0; d < IHD; d++) { v[d] = bf16_to_f32_cpu(src[d]); mx = std::max(mx, fabsf(v[d])); }
+        *reinterpret_cast<float*>(dst + IHD) = mx > 0.f ? (mx / 127.f) : 0.f;
+        const float inv = mx > 0.f ? (127.f / mx) : 0.f;
+        for (int d = 0; d < IHD; d++) {
+            const int qi = (int)lrintf(v[d] * inv);
+            q[d] = (int8_t)std::max(-127, std::min(127, qi));
+        }
+    };
     const uint8_t* ik_base = p;
     const size_t ik_layer_b = (size_t)pos * IHD * 2;
     const int n_rep = std::min(pos, e->u_irep);
@@ -3991,20 +4901,43 @@ bool seq_load(Engine* e, const std::vector<uint8_t>& blob) {
     pool_run(e, [&](int r) {
         Rank& K = e->rk[r];
         const int n_spl = tail > 0 ? (kv_local_n(pos, r, R) - irep / R) : 0;
-        std::vector<bf16> tmp(n_spl > 0 ? (size_t)n_spl * IHD : 0);
-        for (int i = 0; i < natt; i++) {
-            const bf16* src = reinterpret_cast<const bf16*>(ik_base + (size_t)i * ik_layer_b);
-            if (n_rep > 0) CK(cudaMemcpyAsync(K.ikr[i], src, (size_t)n_rep * IHD * 2, cudaMemcpyHostToDevice, K.st));
-            if (n_spl > 0) {
-                for (int blk = r; blk < nblk; blk += R) {
-                    const int p0 = irep + blk * KB;
-                    const int len = std::min(KB, pos - p0);
-                    const int loc = (blk / R) * KB;
-                    memcpy(tmp.data() + (size_t)loc * IHD, src + (size_t)p0 * IHD, (size_t)len * IHD * 2);
+        if (e->ik_i8) {
+            std::vector<uint8_t> rtmp(n_rep > 0 ? (size_t)n_rep * IK_I8_RB : 0);
+            std::vector<uint8_t> stmp(n_spl > 0 ? (size_t)n_spl * IK_I8_RB : 0);
+            for (int i = 0; i < natt; i++) {
+                const bf16* src = reinterpret_cast<const bf16*>(ik_base + (size_t)i * ik_layer_b);
+                if (n_rep > 0) {
+                    for (int row = 0; row < n_rep; row++) ik_bf16_to_i8_row(src + (size_t)row * IHD, rtmp.data() + (size_t)row * IK_I8_RB);
+                    CK(cudaMemcpyAsync(K.ikr[i], rtmp.data(), rtmp.size(), cudaMemcpyHostToDevice, K.st));
                 }
-                CK(cudaMemcpyAsync(K.iks[i], tmp.data(), (size_t)n_spl * IHD * 2, cudaMemcpyHostToDevice, K.st));
+                if (n_spl > 0) {
+                    for (int blk = r; blk < nblk; blk += R) {
+                        const int p0 = irep + blk * KB;
+                        const int len = std::min(KB, pos - p0);
+                        const int loc = (blk / R) * KB;
+                        for (int j = 0; j < len; j++)
+                            ik_bf16_to_i8_row(src + (size_t)(p0 + j) * IHD, stmp.data() + (size_t)(loc + j) * IK_I8_RB);
+                    }
+                    CK(cudaMemcpyAsync(K.iks[i], stmp.data(), stmp.size(), cudaMemcpyHostToDevice, K.st));
+                }
+                CK(cudaStreamSynchronize(K.st));
             }
-            CK(cudaStreamSynchronize(K.st));
+        } else {
+            std::vector<bf16> tmp(n_spl > 0 ? (size_t)n_spl * IHD : 0);
+            for (int i = 0; i < natt; i++) {
+                const bf16* src = reinterpret_cast<const bf16*>(ik_base + (size_t)i * ik_layer_b);
+                if (n_rep > 0) CK(cudaMemcpyAsync(K.ikr[i], src, (size_t)n_rep * IHD * 2, cudaMemcpyHostToDevice, K.st));
+                if (n_spl > 0) {
+                    for (int blk = r; blk < nblk; blk += R) {
+                        const int p0 = irep + blk * KB;
+                        const int len = std::min(KB, pos - p0);
+                        const int loc = (blk / R) * KB;
+                        memcpy(tmp.data() + (size_t)loc * IHD, src + (size_t)p0 * IHD, (size_t)len * IHD * 2);
+                    }
+                    CK(cudaMemcpyAsync(K.iks[i], tmp.data(), (size_t)n_spl * IHD * 2, cudaMemcpyHostToDevice, K.st));
+                }
+                CK(cudaStreamSynchronize(K.st));
+            }
         }
     });
     ukv_rewind(e, pos);
@@ -4141,6 +5074,23 @@ bool archive_save_ex(Engine* e, const int* toks, int n, int computed_toks, int s
         }
     }
     archive_pressure(e, blob_b);
+    // Hard MemAvailable safety guard (Wave 6A): refuse allocating multi-GB snapshot blobs if host RAM headroom
+    // after eviction would drop below ram_floor_gib (prevents 3M-4M Linux OOM-kill!).
+    {
+        const double need_gib = (double)blob_b / (double)(1ULL << 30);
+        const double floor_gib = std::max(e->ram_floor_gib, 12.0);
+        const double av_gib = mem_avail_gib();
+        if (av_gib > 0.0 && (av_gib - need_gib) < floor_gib) {
+            const double now = m5_disk::mono_ms();
+            if (now - e->arch_oom_log_ms > 30000.0) {
+                e->arch_oom_log_ms = now;
+                fprintf(stderr,
+                        "[m5] archive: skipping %.1f GiB snapshot (%d tok; MemAvailable %.1f GiB < %.1f GiB floor + need; keeping live KV safe)\n",
+                        need_gib, n, av_gib, need_gib + floor_gib);
+            }
+            return false;
+        }
+    }
     auto blob = std::make_shared<std::vector<uint8_t>>();
     if (!seq_save_impl(e, snap_slot, *blob)) return false;
     std::vector<int> tv(toks, toks + n);
@@ -4355,12 +5305,21 @@ void set_knob(Engine* e, const char* key, const char* val) {
     else if (eq("M5_CPU_SKIP")) e->lane.cpu_skip.store(atoi(val) != 0 ? 1 : 0, std::memory_order_relaxed);
     else if (eq("M5_CPU_FP32")) e->lane.use_fp32.store(atoi(val) != 0 ? 1 : 0, std::memory_order_relaxed);
     else if (eq("M5_CPU_VERIFY")) e->lane.verify.store(atoi(val) != 0 ? 1 : 0, std::memory_order_relaxed);
+    else if (eq("M5_CHECK_POOL")) e->check_pool = atoi(val);
+    else if (eq("M5_PF_COMM")) {
+        if (!strcmp(val, "host")) e->pf_comm_p2p = false;
+        else if (!strcmp(val, "p2p")) e->pf_comm_p2p = (e->p2p && e->R > 1 && e->min_qkvz_bytes >= (3ULL << 20));
+    }
+    else if (eq("M5_PF_EARLY")) e->pf_early = atoi(val) != 0;
+    else if (eq("M5_PF_EARLY_MAXFRAC")) e->pf_early_maxfrac = (float)atof(val);
     else if (eq("M5_ADMIT_ASYNC")) e->admit_async = atoi(val) != 0;
     else if (eq("M5_BG_BOUND")) e->bg_bound = atoi(val);
     else if (eq("M5_MTP_FLOOR")) {
         e->mtp_floor = atoi(val);
         if (e->mtp_floor > 0 && e->nslots > 0) rebalance(e, e->mtp_floor, false);
-    } else if (eq("M5_REBAL_EVERY")) e->rebal_every = std::max(1, atoi(val));
+    } else if (eq("M5_ADMIT_PF_SYNC")) e->admit_pf_sync = atoi(val);
+    else if (eq("M5_ADMIT_FREE")) e->admit_free_decode = atoi(val);
+    else if (eq("M5_REBAL_EVERY")) e->rebal_every = std::max(1, atoi(val));
     else if (eq("M5_ADMIT_DECODE")) e->admit_decode = atoi(val);
     else if (eq("M5_ADMIT_BG")) {
         e->adm_bg = atoi(val) != 0;
@@ -4378,9 +5337,15 @@ void set_knob(Engine* e, const char* key, const char* val) {
     else if (eq("M5_REBAL_HYST")) e->hyst = (float)atof(val);
     else if (eq("M5_MTP_COUNT_W")) e->mtp_cw = (float)atof(val);
     else if (eq("M5_GDP_CHUNK")) e->gdp_chunk = atoi(val) != 0;
-    else if (eq("M5_MTP_WIN") || eq("M5_AR_CPU")) {
+    else if (eq("M5_RELAYOUT_BLOCKS")) k_moe_set_relayout_blocks(atoi(val));
+    else if (eq("M5_DISK_PAUSE_BUSY")) {
+        e->disk_pause_busy = atoi(val) != 0;
+        e->disk.set_pause_on_busy(e->disk_pause_busy);
+    } else if (eq("M5_TIER_FREEZE")) e->xray.tier_freeze = atoi(val) != 0;
+    else if (eq("M5_MTP_WIN") || eq("M5_AR_CPU") || eq("M5_AR_WIDE")) {
         if (eq("M5_MTP_WIN")) e->mtp_win = atoi(val) != 0;
-        else e->ar_cpu = atoi(val);
+        else if (eq("M5_AR_CPU")) e->ar_cpu = atoi(val);
+        else e->fuse_wide = atoi(val);
         pool_run(e, [&](int r) {
             Rank& K = e->rk[r];
             for (auto& g : K.gx) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
@@ -4394,14 +5359,16 @@ void reload_knobs(Engine* e) {
     admit_poll(e, true);
     e->admit_async = env_i("M5_ADMIT_ASYNC", 1) != 0;
     e->bg_bound = env_i("M5_BG_BOUND", 0);
-    e->mtp_floor = env_i("M5_MTP_FLOOR", 0);
+    e->mtp_floor = env_i("M5_MTP_FLOOR", 256);
+    e->admit_pf_sync = env_i("M5_ADMIT_PF_SYNC", 512);
+    e->admit_free_decode = env_i("M5_ADMIT_FREE", 256);
     e->rebal_every = std::max(1, env_i("M5_REBAL_EVERY", 4));
     e->admit_decode = env_i("M5_ADMIT_DECODE", e->bg_bound ? 12 : 16);
     e->adm_bg = env_i("M5_ADMIT_BG", 1) != 0;
     e->dual_ema = env_i("M5_DUAL_EMA", 1) != 0;
-    e->ema_fast = getenv("M5_EMA_FAST") ? (float)atof(getenv("M5_EMA_FAST")) : 0.85f;
+    e->ema_fast = getenv("M5_EMA_FAST") ? (float)atof(getenv("M5_EMA_FAST")) : 0.75f;
     e->ema_slow = getenv("M5_EMA_SLOW") ? (float)atof(getenv("M5_EMA_SLOW")) : 0.96f;
-    e->ema_wslow = getenv("M5_EMA_WSLOW") ? (float)atof(getenv("M5_EMA_WSLOW")) : 0.50f;
+    e->ema_wslow = getenv("M5_EMA_WSLOW") ? (float)atof(getenv("M5_EMA_WSLOW")) : 0.20f;
     e->demand_boost = getenv("M5_DEMAND_BOOST") ? (float)atof(getenv("M5_DEMAND_BOOST")) : 2.0f;
     e->admit_prefill = env_i("M5_ADMIT_PREFILL", 384);
     e->pf_min_hit = env_i("M5_PF_MIN_HIT", 2);
@@ -4424,6 +5391,62 @@ void reload_knobs(Engine* e) {
         });
     }
     if (e->mtp_floor > 0 && e->nslots > 0) rebalance(e, e->mtp_floor, false);
+    if (const char* v = getenv("M5_RELAYOUT_BLOCKS"); v && *v) k_moe_set_relayout_blocks(atoi(v));
+    if (const char* v = getenv("M5_DISK_PAUSE_BUSY"); v && *v) {
+        e->disk_pause_busy = atoi(v) != 0;
+        e->disk.set_pause_on_busy(e->disk_pause_busy);
+    }
+    const bool prev_beh = e->xray.beh_on;
+    m5_xray_init_gpu(e);
+    if (e->xray.beh_on != prev_beh) set_copy_logits(e, e->xray.beh_on);
+}
+int prefill_progress(Engine* e, int* reused_out) {
+    if (!e) return -1;
+    const int d = e->pf_live_done.load(std::memory_order_acquire);
+    if (reused_out) *reused_out = e->pf_live_reused.load(std::memory_order_relaxed);
+    return d;
+}
+void set_tier_freeze(Engine* e, bool on) {
+    if (e) e->xray.tier_freeze = on;
+}
+std::string xray_summary(Engine* e) {
+    return e ? e->xray.summary_json() : "{}";
+}
+void xray_reset(Engine* e) {
+    if (e) e->xray.reset_stats();
+}
+bool xray_beh_on(Engine* e) {
+    return e ? e->xray.beh_on : false;
+}
+void xray_record_step(Engine* e, int R, int acc, int emit, double wall_ms, double draft_ms, int pos, bool is_lookup) {
+    if (e) e->xray.record_step(R, acc, emit, wall_ms, draft_ms, pos, is_lookup);
+}
+int verify_fixed_r(Engine* e, const int* toks, int R, int iters, double* out_ms) {
+    if (!e || !toks || R < 1 || R > VMAX || iters < 1) return -1;
+    const bool prev_fr = e->xray.tier_freeze;
+    e->xray.tier_freeze = true;
+    snapshot(e, 1);
+    int am[VMAX] = {};
+    // 2 warmup passes to capture CUDA graph for this R
+    for (int w = 0; w < 2; w++) {
+        restore(e, 1);
+        if (R == 1) (void)forward(e, toks, 1, nullptr);
+        else (void)forward_rows(e, toks, R, am);
+    }
+    std::vector<double> samples;
+    samples.reserve((size_t)iters);
+    for (int i = 0; i < iters; i++) {
+        restore(e, 1);
+        const double t0 = now_s();
+        if (R == 1) (void)forward(e, toks, 1, nullptr);
+        else (void)forward_rows(e, toks, R, am);
+        samples.push_back((now_s() - t0) * 1000.0);
+    }
+    restore(e, 1);
+    e->xray.tier_freeze = prev_fr;
+    std::sort(samples.begin(), samples.end());
+    if (out_ms) *out_ms = samples[samples.size() / 2];
+    return 0;
 }
 void set_coop(Engine* e, int c) {
     e->coop = c;

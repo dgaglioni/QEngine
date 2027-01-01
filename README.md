@@ -218,25 +218,9 @@ docker run -d --name qengine-hy4 --restart unless-stopped \
 # QEngine
 
 [Quick start](#quick-start) · [Supported models](#supported-models) · [Configuration](#configuration) · [Usage
-examples](#usage-examples) · [Documentation](#documentation) · [Buy me a coffee](https://buymeacoffee.com/bpx03)
-
-<p align="center">
-  <a href="https://buymeacoffee.com/bpx03"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="60"></a>
-  <br>
-  <sub>Built and tested on one home machine. If QEngine helps you, a coffee keeps it going.</sub>
-  <br><br>
-  <sub><b>🏆 Hall of Fame</b>: thank you to everyone who supports QEngine<br>
-  Hazelhof, bolhaskutya, Predictor Andrzej (also known as Jensen Huang and Sam Altman), HenryK, paul, voidwalker, cristianflorett, eddietheengineer, Jun, L2892, shaxs, zhanmu-tw and an anonymous supporter</sub>
-</p>
+examples](#usage-examples) · [Documentation](#documentation)
 
 QEngine runs large language models on your own NVIDIA cards (RTX 3000, 4000 and 5000 series), on Linux and Windows.
-
-<p align="center">
-  <a href="https://youtu.be/p_ROGwewRIw"><img src="docs/img/film-mistral-vs-glimmer.jpg" alt="Video: Mistral 5 Nano and Muse Glimmer 1.5 on one, two and three RTX 3090" width="640"></a>
-  <br>
-  <sub><b><a href="https://youtu.be/p_ROGwewRIw">Watch it run</a></b> (2:26): Mistral 5 Nano and Muse Glimmer 1.5 build a pagoda garden from the same prompt,<br>
-  on one, two and three RTX 3090. Which one would you choose?</sub>
-</p>
 
 **Models by the cards they need:**
 

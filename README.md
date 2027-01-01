@@ -1,8 +1,6 @@
 # Multi-GPU HPC Fork of QEngine
 
- **HPC-focused fork of [`bpx03/QEngine`](https://github.com/bpx03/QEngine)** engineered for multi-GPU Linux workstations and servers with **4× RTX 3090 (96 GB VRAM) or larger**, targeting **unquantized (native MXFP4/FP8/BF16) or INT6–INT8 quantized models** for peak throughput and numerical accuracy on **NVIDIA Ampere (`sm_86` / `sm_80`)**, while remaining portable and compatible across **Ada (`sm_89`)**, **Hopper (`sm_90`)**, and **Blackwell (`sm_120` + forward PTX)**.
-
-> Upstream `bpx03/QEngine`'s original README is preserved intact below the divider (`---`).
+**HPC-focused fork of [`bpx03/QEngine`](https://github.com/bpx03/QEngine)** engineered for multi-GPU Linux workstations and servers with **4× RTX 3090 (96 GB VRAM) or larger**, targeting **unquantized (native MXFP4/FP8/BF16) or INT6–INT8 quantized models** for peak throughput and numerical accuracy on **NVIDIA Ampere (`sm_86` / `sm_80`)**, while remaining portable and compatible across **Ada (`sm_89`)**, **Hopper (`sm_90`)**, and **Blackwell (`sm_120` + forward PTX)**.
 
 ## Highlights & Improvements Over Upstream QEngine
 
@@ -24,23 +22,25 @@
 
 9. **Multi-Rig Topology Portability, Dual Engram Placement (`--engram-ram 0|1`), Zero-Swap Guards & Unified Zero-VRAM-Tax Vision:** Portable `-mtune=generic` host binaries (`0` unauthorized baseline AVX instructions, verified via `objdump`), Intel hybrid P-core / E-core isolation with shared-core spin auto-disable (`spin_us=0`), upfront exact `RLIMIT_MEMLOCK` + zero-swap memory tiering, dual RAM-pinned vs. `O_DIRECT`/`io_uring` NVMe placement (`--engram-ram 0|1`) for models with large Engram/N-gram tables, and uniform zero-VRAM-tax multimodal vision (native FP32 CPU default + lazy on-demand CUDA block streaming with `0 MiB` permanent VRAM tax and full recovery health checks) across all supported vision models.
 
-## Quick Start — DeepSeek-V4.1-Flash (Native Lossless `--ckpt`)
+## Quick Start — DeepSeek-V4.1-Flash (Native Lossless `--ckpt`, up to `4M` Context)
 
 > *Quick Start currently covers **DeepSeek-V4.1-Flash-1214** and **Mistral 5 Flash (422B MXFP4)**; other model ports are being promoted sequentially onto this fork.*
 
 ### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`)
 
-Native `deepseek-ai/DeepSeek-V4.1-Flash-1214` is **476 GB** on disk (`268.95 GiB` MXFP4 routed experts + `183.11 GiB` native FP8 Engram weights + `5.72 GiB` Engram FP8 scales + `~11 GiB` dense/attention/head/vision/DSpark weights).
+Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` is **476 GB** on disk (no offline conversion needed): `268.95 GiB` native MXFP4 routed experts + `183.11 GiB` native FP8 Engram weights + `5.72 GiB` Engram FP8 scales + `~11 GiB` dense/attention/head/vision/DSpark weights.
 
 | Engram Mode | Flag | Minimum Host RAM | Recommended Host RAM (Zero-Swap) | Storage & Behavior |
 | :--- | :--- | :---: | :---: | :--- |
 | **Engram on NVMe (Default)** | `--engram-ram 0` | **`256 GiB`** | **`320–384 GiB`** | Fast NVMe required (`O_DIRECT` + `io_uring`, `5.72 GiB` FP8 scales preloaded in RAM). `256 GiB` runs in swap-tier mode (`~201 GiB` cold experts); `320–384 GiB` keeps all `268.95 GiB` MXFP4 host copies + `~17 GiB` hot-row `EgRowCache` in RAM (`0 B` swap, zero D2H traffic). |
 | **Engram in Host RAM (Opt-In)** | `--engram-ram 1` | **`448–512 GiB`** | **`512–768 GiB`** | Preloads the full **`183.11 GiB`** FP8 Engram tables into host RAM (`0` NVMe IOPS during inference), enforced behind a strict **`24 GiB` `MemAvailable` guard** (auto-falls back to NVMe + `EgRowCache` with `0 B` swap if RAM is insufficient). |
 
-- **GPUs:** 4× 24 GB NVIDIA GPUs (96 GB VRAM total; also supports 2–3 GPUs with more CPU offload). PCIe P2P recommended; non-P2P automatically falls back to write-through host-memory collectives.
-- **CPU & OS:** Linux x86-64 (AVX2 minimum; AVX-512 supported; scalar fallback included), NVIDIA driver supporting CUDA 13.1+, and Docker with `--security-opt seccomp=unconfined --ulimit memlock=-1 --init` (required for `io_uring` and pinned host arenas).
+- **GPUs:** `2–4` NVIDIA GPUs (Ampere `sm_80/86`, Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_120` + forward PTX). PCIe P2P enables zero-VRAM SM-posted prefill combine and persistent decode ring collectives automatically; non-P2P rigs fall back cleanly to write-through host-RAM collectives and per-card local CUDA VMM (`1M` default context, up to `4M` dynamic YaRN on both P2P and non-P2P).
+- **Measured Performance (4× RTX 3090 P2P, `290 W @ 1590 MHz`, EPYC 16C/32T DDR4):**
+  - **Decode:** `79.5 tok/s` narrative, **`97.0 tok/s`** code, **`43.9 tok/s`** @ `4.00M` (`4,187,063` tok, `13/13` / `78/78` virgin needles, `0 B` swap).
+  - **Prefill:** **`3,301 tok/s`** @ 10K, **`4,231 tok/s`** @ 90K, **`3,551 tok/s`** @ `1.00M` cold, **`2,111 tok/s`** @ `2.25M`, **`1,478–1,498 tok/s`** @ `3.99M`.
 
-### 1. Download Native Weights
+### 1. Download Weights
 
 ```bash
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
@@ -50,7 +50,7 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 ### 2. Build from Source (or Docker Image)
 
 ```bash
-# Multi-arch build (default: Ampere sm_80/86, Ada sm_89, Hopper sm_90, Blackwell sm_120 + PTX)
+# Multi-arch build (default: Ampere sm_80/86, Ada sm_89, Hopper sm_90, Blackwell sm_120 + forward PTX)
 cmake -S . -B build_dsv4 -DCMAKE_BUILD_TYPE=Release \
   -DQE_DSV4_CUDA_ARCHS="80;86;89;90;120"
 cmake --build build_dsv4 --target qdsv4 dsv4_run qe_hwprobe -j"$(nproc)"
@@ -59,7 +59,7 @@ cmake --build build_dsv4 --target qdsv4 dsv4_run qe_hwprobe -j"$(nproc)"
 Or build the Docker image directly:
 
 ```bash
-docker build -t qengine-hpc .                       # full multi-arch (80;86;89;90;120 + PTX for DSV4)
+docker build -t qengine-hpc .                       # full multi-arch (80;86;89;90;120 + PTX)
 docker build -t qengine-hpc --build-arg CUDA_ARCHS=86 --build-arg DSV4_CUDA_ARCHS=86 .  # faster RTX 3090-only build
 ```
 
@@ -84,16 +84,16 @@ docker run -d --name qengine-dsv4 --restart unless-stopped \
     --vision 1 --vision-device cpu
 ```
 
-- **First boot:** Runs Level 1 Hardware Profile (`~3.5 s`) + Level 2 Model Wisdom (`~0.4 s`) automatically and caches both under `/cache/perf_tuner/`; every subsequent boot reloads in **`< 1 ms`**. Pass `--recalibrate` (`--recalibrate-hw` / `--recalibrate-model`) to force re-tuning at any time.
+- **First boot:** Runs Level 1 Hardware Profile (`~3.5 s`) + Level 2 Model Wisdom (`MW_DSV4.1_1214`, `~0.4 s`) automatically and caches both under `/cache/perf_tuner/`; every subsequent boot reloads in **`< 1 ms`**. Pass `--recalibrate` (`--recalibrate-hw` / `--recalibrate-model`) to force re-tuning at any time.
 - **Endpoints:** OpenAI API at `http://localhost:8080/v1` (`/health`), live metrics & web dashboard at `http://localhost:9393/` (`/metrics`, `/api/stats`).
 
 ## Quick Start — Mistral 5 Flash (Native MXFP4 + W8A16 Trunk, up to `4M` Context)
 
-### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`, scales `TP=1..12`)
+### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`)
 
-Official `mistralai/NemoChonk-Flash-422B-A24B-Preview` is **240.5 GiB** on disk (no offline conversion needed; **no Engram/N-gram table**): `206.4 GiB` native MXFP4 routed experts (pinned in host RAM, ~34.5% hot-cached in VRAM via dynamic CUDA VMM) + `31.0 GiB` dense trunk (quantized on-the-fly to W8A16 INT8 in ~1.8 s on 4 GPUs, `M5_INT8=0` for pure BF16) + unified native **BF16** host-RAM KV cache (`~16.4 GiB` per `1M` tokens).
+Official `mistralai/NemoChonk-Flash-422B-A24B-Preview` is **240.5 GiB** on disk (no offline conversion needed; **no Engram/N-gram table**): `206.4 GiB` native MXFP4 routed experts + `31.0 GiB` dense trunk (quantized on-the-fly to W8A16 INT8 at load time, `M5_INT8=0` for pure BF16) + unified native **BF16** host-RAM KV cache (`~16.4 GiB` per `1M` tokens).
 
-| Context Target | Flag | Minimum Host RAM | Recommended Host RAM (Zero-Swap) | Notes |
+| Context Target | Flag | Minimum Host RAM | Recommended Host RAM (Zero-Swap) | Storage & Behavior |
 | :--- | :--- | :---: | :---: | :--- |
 | **Native `1M` Context (Default)** | `--max-ctx 1048576` | **`256 GiB`** | **`320–384 GiB`** | `206.4 GiB` pinned MXFP4 experts + `~16.4 GiB` BF16 KV (`1M`) + `--archive-gib 16..32` RAM archive (`0 B` swap). |
 | **Extended `2M–4M` Context (NoPE)** | `--max-ctx 4194304` | **`320 GiB`** | **`384 GiB+`** | Verified `13/13` (`78/78` needles) up to **`3.99M` (`4,185,146` tok)** with `0 B` host swap (`~65.5 GiB` BF16 KV at `4M`; hard `MemAvailable` guard protects live KV against snapshot OOM). |
@@ -103,18 +103,29 @@ Official `mistralai/NemoChonk-Flash-422B-A24B-Preview` is **240.5 GiB** on disk 
   - **Decode:** `104.8–106.3 tok/s` narrative (`max 109.3`), **`122.1–123.3 tok/s`** code (`max 130.7`), **`126.3 tok/s`** @ 90K depth, **`62–93.5 tok/s`** across `1M → 3.99M` (`68.2 tok/s` @ `4.19M`).
   - **Prefill:** **`2,000–2,033 tok/s`** @ 10K, **`2,307 tok/s`** @ 90K (`95%` GPU SM util), **`1,841 tok/s`** @ `1.00M` cold, **`1,110 tok/s`** @ `3.99M` (`4,185,146` tok).
 
-### 1. Download Official Weights & Build
+### 1. Download Weights
 
 ```bash
 hf download mistralai/NemoChonk-Flash-422B-A24B-Preview \
   --local-dir /path/to/models/NemoChonk-Flash-422B-A24B-Preview
+```
 
-# Multi-arch build (default: sm_80;86;89;90;120 + forward PTX, portable -mtune=generic CPU lane)
+### 2. Build from Source (or Docker Image)
+
+```bash
+# Multi-arch build (default: Ampere sm_80/86, Ada sm_89, Hopper sm_90, Blackwell sm_120 + forward PTX)
 cmake -S . -B build_mistral5_flash -DCMAKE_BUILD_TYPE=Release
 cmake --build build_mistral5_flash --target qm5flash m5flash_run -j"$(nproc)"
 ```
 
-### 2. Run the OpenAI + Metrics Server
+Or build the Docker image directly:
+
+```bash
+docker build -t qengine-hpc .                       # full multi-arch (80;86;89;90;120 + PTX)
+docker build -t qengine-hpc --build-arg CUDA_ARCHS=86 .  # faster RTX 3090-only build
+```
+
+### 3. Run the OpenAI + Metrics Server
 
 ```bash
 # Example: 4x 24 GB GPUs, native 1M context (pass --max-ctx 4194304 for up to 4M), lazy 0-VRAM Pixtral vision, NVMe .m5k disk cache
@@ -128,18 +139,18 @@ docker run -d --name qengine-mistral5 --restart unless-stopped \
     --host 0.0.0.0 --port 8080 --metrics-host 0.0.0.0 --metrics-port 9393 \
     --devices 0,1,2,3 \
     --model /models/NemoChonk-Flash-422B-A24B-Preview \
+    --cache-dir /cache \
     --max-ctx 1048576 --archive-gib 32 --mtp-k 3 \
     --disk-cache /cache/m5_kv --disk-cache-gb 200 --disk-replies-mb 64 --persist-idle 15 \
     --vision 1
 ```
 
-- **First boot:** Runs Level 1 Hardware Profile (`~3.2 s`) + Level 2 Model Wisdom (`MW_Mistral5_Flash`, `~0.68 s`) automatically (selecting optimal prefill chunk, P2P vs. Host decode/prefill collectives, Hamiltonian PeerDMA ring order, SM-capped relayout blocks, CPU lane threads/spin, hybrid prefill crossover, and online Huber-RLS drafter priors); reloads in **`< 1 ms`** thereafter. See [docs/models/mistral-5-flash.md](docs/models/mistral-5-flash.md) for full tuning flags.
+- **First boot:** Runs Level 1 Hardware Profile (`~3.2 s`) + Level 2 Model Wisdom (`MW_Mistral5_Flash`, `~0.68 s`) automatically and caches both under `/cache/perf_tuner/`; every subsequent boot reloads in **`< 1 ms`**. Pass `--recalibrate` (`--recalibrate-hw` / `--recalibrate-model`) to force re-tuning at any time. See [docs/models/mistral-5-flash.md](docs/models/mistral-5-flash.md) for full tuning flags.
+- **Endpoints:** OpenAI API at `http://localhost:8080/v1` (`/health`), live metrics & web dashboard at `http://localhost:9393/` (`/metrics`, `/api/stats`).
 
 ---
 
 # QEngine
-
-![QEngine: local AI on RTX 3000, 4000 and 5000 series cards](docs/img/qengine.jpg)
 
 [Quick start](#quick-start) · [Supported models](#supported-models) · [Configuration](#configuration) · [Usage
 examples](#usage-examples) · [Documentation](#documentation) · [Buy me a coffee](https://buymeacoffee.com/bpx03)

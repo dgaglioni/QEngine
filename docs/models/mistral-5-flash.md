@@ -134,7 +134,7 @@ server/run.sh 8080 --model "$PWD/models/NemoChonk-Flash-422B-A24B-Preview" \
     - `3.00M` (`3,144,801`): **`1,261.5 tok/s`** prefill · **`79.4 tok/s`** decode
     - `3.99M` (`4,185,146`): **`1,109.7 tok/s`** prefill (`1,118.6` engine) · **`68.2 tok/s`** decode (`68.9` engine)
 - **Numerical & behavioral parity:**
-  - Wave 6B/6C INT8-144B indexer & `512K` 4-way line cache parity at `2.50M` context: `KL = 1.46e-8`–`8.07e-8`, `5/5`
+  - INT8-144B indexer & `512K` 4-way line cache parity at `2.50M` context: `KL = 1.46e-8`–`8.07e-8`, `5/5`
     exact top-5 match, `0` CTA-slice fallbacks; `0` slot/byte mismatches under `M5_CHECK_POOL=1` across VMM grow/shrink;
     `0` NaN/Inf across all layers.
   - Full quality suite (150 scenarios, 392 requests, 0 server errors, 0 verify alerts): **129/150 pass@1 (86.0%) /

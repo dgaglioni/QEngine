@@ -295,11 +295,48 @@ void test_cpu_lane_i16_vs_fp32_parity() {
     printf("hy4_topo_unit: CPU slice INT16 vs FP32 parity OK (avx2=%d, max_abs=%.3e, max_mag=%.3e, rel=%.3e)\n",
            cpu_has_avx2_fma_f16c() ? 1 : 0, max_abs, max_mag, rel);
 
-    // Verify Hy4CpuLane::init honors default_spin_us=0 (auto-selected when tp_lane_shared=true)
+    // Verify Hy4CpuLane::init honors default_spin_us=0, cache-line-isolated barrier parity,
+    // read-before-RMW stealing, dynamic L3 cap, and HY4_CPU_BTOUCH toggle.
     if (!getenv("HY4_CPU_SPIN_US")) {
         Hy4CpuLane lane;
-        lane.init({0, 1}, 4, 384, /*default_spin_us=*/0);
+        lane.init({0, 1, 2, 3}, 1, inter_r, /*default_spin_us=*/0);
         CHECK(lane.active() && lane.spin_us() == 0, "expected default_spin_us=0, got %d", lane.spin_us());
+        lane.set_l3_cap_mb(48);
+        CHECK(lane.l3_cap_mb() == 48, "expected l3_cap_mb=48, got %d", lane.l3_cap_mb());
+
+        CpuSliceView sv{};
+        sv.h_arena = slab.data();
+        sv.cold_idx = nullptr;
+        sv.ng = ng;
+        sv.inter_r = inter_r;
+        sv.sl_bytes = sl_bytes;
+        sv.gu_s_off = sl_gu_s;
+        sv.dn_q_off = sl_dn_q;
+        sv.dn_s_off = sl_dn_s;
+
+        std::vector<int> rids(cnt * CPU_TOPK, 0);
+        std::vector<float> rw(cnt * CPU_TOPK, 0.f);
+        rw[0] = wts[0];
+        rw[CPU_TOPK] = wts[1];
+        std::vector<int> dslot(CPU_NE, -1);
+        std::vector<float> lane_out((size_t)cnt * CPU_ELAT, 0.f);
+        uint64_t bytes = 0;
+
+        lane.set_btouch(true);
+        const int nc1 = lane.run_layer(cnt, rids.data(), rw.data(), dslot.data(), cnt, 100,
+                                       xl.data(), &sv, 1, lane_out.data(), &bytes);
+        CHECK(nc1 == 1 && bytes == sl_bytes, "lane run_layer nc=%d bytes=%llu", nc1, (unsigned long long)bytes);
+        CHECK(lane.last_straggler_ratio() >= 1.0, "bad straggler ratio %g", lane.last_straggler_ratio());
+        float max_d = 0.f;
+        for (size_t i = 0; i < lane_out.size(); i++) max_d = std::max(max_d, std::fabs(lane_out[i] - out_i16[i]));
+        CHECK(max_d < 1e-5f, "Hy4CpuLane barrier parity mismatch vs ref: max_d=%g", max_d);
+
+        lane.set_btouch(false);
+        std::vector<float> lane_out2((size_t)cnt * CPU_ELAT, 0.f);
+        const int nc2 = lane.run_layer(cnt, rids.data(), rw.data(), dslot.data(), cnt, 100,
+                                       xl.data(), &sv, 1, lane_out2.data());
+        CHECK(nc2 == 1, "lane btouch=0 nc=%d", nc2);
+        for (size_t i = 0; i < lane_out2.size(); i++) CHECK(lane_out2[i] == lane_out[i], "btouch=0 non-identical at %zu", i);
         lane.destroy();
     }
 }

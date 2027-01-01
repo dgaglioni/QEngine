@@ -44,13 +44,24 @@ constexpr uint32_t kMaxHeader = 1u << 27;  // 128 MiB header cap (covers 16M+ to
 constexpr size_t kChunk = (size_t)64 << 20;
 
 // Fast 4-lane 64-bit hash (same construction as src/flash/kv_disk.h: several GB/s per core).
-inline uint64_t hash_bytes(const void* data, size_t n) {
+// Supports optional cooperative pause callback (checked every 4 MiB) so giant 3M-4M snapshots never
+// contend with host DDR during active decode/prefill.
+template <typename PauseFn>
+inline uint64_t hash_bytes_pausable(const void* data, size_t n, PauseFn&& wait_unpaused,
+                                    const std::atomic<bool>* cancel = nullptr) {
     constexpr uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full;
+    constexpr size_t kStep = (size_t)4 << 20;
     auto rot = [](uint64_t x, int r) { return (x << r) | (x >> (64 - r)); };
     uint64_t h[4] = {P1 + P2, P2, 0, 0 - P1};
     const char* p = (const char*)data;
     size_t i = 0;
+    size_t next_chk = kStep;
     for (; i + 32 <= n; i += 32) {
+        if (i >= next_chk) {
+            if (cancel && cancel->load(std::memory_order_relaxed)) return 0;
+            wait_unpaused();
+            next_chk = i + kStep;
+        }
         for (int k = 0; k < 4; k++) {
             uint64_t w;
             memcpy(&w, p + i + 8 * k, 8);
@@ -63,6 +74,10 @@ inline uint64_t hash_bytes(const void* data, size_t n) {
     t ^= t >> 29;
     t *= P2;
     return t ^ (t >> 32);
+}
+
+inline uint64_t hash_bytes(const void* data, size_t n) {
+    return hash_bytes_pausable(data, n, [] {}, nullptr);
 }
 
 inline double wall_s() {
@@ -85,11 +100,16 @@ inline bool read_all(int fd, void* dst, size_t n, uint64_t off) {
     return true;
 }
 
-inline bool write_all(int fd, const void* src, size_t n, const std::atomic<bool>* cancel = nullptr) {
+template <typename PauseFn>
+inline bool write_all_pausable(int fd, const void* src, size_t n, PauseFn&& wait_unpaused,
+                               const std::atomic<bool>* cancel = nullptr) {
+    constexpr size_t kWriteStep = (size_t)4 << 20;
     const char* s = (const char*)src;
     while (n) {
         if (cancel && cancel->load(std::memory_order_relaxed)) return false;
-        const ssize_t w = write(fd, s, std::min(n, kChunk));
+        wait_unpaused();
+        if (cancel && cancel->load(std::memory_order_relaxed)) return false;
+        const ssize_t w = write(fd, s, std::min(n, kWriteStep));
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) {
             if (w == 0) errno = ENOSPC;
@@ -99,6 +119,10 @@ inline bool write_all(int fd, const void* src, size_t n, const std::atomic<bool>
         n -= (size_t)w;
     }
     return true;
+}
+
+inline bool write_all(int fd, const void* src, size_t n, const std::atomic<bool>* cancel = nullptr) {
+    return write_all_pausable(fd, src, n, [] {}, cancel);
 }
 
 template <class T>
@@ -368,6 +392,26 @@ public:
     int num_archives() const { return n_own_.load(std::memory_order_relaxed); }
     double bytes() const { return (double)b_own_.load(std::memory_order_relaxed); }
 
+    // Cooperative 250 ms busy-debounce: pauses background giant-blob hashing, writes & fsync during active inference
+    // so multi-GB 2M-4M disk persistence never stutters decode on DDR4 (flushes ignore pause on clean shutdown).
+    void set_engine_busy(bool busy) {
+        if (busy) {
+            engine_busy_.store(true, std::memory_order_release);
+            last_busy_ms_.store((int64_t)mono_ms(), std::memory_order_relaxed);
+        } else {
+            last_busy_ms_.store((int64_t)mono_ms(), std::memory_order_relaxed);
+            engine_busy_.store(false, std::memory_order_release);
+            cv_.notify_one();
+        }
+    }
+
+    bool should_pause() const {
+        if (flushing_.load(std::memory_order_acquire) || stopping_) return false;
+        if (engine_busy_.load(std::memory_order_acquire)) return true;
+        const int64_t lb = last_busy_ms_.load(std::memory_order_relaxed);
+        return lb > 0 && ((int64_t)mono_ms() - lb) < 250;
+    }
+
     bool has_sig(uint64_t sig) const {
         for (const auto& x : idx_)
             if (x.own && x.sig == sig) return true;
@@ -391,6 +435,22 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!force && q_.size() >= 8) return false;
+            // Cap queued giant (> 4 GiB) blobs to avoid multi-snapshot host RAM blowup at 3M-4M context.
+            constexpr uint64_t kGiant = (uint64_t)4 << 30;
+            if (blob->size() >= kGiant) {
+                // Drop any older queued giant blob superseded or competing for host RAM before queuing the newest.
+                for (auto it = q_.begin(); it != q_.end();) {
+                    if (it->blob && it->blob->size() >= kGiant) {
+                        used_ -= std::min(used_, it->reserved);
+                        inflight_ -= std::min(inflight_, it->reserved);
+                        auto ps = std::find(pending_sigs_.begin(), pending_sigs_.end(), it->sig);
+                        if (ps != pending_sigs_.end()) pending_sigs_.erase(ps);
+                        it = q_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
         }
 
         const size_t ns = snap_ok ? snap.size() : 0;
@@ -492,12 +552,15 @@ public:
     // Wait up to `seconds` for all queued writes to finish, then reap them.
     bool flush(double seconds) {
         if (!active_) return true;
+        flushing_.store(true, std::memory_order_release);
+        cv_.notify_one();
         std::unique_lock<std::mutex> lk(mu_);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                   std::chrono::duration<double>(std::max(0.0, seconds)));
         const bool drained = cv_done_.wait_until(lk, deadline, [&] { return q_.empty() && !busy_; });
         lk.unlock();
+        flushing_.store(false, std::memory_order_release);
         reap();
         return drained;
     }
@@ -661,27 +724,40 @@ private:
             if (cancel_.load(std::memory_order_relaxed)) {
                 d.cancelled = true;
             } else {
-                d.m.blob_hash = hash_bytes(j.blob->data(), j.blob->size());
-                const std::vector<char> hdr = encode_header(d.m);
-                const std::string tmp = d.path + ".part";
-                const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-                if (fd < 0) {
-                    d.err = errno;
+                auto wait_unpaused = [&] {
+                    while (should_pause() && !cancel_.load(std::memory_order_relaxed)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    }
+                };
+                wait_unpaused();
+                d.m.blob_hash = hash_bytes_pausable(j.blob->data(), j.blob->size(), wait_unpaused, &cancel_);
+                if (cancel_.load(std::memory_order_relaxed)) {
+                    d.cancelled = true;
                 } else {
-                    const bool ok = write_all(fd, hdr.data(), hdr.size(), &cancel_) &&
-                                    write_all(fd, j.blob->data(), j.blob->size(), &cancel_) &&
-                                    fsync(fd) == 0;
-                    const int werr = ok ? 0 : errno;
-                    close(fd);
-                    if (!ok) {
-                        unlink(tmp.c_str());
-                        if (cancel_.load(std::memory_order_relaxed)) d.cancelled = true;
-                        else d.err = werr ? werr : EIO;
-                    } else if (rename(tmp.c_str(), d.path.c_str()) != 0) {
+                    const std::vector<char> hdr = encode_header(d.m);
+                    const std::string tmp = d.path + ".part";
+                    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                    if (fd < 0) {
                         d.err = errno;
-                        unlink(tmp.c_str());
                     } else {
-                        d.ok = true;
+                        bool ok = write_all_pausable(fd, hdr.data(), hdr.size(), wait_unpaused, &cancel_) &&
+                                  write_all_pausable(fd, j.blob->data(), j.blob->size(), wait_unpaused, &cancel_);
+                        if (ok) {
+                            wait_unpaused();
+                            ok = !cancel_.load(std::memory_order_relaxed) && fsync(fd) == 0;
+                        }
+                        const int werr = ok ? 0 : errno;
+                        close(fd);
+                        if (!ok) {
+                            unlink(tmp.c_str());
+                            if (cancel_.load(std::memory_order_relaxed)) d.cancelled = true;
+                            else d.err = werr ? werr : EIO;
+                        } else if (rename(tmp.c_str(), d.path.c_str()) != 0) {
+                            d.err = errno;
+                            unlink(tmp.c_str());
+                        } else {
+                            d.ok = true;
+                        }
                     }
                 }
             }
@@ -713,6 +789,9 @@ private:
     bool busy_ = false;
     bool stopping_ = false;
     std::atomic<bool> cancel_{false};
+    std::atomic<bool> engine_busy_{false};
+    std::atomic<bool> flushing_{false};
+    std::atomic<int64_t> last_busy_ms_{0};
     std::thread writer_th_;
 };
 

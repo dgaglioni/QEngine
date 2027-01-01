@@ -63,8 +63,7 @@ static void dyn_apply_all(Engine* E, bool force_sync) {
 }
 
 static void verify_pool_integrity(Engine* E, const char* tag) {
-    static const bool chk_on = getenv("HY4_CHECK_POOL") && atoi(getenv("HY4_CHECK_POOL")) != 0;
-    if (!chk_on || !E || E->total_pool_slots <= 0 || E->all_vram) return;
+    if (!E || !E->check_pool || E->total_pool_slots <= 0 || E->all_vram) return;
     dyn_apply_all(E, true);
     int errs = 0;
     std::vector<int> gslot_owner(E->max_pool_slots, -1);
@@ -583,6 +582,24 @@ static void pfs_copy_ondemand(Engine* E, int rank, int l) {
 
 static void dyn_update_decode(Engine* E, int R_rows, StepTimes* tm) {
     if (E->total_pool_slots <= 0 || E->all_vram || !E->o.dyn) return;
+    if (HY4_XRAY_UNLIKELY(E->xray.tier_freeze)) {
+        if (tm) {
+            const int M = R_rows * TOPK;
+            for (int l = 1; l < NL; l++) {
+                const DynLayer& D_ = E->dyn[l];
+                const int* ids = E->h_dec_rids[l];
+                const float* rw = E->h_dec_rw[l];
+                for (int i = 0; i < M; i++) {
+                    if (rw[i] == 0.f) continue;
+                    const int e = ids[i];
+                    if (e < 0 || e >= NE) continue;
+                    if (D_.h_dslot[e] >= 0) { tm->nhot++; tm->ndyn++; }
+                    else tm->ncold++;
+                }
+            }
+        }
+        return;
+    }
     E->dyn_clock += R_rows;
     const int t = E->dyn_clock;
     const float decay = E->o.dyn_decay;

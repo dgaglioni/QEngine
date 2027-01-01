@@ -31,11 +31,13 @@ else
   REQ_ARCH="$(echo "$REQ_ARCH" | tr ', ' ';;' | tr -s ';' | sed 's/^;//;s/;$//')"
 fi
 CPU_TUNE="${CPU_TUNE:-generic}"
+XRAY_BUILD="${QE_HY4_XRAY_BUILD:-OFF}"
 GEN=""
 command -v ninja > /dev/null && GEN="-G Ninja"
 cmake -S "$ROOT" -B "$OUT" $GEN -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$CXX" \
       -DCMAKE_CUDA_HOST_COMPILER="$CXX" -DCMAKE_CUDA_COMPILER="$NVCC" \
-      -DCMAKE_CUDA_ARCHITECTURES="$REQ_ARCH" -DHY4_CUDA_ARCH="$REQ_ARCH" -DHY4_CPU_TUNE="$CPU_TUNE"
+      -DCMAKE_CUDA_ARCHITECTURES="$REQ_ARCH" -DHY4_CUDA_ARCH="$REQ_ARCH" -DHY4_CPU_TUNE="$CPU_TUNE" \
+      -DQE_HY4_XRAY_BUILD="$XRAY_BUILD"
 cmake --build "$OUT" --target hy4_run qhy4
 [ -x "$OUT/hy4_run" ] && [ -f "$OUT/libqhy4.so" ] || { echo "build.sh: $OUT/hy4_run or libqhy4.so missing"; exit 1; }
-echo "built $OUT/hy4_run $OUT/libqhy4.so (CUDA_ARCH=$REQ_ARCH CPU_TUNE=$CPU_TUNE)"
+echo "built $OUT/hy4_run $OUT/libqhy4.so (CUDA_ARCH=$REQ_ARCH CPU_TUNE=$CPU_TUNE XRAY=$XRAY_BUILD)"

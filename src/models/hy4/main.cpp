@@ -118,13 +118,19 @@ int main(int argc, char** argv) {
         else if (a == "--dump") o.dump = nx();
         else if (a == "--placement") o.placement_out = nx();
         else if (a == "--placement-in") o.placement_in = nx();
-        else if (a == "--chunk") o.chunk = atoi(nx().c_str());
+        else if (a == "--chunk") { o.chunk = atoi(nx().c_str()); o.chunk_set = true; }
         else if (a == "--ctx") o.maxctx = (int)std::max(1LL, parse_toks(nx()));
+        else if (a == "--recalibrate") { o.recalibrate_hw = true; o.recalibrate_model = true; }
+        else if (a == "--recalibrate-hw") o.recalibrate_hw = true;
+        else if (a == "--recalibrate-model") o.recalibrate_model = true;
+        else if (a == "--no-perf-tuner") o.perf_tuner_off = true;
+        else if (a == "--perf-cache-dir") o.perf_cache_dir = nx();
+        else if (a.rfind("--perf-cache-dir=", 0) == 0) o.perf_cache_dir = a.substr(17);
         else if (a == "--kv-ram") { std::string v = nx(); o.kv_ram = (v == "auto") ? -1 : ((v == "ram" || v == "RAM" || atoi(v.c_str()) != 0) ? 1 : 0); }
         else if (a.rfind("--kv-ram=", 0) == 0) { std::string v = a.substr(9); o.kv_ram = (v == "auto") ? -1 : ((v == "ram" || v == "RAM" || atoi(v.c_str()) != 0) ? 1 : 0); }
         else if (a == "--kv-ram-tokens") o.kv_ram_tokens = std::max(0LL, parse_toks(nx()));
         else if (a.rfind("--kv-ram-tokens=", 0) == 0) o.kv_ram_tokens = std::max(0LL, parse_toks(a.substr(16)));
-        else if (a == "--cpu-threads") o.cpu_threads = atoi(nx().c_str());
+        else if (a == "--cpu-threads") { o.cpu_threads = atoi(nx().c_str()); o.cpu_threads_set = true; }
         else if (a == "--no-cpu-lane") o.cpu_lane = 0;
         else if (a == "--cpu-lane") { std::string v = nx(); o.cpu_lane = (v == "auto" || v == "AUTO") ? -1 : ((atoi(v.c_str()) != 0) ? 1 : 0); }
         else if (a.rfind("--cpu-lane=", 0) == 0) { std::string v = a.substr(11); o.cpu_lane = (v == "auto" || v == "AUTO") ? -1 : ((atoi(v.c_str()) != 0) ? 1 : 0); }
@@ -235,6 +241,9 @@ int main(int argc, char** argv) {
                 if (fn == "dspark_tau100") hy4::set_dspark(E, -1, v / 100.f);
                 if (fn == "lookup") hy4::set_lookup(E, v);
                 if (fn == "gg_fp32") hy4::set_gg_fp32(E, v);   // R21: GGUF pool kernel per job (1 = R16 fp32, 0 = dp4a)
+                if (fn == "tier_freeze") hy4::xray_set_tier_freeze(E, v != 0);
+                if (fn == "xray_reset") hy4::xray_reset(E);
+                if (fn == "reload_knobs") hy4::reload_knobs(E);
                 if (fn == "sleep_s") {   // R24: idle between jobs (an observer reads /proc, e.g. pagemap)
                     fprintf(stderr, "JOB sleep %d s\n", v);
                     std::this_thread::sleep_for(std::chrono::seconds(v));
@@ -252,6 +261,27 @@ int main(int argc, char** argv) {
                     if (hit) hy4::set_sampling(E, st, sp, sk, 0.f, (unsigned long long)ss);
                 }
                 fprintf(stderr, "JOB set %s %d\n", fn.c_str(), v);
+                continue;
+            }
+            if (kind == "xray_dump") {
+                const std::string js = hy4::xray_dump(E);
+                if (fn == "-" || fn == "stderr") {
+                    fprintf(stderr, "HY4_XRAY_SUMMARY %s\n", js.c_str());
+                } else if (FILE* fo = fopen(fn.c_str(), "w")) {
+                    fwrite(js.data(), 1, js.size(), fo);
+                    fclose(fo);
+                }
+                continue;
+            }
+            if (kind == "verify_r") {
+                int R_rows = 1, np = 8;
+                jf >> R_rows >> np;
+                std::vector<int> p = read_ids(fn);
+                hy4::reset(E);
+                hy4::prefill(E, p);
+                const double med_ms = hy4::verify_fixed_r(E, R_rows, np);
+                fprintf(stderr, "JOB verify_r %s R=%d passes=%d: median=%.3f ms/pass (%.2f tok/s @100%%)\n",
+                        fn.c_str(), R_rows, np, med_ms, med_ms > 0.0 ? (1e3 * R_rows / med_ms) : 0.0);
                 continue;
             }
             std::vector<int> p = read_ids(fn);

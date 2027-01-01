@@ -370,7 +370,7 @@ struct Options {
     int attn_tc = 1;             // prefill attention on tensor cores (fp16 q / P); 0 = fp32 SIMT kernel
     int dyn = 1;                 // dynamic expert tier (cb3 copies admitted into VRAM at decode); 0 = off
     int dyn_window = 16;         // admit an expert on its second miss within this many tokens (R13 default 16, was 64)
-    float dyn_decay = 0.999f;    // LFU score decay per token
+    float dyn_decay = 0.999f;    // LFU score decay per token (long-horizon keeps 1000-tok conversation working set without 3x H2D thrash)
     float car_margin = -1.f;     // [hy4-p1] exact routing by default (parity with prefill); DSV4's 0.02 margin was
                                  // tuned for sqrt(softplus) top-6, not Hy4's sigmoid top-16. Pass --car-margin >= 0 to test.
     float drop_w = 0.f;          // adaptive top-k at decode (R8): the 6th / 5th choice with a weight (of 1.5) below this is left out
@@ -417,7 +417,7 @@ struct Options {
                                  // expert frees its host buffer once resident (same bytes; 0 = off)
     float swap_cap = 0.f;        // R13: swaps (victims without a host copy) per token, engine-wide, burst 4 tokens; 0 = no cap
     bool dyn_margin_set = false; // given on the command line (re-review N5: warn when the swap tier is off)
-    float dyn_margin = 1.f;      // R13 default 1.0 (R13-5): admit only when the candidate's score beats the victim's by more than this
+    float dyn_margin = 1.f;      // R13 default 1.0 (R13-5): admit only when candidate beats victim by > 1.0 (avoids PCIe H2D contention on DDR4)
     void (*reload_without_dspark)() = nullptr;   // R13: host RAM short with DSpark: restart the load without it
     bool ram_reserve_off = false;  // issue #11 rule (no env writes): the re-exec'd load ignores HY4_RAM_RESERVE_GIB
     int xsplit = 1;              // R9: every layer's resident FP4 experts spread over the 3 cards (traffic-balanced per
@@ -428,6 +428,12 @@ struct Options {
                                  // 0 = VRAM, 1 = portable pinned mapped host RAM (saves ~5-6 GB/card at 1M context)
     long long kv_ram_tokens = 0; // [hy4-p4] total host-RAM KV token capacity across active + archive (e.g. 4M = 4194304; 0 = use --archive-gib)
     int cpu_lane = -1;           // [hy4-cpu-opt] CPU cold-expert decode lane: -1 = auto (ON for 2..6-GPU hybrid, OFF for all_vram or >=8 GPUs @ >=75% VRAM), 0 = off, 1 = on
+    bool chunk_set = false;      // true when --chunk explicitly passed on CLI
+    bool cpu_threads_set = false;// true when --cpu-threads explicitly passed on CLI
+    bool recalibrate_hw = false; // --recalibrate / --recalibrate-hw: force L1 Hardware_Profiler re-probe
+    bool recalibrate_model = false; // --recalibrate / --recalibrate-model: force L2 Model_Wisdom re-tune
+    bool perf_tuner_off = false; // --no-perf-tuner / QE_PERF_TUNER=0: bypass L1+L2 Perf-Tuner
+    std::string perf_cache_dir;  // --perf-cache-dir / QE_PERF_CACHE_DIR
 };
 struct StepTimes {               // decode step split (ms), summed over layers
     double total = 0, gpu_attn = 0, wait_route = 0, cpu = 0, tail = 0, head = 0, engram = 0;
@@ -560,6 +566,14 @@ void set_qrb(Engine* E, int on);
 // [hy4-rel-sample]: sampling for prefill's first token, decode and decode_spec (exact speculative acceptance for the
 // drafts); temperature <= 0 = greedy (the default; bit-identical to before). top_k 0 = 64 (the sampler's candidates)
 void set_sampling(Engine* E, float temperature, float top_p, int top_k, float min_p, unsigned long long seed);   // R15: bf16 qr for wq_b / X1 (in-process A/B)
+// Performance Tuner telemetry & zero-reload diagnostic hooks (0-overhead when off; stripped when HY4_XRAY_BUILD=0)
+void xray_reset(Engine* E);
+std::string xray_dump(Engine* E);
+void xray_set_trace(Engine* E, const std::string& path);
+void xray_set_tier_freeze(Engine* E, bool on);
+double verify_fixed_r(Engine* E, int R, int n_passes);
+void reload_knobs(Engine* E);
+int prefill_progress(const Engine* E, int* reused_out = nullptr);
 void destroy(Engine* E);
 void print_memory(Engine* E);
 

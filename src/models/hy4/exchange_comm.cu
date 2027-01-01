@@ -94,6 +94,7 @@ void TpPool::init(const Hy4Plan& plan) {
 
 void TpPool::pin_workers(const std::vector<int>& tp_cpus) {
     if (ngpu <= 1 || tp_cpus.empty()) return;
+    if (const char* s = getenv("HY4_CPU_PIN"); s && atoi(s) == 0) return;
     run([&](int r) {
         if (r > 0 && r < (int)tp_cpus.size() && tp_cpus[r] >= 0 && tp_cpus[r] < CPU_SETSIZE) {
             cpu_set_t cs;
@@ -962,7 +963,26 @@ __global__ void __launch_bounds__(256) k_hy4_bcast_i32_host(
 
 // ---------------------------------------------------------------- Hy4Comm
 
-void Hy4Comm::init(const Hy4Plan& plan, int max_chunk_rows, int cpu_threads) {
+void Hy4Comm::set_ring_order(const std::vector<int>& ord) {
+    bool valid = ((int)ord.size() == ngpu && ngpu >= 1 && ngpu <= HY4_MAX_GPUS);
+    if (valid) {
+        bool seen[HY4_MAX_GPUS] = {};
+        for (int i = 0; i < ngpu; i++) {
+            if (ord[i] < 0 || ord[i] >= ngpu || seen[ord[i]]) { valid = false; break; }
+            seen[ord[i]] = true;
+        }
+    }
+    for (int i = 0; i < ngpu; i++) ring_ord[i] = valid ? ord[i] : i;
+    for (int i = 0; i < ngpu; i++) {
+        const int r = ring_ord[i];
+        ring_pos[r] = i;
+        ring_src[r] = ring_ord[(i + ngpu - 1) % ngpu];
+        ring_dst[r] = ring_ord[(i + 1) % ngpu];
+    }
+}
+
+void Hy4Comm::init(const Hy4Plan& plan, int max_chunk_rows, int cpu_threads,
+                   const int* comm_hints, const std::vector<int>* ring_order) {
     destroy();
     ngpu = plan.ngpu;
     p2p = plan.p2p;
@@ -974,6 +994,7 @@ void Hy4Comm::init(const Hy4Plan& plan, int max_chunk_rows, int cpu_threads) {
         gcap[i] = false;
         gcap_off[i] = 0;
     }
+    set_ring_order(ring_order ? *ring_order : std::vector<int>{});
     bar.init(ngpu);
     load_bar.init(ngpu);
     if (ngpu <= 1) return;
@@ -1003,6 +1024,24 @@ void Hy4Comm::init(const Hy4Plan& plan, int max_chunk_rows, int cpu_threads) {
         rsag_forced = true;
     } else {
         p2p_dec_rsag = (ngpu >= 3);
+    }
+    // Apply Perf-Tuner L1+L2 loaded-DDR4 collective hints when explicit env overrides are absent.
+    const bool use_pt_hints = (comm_hints != nullptr) && !(getenv("HY4_COMM_AUTOTUNE") && atoi(getenv("HY4_COMM_AUTOTUNE")) != 0);
+    if (use_pt_hints && p2p) {
+        if (dec_auto) {
+            p2p_dec = (comm_hints[0] != 0);
+            dec_auto = false;
+        }
+        if (!rsag_forced) {
+            p2p_dec_rsag = (ngpu >= 3) && (comm_hints[1] != 0);
+            rsag_forced = true;
+        }
+        if (pf_auto && pf_sm_auto) {
+            p2p_pf = (comm_hints[3] != 0);
+            p2p_pf_sm = p2p_pf && (comm_hints[2] != 0);
+            pf_auto = false;
+            pf_sm_auto = false;
+        }
     }
 
     // Decode-size collective capacity: covers MAXR * D floats (24,576) and MAXR * ITOPK int32s (16,384)
@@ -1059,7 +1098,8 @@ void Hy4Comm::init(const Hy4Plan& plan, int max_chunk_rows, int cpu_threads) {
 
     const int hw = std::max(1, plan.hw_threads);
     sum_threads = std::clamp(cpu_threads > 0 ? std::min(cpu_threads, hw) : hw, 1, 16);
-    bulk_slice_floats = (size_t)std::max(AR_BULK_ROWS, max_chunk_rows) * D;
+    // Cap no-P2P host bulk slice at 8192 rows (~480 MB for 4 GPUs) even when chunk=16384 (bulk ops slice cleanly)
+    bulk_slice_floats = (size_t)std::min(8192, std::max(AR_BULK_ROWS, max_chunk_rows)) * D;
 
     std::string dec_note, pf_note;
     if (p2p && (p2p_dec || p2p_pf)) {
@@ -1422,9 +1462,18 @@ void Hy4Comm::init(const Hy4Plan& plan, int max_chunk_rows, int cpu_threads) {
                                           : (ar_fp32 ? "host-fp32" : "host-bf16");
             const char* pf_str = !p2p_pf ? "host"
                                          : (p2p_pf_sm ? (ar_fp32 ? "p2p-sm-fp32" : "p2p-sm-bf16") : "p2p-dma");
-            fprintf(stderr, "hy4-comm: P2P data check %s (%dx%d pairs) | decode=%s%s, prefill=%s%s\n",
+            std::string ring_str;
+            if (p2p_pf && ngpu >= 3) {
+                ring_str = " [ring ";
+                for (int i = 0; i < ngpu; i++) {
+                    if (i) ring_str += "-";
+                    ring_str += std::to_string(ring_ord[i]);
+                }
+                ring_str += "]";
+            }
+            fprintf(stderr, "hy4-comm: P2P data check %s (%dx%d pairs) | decode=%s%s, prefill=%s%s%s\n",
                     do_chk ? "OK" : "skipped", ngpu, ngpu - 1,
-                    dec_str, dec_note.c_str(), pf_str, pf_note.c_str());
+                    dec_str, dec_note.c_str(), pf_str, ring_str.c_str(), pf_note.c_str());
         }
     } else if (p2p) {
         const char* dec_str = p2p_dec ? (ar_fp32 ? "p2p-ll12" : "p2p-bf16") : (ar_fp32 ? "host-fp32" : "host-bf16");
@@ -1593,8 +1642,9 @@ void Hy4Comm::allreduce_f32(int rank, const float* part, float* sum, int n_elems
     if (p2p_pf) {
         const int total4 = n_elems >> 2;
         const int max_slice4 = (ring_shard_n4 & ~1) * ngpu;  // even float4 count so BF16x8 shards stay 8-float aligned
-        const int src_r = (rank + ngpu - 1) % ngpu;
-        const int dst_r = (rank + 1) % ngpu;
+        const int rpos = ring_pos[rank];
+        const int src_r = ring_src[rank];
+        const int dst_r = ring_dst[rank];
         const bool sm_bf16 = p2p_pf_sm && !ar_fp32 && ((n_elems & 7) == 0);
         for (int off4 = 0; off4 < total4; off4 += max_slice4) {
             const int slice4 = std::min(max_slice4, total4 - off4);
@@ -1629,11 +1679,12 @@ void Hy4Comm::allreduce_f32(int rank, const float* part, float* sum, int n_elems
             }
 
             if (p2p_pf_sm) {
-                // Zero-copy-engine SM posted-write Ring: rank r pushes to d_ring_tmp[dst_r], adds/unpacks locally!
+                // Zero-copy-engine SM posted-write Ring along topology-optimal ring_ord:
+                // rank pushes to d_ring_tmp[dst_r], adds/unpacks locally!
                 // Phase 1: Reduce-Scatter (ngpu - 1 steps)
                 for (int s = 0; s < ngpu - 1; s++) {
-                    const int c_send = (rank - s + ngpu) % ngpu;
-                    const int c_recv = (rank - s - 1 + ngpu) % ngpu;
+                    const int c_send = (rpos - s + ngpu) % ngpu;
+                    const int c_recv = (rpos - s - 1 + ngpu) % ngpu;
                     DCK(cudaStreamWaitEvent(st, (s == 0) ? ev_ring_in[dst_r] : ev_ring_step[dst_r][2 * (s - 1) + 1], 0));
                     if (scnt[c_send] > 0) {
                         if (sm_bf16) {
@@ -1668,8 +1719,8 @@ void Hy4Comm::allreduce_f32(int rank, const float* part, float* sum, int n_elems
                 // Phase 2: All-Gather (ngpu - 1 steps)
                 const int ag_ev0 = 2 * (ngpu - 1);
                 for (int s = 0; s < ngpu - 1; s++) {
-                    const int c_send = (rank + 1 - s + ngpu) % ngpu;
-                    const int c_recv = (rank - s + ngpu) % ngpu;
+                    const int c_send = (rpos + 1 - s + ngpu) % ngpu;
+                    const int c_recv = (rpos - s + ngpu) % ngpu;
                     const int prev_ev = (s == 0) ? (2 * (ngpu - 2) + 1) : (ag_ev0 + 2 * (s - 1) + 1);
                     DCK(cudaStreamWaitEvent(st, ev_ring_step[dst_r][prev_ev], 0));
                     if (scnt[c_send] > 0) {
@@ -1704,9 +1755,9 @@ void Hy4Comm::allreduce_f32(int rank, const float* part, float* sum, int n_elems
                 continue;
             }
 
-            // Phase 1: Reduce-Scatter (DMA fallback)
+            // Phase 1: Reduce-Scatter (DMA fallback along ring_ord)
             for (int s = 0; s < ngpu - 1; s++) {
-                const int c_recv = (rank - s - 1 + ngpu) % ngpu;
+                const int c_recv = (rpos - s - 1 + ngpu) % ngpu;
                 DCK(cudaStreamWaitEvent(st, (s == 0) ? ev_ring_in[src_r] : ev_ring_step[src_r][s - 1], 0));
                 if (scnt[c_recv] > 0) {
                     DCK(cudaMemcpyPeerAsync(d_ring_tmp[rank], devs[rank],
@@ -1722,9 +1773,9 @@ void Hy4Comm::allreduce_f32(int rank, const float* part, float* sum, int n_elems
             // Ensure dst_r finished reading our RS chunks before we overwrite them during AG
             DCK(cudaStreamWaitEvent(st, ev_ring_step[dst_r][ngpu - 2], 0));
 
-            // Phase 2: All-Gather (DMA fallback)
+            // Phase 2: All-Gather (DMA fallback along ring_ord)
             for (int s = 0; s < ngpu - 1; s++) {
-                const int c_ag = (rank - s + ngpu) % ngpu;
+                const int c_ag = (rpos - s + ngpu) % ngpu;
                 DCK(cudaStreamWaitEvent(st, ev_ring_step[src_r][ngpu - 2 + s], 0));
                 if (scnt[c_ag] > 0) {
                     DCK(cudaMemcpyPeerAsync(sum4 + s0[c_ag], devs[rank],
@@ -1958,6 +2009,315 @@ void Hy4Comm::allgather_i32_slices(int rank, int* buf, const int* off_elems, con
         if (did_h2d) DCK(cudaStreamSynchronize(st));
         bar.wait(rank);
     }
+}
+
+// Level 2 Model Wisdom collective micro-benchmark:
+//  1) Real R=6 verify decode AllReduce (18,432 floats = 36 KiB BF16, 32-iter CUDA graph) comparing
+//     Host-BF16x8 vs P2P-BF16x8-PUSH vs P2P-BF16x8-RSAG UNDER live >= 2x L3 DDR4 streaming load.
+//  2) Topology-optimal Hamiltonian Ring discovery for P2P prefill AllReduce (4096 * D = 48 MB FP32 / 24 MB BF16)
+//     across all 3 distinct 4-GPU cycles ({0,1,2,3}, {0,2,1,3}, {0,1,3,2}) + stride-2 for 6/8 GPUs,
+//     comparing SM-posted k_hy4_p2p_push_bf16 Ring vs PeerDMA Ring vs Host D2H+H2D.
+// Zero persistent VRAM: every buffer is freed before returning.
+void hy4_bench_collectives_l2(const std::vector<int>& devs, bool p2p_active, int cpu_physical,
+                              int l3_effective_mib, Hy4CommL2Bench& out) {
+    const int ng = (int)devs.size();
+    if (ng < 2 || ng > HY4_MAX_GPUS) return;
+
+    // Ensure peer access is enabled when L2 runs with a cached L1 profile (before build_tp_plan).
+    if (p2p_active) {
+        std::vector<std::pair<int, int>> enabled_now;
+        bool all_ok = true;
+        for (int i = 0; i < ng && all_ok; i++) {
+            cudaSetDevice(devs[i]);
+            for (int j = 0; j < ng && all_ok; j++) {
+                if (i == j) continue;
+                int can = 0;
+                if (cudaDeviceCanAccessPeer(&can, devs[i], devs[j]) != cudaSuccess || !can) {
+                    all_ok = false;
+                    break;
+                }
+                cudaError_t pe = cudaDeviceEnablePeerAccess(devs[j], 0);
+                if (pe == cudaSuccess) {
+                    enabled_now.push_back({devs[i], devs[j]});
+                } else if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+                    cudaGetLastError();
+                } else {
+                    cudaGetLastError();
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!all_ok) {
+            for (const auto& pr : enabled_now) {
+                cudaSetDevice(pr.first);
+                cudaDeviceDisablePeerAccess(pr.second);
+            }
+            cudaGetLastError();
+            p2p_active = false;
+        }
+    }
+
+    auto median_d = [](std::vector<double>& v) -> double {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+
+    // Enable P2P temporarily only if caller says P2P is active; never throw/abort on errors.
+    constexpr int DEC_N = 6 * D;  // Representative speculative verify payload (18,432 floats = 36 KiB BF16)
+    constexpr int DEC_N8 = DEC_N >> 3;
+    constexpr int DEC_N4 = (MAXR * D + 3) / 4;
+    constexpr int PF_ROWS = 4096;
+    constexpr int PF_N = PF_ROWS * D;  // 12,582,912 floats = 48 MB FP32 / 24 MB BF16
+    const int shard_n4 = (((PF_N >> 2) + ng - 1) / ng + 1) & ~1;
+    const size_t shard_bytes = (size_t)shard_n4 * sizeof(float4);
+
+    std::vector<cudaStream_t> sts(ng, nullptr);
+    std::vector<float*> d_pf(ng, nullptr);
+    std::vector<float4*> d_rtmp(ng, nullptr);
+    std::vector<uint4*> d_par(ng, nullptr);
+    std::vector<uint32_t*> d_pfl(ng, nullptr), d_gt(ng, nullptr), h_gt(ng, nullptr);
+    std::vector<void*> h_stg(ng, nullptr);
+    std::vector<cudaEvent_t> ev0(ng, nullptr), ev1(ng, nullptr);
+    float4* h_dbuf = nullptr;
+    uint32_t* h_dflg = nullptr;
+    std::vector<float4*> d_dbuf(ng, nullptr);
+    std::vector<uint32_t*> d_dflg(ng, nullptr);
+
+    const size_t hbuf_b = (size_t)AR_SLOTS * ng * DEC_N4 * sizeof(float4);
+    const size_t hflg_b = (size_t)AR_SLOTS * ng * AR_HFL_STRIDE * sizeof(uint32_t);
+    const size_t par_b  = (size_t)AR_SLOTS * ng * ((MAXR * D + 7) / 8) * sizeof(uint4);
+    const size_t paf_b  = (size_t)AR_SLOTS * 2 * ng * AR_HFL_STRIDE * sizeof(uint32_t);
+    bool ok = (cudaHostAlloc((void**)&h_dbuf, hbuf_b, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+               cudaHostAlloc((void**)&h_dflg, hflg_b, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess);
+    if (ok) {
+        memset(h_dflg, 0, hflg_b);
+        for (int r = 0; r < ng && ok; r++) {
+            if (cudaSetDevice(devs[r]) != cudaSuccess ||
+                cudaStreamCreateWithFlags(&sts[r], cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev0[r], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev1[r], cudaEventDisableTiming) != cudaSuccess ||
+                cudaMalloc(&d_pf[r], (size_t)PF_N * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_rtmp[r], shard_bytes) != cudaSuccess ||
+                cudaMalloc(&d_gt[r], sizeof(uint32_t)) != cudaSuccess ||
+                cudaHostAlloc((void**)&h_gt[r], sizeof(uint32_t), cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(&h_stg[r], shard_bytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**)&d_dbuf[r], h_dbuf, 0) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**)&d_dflg[r], h_dflg, 0) != cudaSuccess) {
+                ok = false;
+            } else {
+                cudaMemsetAsync(d_pf[r], 0, (size_t)PF_N * sizeof(float), sts[r]);
+                cudaMemsetAsync(d_gt[r], 0, sizeof(uint32_t), sts[r]);
+                if (p2p_active) {
+                    if (cudaMalloc(&d_par[r], par_b) != cudaSuccess ||
+                        cudaMalloc(&d_pfl[r], paf_b) != cudaSuccess) {
+                        ok = false;
+                    } else {
+                        cudaMemsetAsync(d_par[r], 0, par_b, sts[r]);
+                        cudaMemsetAsync(d_pfl[r], 0, paf_b, sts[r]);
+                    }
+                }
+            }
+        }
+    }
+
+    auto sync_all = [&]() {
+        for (int r = 0; r < ng; r++) { cudaSetDevice(devs[r]); cudaStreamSynchronize(sts[r]); }
+    };
+
+    if (ok) {
+        sync_all();
+        // ---- 1. DDR4-Contended Decode AR Benchmark (Host vs P2P PUSH vs P2P RSAG) ----
+        const int n_burn = std::clamp(cpu_physical / 2, 4, 24);
+        const size_t burn_mb = std::max<size_t>(256, (size_t)std::max(64, l3_effective_mib) * 2);
+        const size_t burn_n = (burn_mb << 20) / sizeof(uint64_t);
+        std::vector<uint64_t> burn_buf(burn_n, 0x55AA55AAULL);
+        std::atomic<bool> burn_stop{false};
+        std::atomic<uint64_t> burn_sink{0};
+        std::vector<std::thread> burn_th;
+        burn_th.reserve(n_burn);
+        for (int t = 0; t < n_burn; t++) {
+            burn_th.emplace_back([&, t]() {
+                const size_t s0 = (burn_n * (size_t)t) / (size_t)n_burn;
+                const size_t s1 = (burn_n * (size_t)(t + 1)) / (size_t)n_burn;
+                uint64_t acc = 0;
+                while (!burn_stop.load(std::memory_order_relaxed)) {
+                    for (size_t i = s0; i < s1; i += 8) acc += burn_buf[i];
+                }
+                burn_sink.fetch_add(acc, std::memory_order_relaxed);
+            });
+        }
+
+        P2pArPtrs ptrs{};
+        for (int g = 0; g < ng; g++) { ptrs.rb[g] = d_par[g]; ptrs.fl[g] = d_pfl[g]; }
+        const int dec_max_n8 = (MAXR * D + 7) / 8;
+
+        auto bench_dec_mode = [&](int mode) -> double {
+            constexpr int kIters = 32;
+            std::vector<cudaGraph_t> gr(ng, nullptr);
+            std::vector<cudaGraphExec_t> ge(ng, nullptr);
+            bool gok = true;
+            for (int r = 0; r < ng && gok; r++) {
+                cudaSetDevice(devs[r]);
+                if (cudaStreamBeginCapture(sts[r], cudaStreamCaptureModeThreadLocal) != cudaSuccess) { gok = false; break; }
+                for (int it = 0; it < kIters; it++) {
+                    if (mode == 0) {
+                        k_hy4_ar_host_bf16x8_1b<1024><<<1, 1024, 0, sts[r]>>>(
+                            reinterpret_cast<const float4*>(d_pf[r]), reinterpret_cast<float4*>(d_pf[r]),
+                            DEC_N8, reinterpret_cast<uint4*>(d_dbuf[r]), d_dflg[r],
+                            r, ng, DEC_N4, 0, 1u, d_gt[r], (uint32_t)it);
+                    } else if (mode == 1) {
+                        k_hy4_ar_p2p_bf16_push<1024, false><<<1, 1024, 0, sts[r]>>>(
+                            reinterpret_cast<const float4*>(d_pf[r]), reinterpret_cast<float4*>(d_pf[r]),
+                            DEC_N8, ptrs, r, ng, dec_max_n8, 0, 1u, d_gt[r], (uint32_t)it);
+                    } else {
+                        k_hy4_ar_p2p_bf16_rsag<512><<<1, 512, 0, sts[r]>>>(
+                            reinterpret_cast<const float4*>(d_pf[r]), reinterpret_cast<float4*>(d_pf[r]),
+                            DEC_N8, ptrs, r, ng, dec_max_n8, 0, 1u, d_gt[r], (uint32_t)it);
+                    }
+                }
+                if (cudaStreamEndCapture(sts[r], &gr[r]) != cudaSuccess ||
+                    cudaGraphInstantiate(&ge[r], gr[r], 0) != cudaSuccess) gok = false;
+            }
+            std::vector<double> us;
+            if (gok) {
+                auto run1 = [&](uint32_t bt) -> double {
+                    for (int r = 0; r < ng; r++) {
+                        cudaSetDevice(devs[r]);
+                        *h_gt[r] = bt;
+                        cudaMemcpyAsync(d_gt[r], h_gt[r], sizeof(uint32_t), cudaMemcpyHostToDevice, sts[r]);
+                    }
+                    sync_all();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int r = 0; r < ng; r++) { cudaSetDevice(devs[r]); cudaGraphLaunch(ge[r], sts[r]); }
+                    sync_all();
+                    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                };
+                uint32_t bt = 0x600001u + (uint32_t)mode * 1024u;
+                run1(bt);
+                for (int rep = 0; rep < 3; rep++) {
+                    double d = run1(bt + (uint32_t)(rep + 1) * 64u);
+                    if (d > 1.0) us.push_back(d / (double)kIters);
+                }
+            }
+            for (int r = 0; r < ng; r++) {
+                cudaSetDevice(devs[r]);
+                if (ge[r]) cudaGraphExecDestroy(ge[r]);
+                if (gr[r]) cudaGraphDestroy(gr[r]);
+            }
+            cudaGetLastError();
+            return median_d(us);
+        };
+
+        out.dec_ar_host_us = bench_dec_mode(0);
+        if (p2p_active) {
+            out.dec_ar_p2p_push_us = bench_dec_mode(1);
+            if (ng >= 3) out.dec_ar_p2p_rsag_us = bench_dec_mode(2);
+        }
+        burn_stop.store(true, std::memory_order_relaxed);
+        for (auto& th : burn_th) th.join();
+        (void)burn_sink.load(std::memory_order_relaxed);
+
+        // ---- 2. Topology-Optimal Hamiltonian Ring Discovery for Prefill AR (SM-push vs DMA vs Host) ----
+        auto measure_pf = [&](auto fn, int warmup, int reps) -> double {
+            for (int w = 0; w < warmup; w++) fn();
+            std::vector<double> us;
+            for (int i = 0; i < reps; i++) {
+                const auto t0 = std::chrono::steady_clock::now();
+                fn();
+                const double dt = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                if (dt > 1.0) us.push_back(dt);
+            }
+            return median_d(us);
+        };
+
+        if (p2p_active) {
+            std::vector<std::vector<int>> cands;
+            if (ng == 4) {
+                cands = {{0, 1, 2, 3}, {0, 2, 1, 3}, {0, 1, 3, 2}};
+            } else {
+                std::vector<int> id(ng);
+                for (int r = 0; r < ng; r++) id[r] = r;
+                cands.push_back(id);
+                if (ng == 6) cands.push_back({0, 2, 4, 1, 3, 5});
+                if (ng == 8) cands.push_back({0, 2, 4, 6, 1, 3, 5, 7});
+            }
+            const int nhops = 2 * (ng - 1);
+            const int n8 = shard_n4 >> 1;
+            const int nb_sm = std::min(64, std::max(1, (n8 + 255) / 256));
+            double best_sm = 1e18, best_dma = 1e18;
+            std::vector<int> best_ord = cands[0];
+            for (const auto& ord : cands) {
+                std::vector<int> nxt(ng), prv(ng);
+                for (int k = 0; k < ng; k++) { nxt[ord[k]] = ord[(k + 1) % ng]; prv[ord[k]] = ord[(k + ng - 1) % ng]; }
+                // SM-posted BF16x8 Ring (Hy4's actual zero-copy-engine prefill collective)
+                const double u_sm = measure_pf([&]() {
+                    for (int h = 0; h < nhops; h++) {
+                        auto& ev_cur = (h & 1) ? ev1 : ev0;
+                        auto& ev_prv = (h & 1) ? ev0 : ev1;
+                        for (int r = 0; r < ng; r++) {
+                            cudaSetDevice(devs[r]);
+                            if (h > 0) cudaStreamWaitEvent(sts[r], ev_prv[prv[r]], 0);
+                            k_hy4_p2p_push_bf16<<<nb_sm, 256, 0, sts[r]>>>(
+                                reinterpret_cast<const float4*>(d_pf[r]), reinterpret_cast<uint4*>(d_rtmp[nxt[r]]), n8);
+                            cudaEventRecord(ev_cur[r], sts[r]);
+                        }
+                    }
+                    sync_all();
+                }, 1, 4);
+                // PeerDMA FP32 Ring comparison
+                const double u_dma = measure_pf([&]() {
+                    for (int h = 0; h < nhops; h++) {
+                        auto& ev_cur = (h & 1) ? ev1 : ev0;
+                        auto& ev_prv = (h & 1) ? ev0 : ev1;
+                        for (int r = 0; r < ng; r++) {
+                            cudaSetDevice(devs[r]);
+                            if (h > 0) cudaStreamWaitEvent(sts[r], ev_prv[prv[r]], 0);
+                            cudaMemcpyPeerAsync(d_rtmp[nxt[r]], devs[nxt[r]], d_pf[r], devs[r], shard_bytes, sts[r]);
+                            cudaEventRecord(ev_cur[r], sts[r]);
+                        }
+                    }
+                    sync_all();
+                }, 1, 3);
+                if (u_sm > 1.0 && u_sm < best_sm) { best_sm = u_sm; best_ord = ord; }
+                if (u_dma > 1.0 && u_dma < best_dma) best_dma = u_dma;
+            }
+            if (best_sm < 1e17) out.pf_ar_sm_us = best_sm;
+            if (best_dma < 1e17) out.pf_ar_dma_us = best_dma;
+            out.best_ring_order = best_ord;
+        }
+
+        // Equivalent simultaneous R-way Host D2H + H2D for 4096*D FP32 slice
+        out.pf_ar_host_us = measure_pf([&]() {
+            for (int s = 0; s < ng; s++) {
+                for (int r = 0; r < ng; r++) {
+                    cudaSetDevice(devs[r]);
+                    cudaMemcpyAsync(h_stg[r], d_pf[r], shard_bytes, cudaMemcpyDeviceToHost, sts[r]);
+                    cudaMemcpyAsync(d_rtmp[r], h_stg[r], shard_bytes, cudaMemcpyHostToDevice, sts[r]);
+                }
+            }
+            sync_all();
+        }, 1, 3);
+    }
+
+    for (int r = 0; r < ng; r++) {
+        cudaSetDevice(devs[r]);
+        if (d_pf[r]) cudaFree(d_pf[r]);
+        if (d_rtmp[r]) cudaFree(d_rtmp[r]);
+        if (d_par[r]) cudaFree(d_par[r]);
+        if (d_pfl[r]) cudaFree(d_pfl[r]);
+        if (d_gt[r]) cudaFree(d_gt[r]);
+        if (h_gt[r]) cudaFreeHost(h_gt[r]);
+        if (h_stg[r]) cudaFreeHost(h_stg[r]);
+        if (ev0[r]) cudaEventDestroy(ev0[r]);
+        if (ev1[r]) cudaEventDestroy(ev1[r]);
+        if (sts[r]) cudaStreamDestroy(sts[r]);
+    }
+    if (h_dbuf) cudaFreeHost(h_dbuf);
+    if (h_dflg) cudaFreeHost(h_dflg);
+    cudaSetDevice(devs[0]);
+    cudaGetLastError();
 }
 
 }  // namespace hy4

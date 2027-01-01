@@ -107,7 +107,7 @@ FAMILIES = {
         seg_mark="<｜hy_start:opensource｜>",
         prefill_chunk=8192,
         # Default 1M context (auto host-RAM DSA KV + lazy VMM x_ik); supports --max-ctx 2M / 4M seamlessly
-        max_ctx=1048576,
+        max_ctx=1048576, max_ctx_hard=4194304,
         prefill_turns="slices",
         stats_file="~/.cache/qengine/stats-hy4.json",
     ),
@@ -599,7 +599,7 @@ FLAGS = {
                              note="gpt-oss always reasons: none renders as low"),
     # the DSV4 / HY4 / M5F single-sequence engine flags (dsv4_flags / hy4_flags / m5flash_flags); --tier-reset / --no-prefix-share also turn off
     # gpt-oss's shared system-part snapshot
-    "engine_args": Knob({DSV4, HY4}), "cache_dir": Knob({DSV4}), "no_dspark": Knob({DSV4, HY4}),
+    "engine_args": Knob({DSV4, HY4}), "cache_dir": Knob({DSV4, HY4}), "no_dspark": Knob({DSV4, HY4}),
     "no_dfly": Knob({HY4}), "dfly_tau": Knob({HY4}),
     "no_mtp": Knob({M5F}), "mtp_tau": Knob({M5F}),
     "archive_gib": Knob({DSV4, HY4, M5F}), "kv_pool_mib": Knob({DSV4}), "route_margin": Knob({DSV4, HY4}),

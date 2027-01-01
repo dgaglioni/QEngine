@@ -1,5 +1,7 @@
 // ---------------------------------------------------------------- create() & memory management
 
+static void warmup_decode_graphs(Engine* E);
+
 Engine* create(const Options& opt) {
     auto t0 = clk::now();
     Engine* E = new Engine();
@@ -18,7 +20,17 @@ Engine* create(const Options& opt) {
     if (const char* s = getenv("HY4_BG_BOUND"); s && *s) E->bg_bound = (atoi(s) != 0);
     if (const char* s = getenv("HY4_ADMIT_STEP_CAP"); s && *s) E->admit_step_cap = std::clamp(atoi(s), 1, NL * 2);
     if (const char* s = getenv("HY4_KV_BIG_STAGE"); s && *s) E->kv_big_stage = (atoi(s) != 0);
-    if (const char* s = getenv("HY4_DF_OPT"); s && *s) E->df_opt = (atoi(s) != 0);
+    if (const char* s = getenv("HY4_DF_OPT"); s && *s) {
+        const int v = atoi(s);
+        E->df_opt = (v != 0);
+        E->dfopt.enabled = (v != 0);
+        E->dfopt.mode = (v == 2) ? 2 : (v != 0 ? 1 : 0);
+    }
+    if (const char* s = getenv("HY4_DF_KMIN"); s && *s) E->dfopt.k_min = std::clamp(atoi(s), 0, 7);
+    if (const char* s = getenv("HY4_PF_HYBRID"); s && *s) E->pf_hybrid = (atoi(s) != 0);
+    if (const char* s = getenv("HY4_PF_ADAPT"); s && *s) E->pf_adapt = (atoi(s) != 0);
+    if (const char* s = getenv("HY4_PF_CPU_MAX_M"); s && *s) E->pf_cpu_max_m = std::clamp(atoi(s), 1, CPU_PF_MAX_M);
+    if (const char* s = getenv("HY4_WARMUP_GRAPHS"); s && *s) E->warmup_graphs = (atoi(s) != 0);
     if (const char* s = getenv("HY4_PF_WARM"); s && *s) E->pf_warm = (atoi(s) != 0);
     if (const char* s = getenv("HY4_CP_STEP"); s && *s) {
         const int v = atoi(s);
@@ -42,7 +54,7 @@ Engine* create(const Options& opt) {
     }
     SafeTensors& st = E->stf;
 
-    // 2. Discover visible GPUs & build arbitrary N-GPU TP plan
+    // 2. Discover visible GPUs, decide KV/indexer formats early, and run shared Performance Tuner (L1 + L2)
     int ndev = 0;
     DCK(cudaGetDeviceCount(&ndev));
     DCHECK(ndev >= 1, "hy4-tp: no CUDA devices found");
@@ -52,17 +64,17 @@ Engine* create(const Options& opt) {
         DCHECK(req >= 1 && req <= ndev && req <= NGRP, "HY4_TP=%d invalid (ndev=%d, max=%d)", req, ndev, NGRP);
         ngpu = req;
     }
-    E->plan = build_tp_plan(ngpu);
-    print_tp_plan(E->plan);
-
-    for (int r = 0; r < HY4_MAX_GPUS; r++)
-        for (int t = 0; t < NMTAG; t++) g_vram_bytes[r][t].store(0, std::memory_order_relaxed);
 
     if (const char* gs = getenv("HY4_GRAPH"); gs && *gs) E->graphs_on = (atoi(gs) != 0);
     if (const char* pl = getenv("HY4_PREFILL_LEGACY"); pl && *pl) E->pf_legacy = (atoi(pl) != 0);
     if (const char* pb = getenv("HY4_PFS_BORROW_MIN_N"); pb && *pb) E->pfs_borrow_min_n = std::max(MAXR + 1, atoi(pb));
     if (const char* pm = getenv("HY4_PFS_MIN_N"); pm && *pm) E->pfs_min_n = std::max(MAXR + 1, atoi(pm));
     if (const char* da = getenv("HY4_DFLY_ADAPT"); da && *da) E->dfly_adapt = (atoi(da) != 0);
+    if (const char* dd = getenv("HY4_DYN_DECAY"); dd && *dd) E->o.dyn_decay = std::clamp((float)atof(dd), 0.50f, 0.9999f);
+    if (const char* dm = getenv("HY4_DYN_MARGIN"); dm && *dm) E->o.dyn_margin = std::max(0.0f, (float)atof(dm));
+    if (const char* dw = getenv("HY4_DYN_WINDOW"); dw && *dw) E->o.dyn_window = atoi(dw);
+    if (const char* cp = getenv("HY4_CHECK_POOL"); cp && *cp) E->check_pool = (atoi(cp) != 0);
+    if (const char* cv = getenv("HY4_CPU_VERIFY"); cv && *cv) E->cpu_verify = (atoi(cv) != 0);
     if (const char* rd = getenv("HY4_ROUTE_DUMP"); rd && *rd) E->route_dump_path = rd;
     E->idx_shard = (ngpu > 1);
     if (const char* is = getenv("HY4_IDX_SHARD"); is && *is) E->idx_shard = (ngpu > 1) && (atoi(is) != 0);
@@ -70,22 +82,7 @@ Engine* create(const Options& opt) {
         E->xik_i8 = (strcmp(xf, "bf16") != 0 && strcmp(xf, "BF16") != 0 && strcmp(xf, "0") != 0);
     }
 
-    // Auto-cap default 8K chunk to 4K on smaller-VRAM GPUs (< 20 GiB) unless explicitly overridden
-    if (!chunk_env && E->o.chunk > 4096) {
-        size_t min_vram = (size_t)-1;
-        for (int r = 0; r < ngpu; r++) {
-            cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, E->plan.r[r].dev) == cudaSuccess)
-                min_vram = std::min(min_vram, prop.totalGlobalMem);
-        }
-        if (min_vram < ((size_t)20ULL << 30)) {
-            E->o.chunk = 4096;
-            logf_("hy4-tp: auto-capped prefill chunk to 4096 (min GPU VRAM %.1f GiB < 20 GiB; override via --chunk / HY4_CHUNK)\n",
-                  (double)min_vram / 1073741824.0);
-        }
-    }
-
-    // 3. Decide DSA KV placement: VRAM vs ONE shared pinned mapped host-RAM table
+    // Decide DSA KV placement early so L2 Model Wisdom key captures exact KV/XIK config
     {
         if (E->o.kv_ram >= 0) E->kv_in_ram = (E->o.kv_ram != 0);
         else if (const char* kv = getenv("HY4_KV"); kv && *kv)
@@ -101,6 +98,79 @@ Engine* create(const Options& opt) {
                 logf_("hy4-tp: HY4_NOIDX=1 incompatible with HY4_KV_FMT=q8; falling back to bf16 host KV\n");
                 E->kv_q8 = false;
             }
+        }
+    }
+
+    // Query initial per-GPU free VRAM (before loading weights) for L2 mixed-VRAM TP planning & chunk budgeting
+    std::vector<int> devs_vec(ngpu);
+    std::vector<long long> free_vram_mib(ngpu, 0);
+    long long sum_free_mib = 0;
+    for (int r = 0; r < ngpu; r++) {
+        devs_vec[r] = r;
+        DCK(cudaSetDevice(r));
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+            free_vram_mib[r] = (long long)(fb >> 20);
+            sum_free_mib += free_vram_mib[r];
+        }
+    }
+    DCK(cudaSetDevice(0));
+
+    // Shared Performance Tuner: Level 1 (Hardware_Profiler) + Level 2 (MW_Hy4.1_W8A16)
+    const bool pt_off = E->o.perf_tuner_off || (getenv("QE_PERF_TUNER") && atoi(getenv("QE_PERF_TUNER")) == 0);
+    if (!pt_off) {
+        const bool recal_all = getenv("QE_RECALIBRATE") && atoi(getenv("QE_RECALIBRATE")) != 0;
+        const bool recal_hw = E->o.recalibrate_hw || recal_all ||
+                              (getenv("QE_RECALIBRATE_HW") && atoi(getenv("QE_RECALIBRATE_HW")) != 0);
+        const bool recal_m = E->o.recalibrate_model || recal_all ||
+                             (getenv("QE_RECALIBRATE_MODEL") && atoi(getenv("QE_RECALIBRATE_MODEL")) != 0);
+        const bool pt_nocache = getenv("QE_PERF_NO_CACHE") && atoi(getenv("QE_PERF_NO_CACHE")) != 0;
+        std::string pt_dir = E->o.perf_cache_dir;
+        if (pt_dir.empty()) {
+            if (const char* pd = getenv("QE_PERF_CACHE_DIR"); pd && *pd) pt_dir = pd;
+        }
+        qe_pt::HwProfileOptions hopt;
+        hopt.gpu_ids = devs_vec;
+        hopt.cache_dir = pt_dir.empty() ? qe_pt::default_perf_cache_dir(E->o.cache_dir) : pt_dir;
+        hopt.storage_probe_dir = E->o.cache_dir.empty() ? hopt.cache_dir : E->o.cache_dir;
+        hopt.force_recalibrate = recal_hw;
+        hopt.disable_cache = pt_nocache;
+        E->hw_profile = qe_pt::load_or_probe_hw_profile_cuda(hopt);
+        const bool p2p_est = (ngpu > 1) && E->hw_profile.interconnect.p2p_ok_all &&
+                             !(getenv("HY4_NOP2P") && atoi(getenv("HY4_NOP2P")) != 0);
+        E->all_vram = (E->o.dyn != 0) && (sum_free_mib >= (long long)165000 + (long long)ngpu * 11000LL);
+        E->wisdom = load_or_tune_hy4_wisdom(E, E->hw_profile, devs_vec, p2p_est, hopt.cache_dir,
+                                            recal_m || recal_hw, pt_nocache, free_vram_mib);
+        apply_hy4_wisdom(E, E->hw_profile, E->wisdom);
+        E->all_vram = false;  // exact all_vram is computed post-trunk-load in Step 6a
+    }
+
+    const std::vector<int>* auto_tp_grp =
+        (E->wisdom.valid && !E->wisdom.plan.auto_tp_groups.empty()) ? &E->wisdom.plan.auto_tp_groups : nullptr;
+    E->plan = build_tp_plan(ngpu, nullptr, auto_tp_grp);
+    print_tp_plan(E->plan);
+
+    for (int r = 0; r < HY4_MAX_GPUS; r++)
+        for (int t = 0; t < NMTAG; t++) g_vram_bytes[r][t].store(0, std::memory_order_relaxed);
+
+    // Auto-cap default 8K chunk to 4K on smaller-VRAM GPUs (< 20 GiB) unless explicitly overridden
+    if (!chunk_env && !E->o.chunk_set && E->o.chunk > 4096) {
+        size_t min_vram = (size_t)-1;
+        for (int r = 0; r < ngpu; r++) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, E->plan.r[r].dev) == cudaSuccess)
+                min_vram = std::min(min_vram, prop.totalGlobalMem);
+        }
+        if (min_vram < ((size_t)20ULL << 30)) {
+            E->o.chunk = 4096;
+            logf_("hy4-tp: auto-capped prefill chunk to 4096 (min GPU VRAM %.1f GiB < 20 GiB; override via --chunk / HY4_CHUNK)\n",
+                  (double)min_vram / 1073741824.0);
+        }
+    }
+
+    // 3. Log DSA KV placement & check RLIMIT_MEMLOCK early
+    {
+        if (E->kv_in_ram) {
             const double active_gib = (double)12 * E->o.maxctx * E->kv_host_row_bytes() / 1073741824.0;
             logf_("hy4-tp: shared host-RAM DSA KV (%s, %zu B/row, ctx %d -> %.2f GiB total across all %d GPUs, single-slab + hybrid VRAM staging)\n",
                   E->kv_q8 ? "Q8" : "BF16", E->kv_host_row_bytes(), E->o.maxctx, active_gib, ngpu);
@@ -113,9 +183,17 @@ Engine* create(const Options& opt) {
         if (est_kv_pin + est_exp_pin > 0) warn_if_low_memlock(est_kv_pin + est_exp_pin);
     }
 
-    // 4. Initialize worker pool & collectives
+    // 4. Initialize worker pool & collectives (passing L1+L2 Perf-Tuner loaded-DDR4 comm hints when available)
     E->pool.init(E->plan);
-    E->comm.init(E->plan, E->o.chunk, E->o.cpu_threads);
+    const int pt_comm_hints[4] = {
+        E->wisdom.plan.use_p2p_dec ? 1 : 0,
+        E->wisdom.plan.use_p2p_dec_rsag ? 1 : 0,
+        E->wisdom.plan.use_p2p_pf_sm ? 1 : 0,
+        E->wisdom.plan.use_p2p_pf ? 1 : 0
+    };
+    const std::vector<int>* pt_ring_ord =
+        (E->wisdom.valid && !E->wisdom.plan.pf_ring_order.empty()) ? &E->wisdom.plan.pf_ring_order : nullptr;
+    E->comm.init(E->plan, E->o.chunk, E->o.cpu_threads, E->wisdom.valid ? pt_comm_hints : nullptr, pt_ring_ord);
     E->R.resize(ngpu);
 
     // Allocate shared host-RAM DSA KV as ONE 2 MiB-aligned contiguous slab (1 mmap, 1 mbind, 1 cudaHostRegister)
@@ -1100,7 +1178,9 @@ Engine* create(const Options& opt) {
             }
 
             int ncpu = (int)std::thread::hardware_concurrency();
-            int nw = std::clamp(ncpu / 2, 4, 16);
+            int nw = (E->wisdom.valid && E->wisdom.plan.engram_threads > 0)
+                         ? E->wisdom.plan.engram_threads
+                         : std::clamp(ncpu / 2, 4, 16);
             if (const char* s = getenv("HY4_ENGRAM_THREADS"); s && *s) nw = std::clamp(atoi(s), 1, 32);
             nw = std::min(nw, std::max(1, (int)jobs.size()));
 
@@ -1187,6 +1267,9 @@ Engine* create(const Options& opt) {
         } else if (!has_avx2) {
             want_lane = false;
             off_reason = "CPU lacks AVX2+FMA+F16C (GPU-only fallback)";
+        } else if (lane_mode < 0 && E->wisdom.valid && E->wisdom.plan.cpu_lane_auto_off) {
+            want_lane = false;
+            off_reason = "auto-OFF (Perf-Tuner L2 wisdom; pass --cpu-lane 1 or HY4_CPU_LANE=1 to force)";
         } else if (lane_mode < 0 && ngpu >= 8 && avg_vram_frac >= 0.75) {
             // On 8x-10x 24 GB rigs (~78-86% VRAM resident, tiny 0.6-1.2 MB/GPU slices across 8-10 PCIe links),
             // auto-disabling CPU offload avoids 41 per-layer host syncs/pass; --cpu-lane 1 / HY4_CPU_LANE=1 forces ON.
@@ -1205,8 +1288,10 @@ Engine* create(const Options& opt) {
         E->cpu_map = build_cpu_core_map(ngpu, req_th, os_res);
         const int n_lane = (int)E->cpu_map.lane_cpus.size();
         const bool hi_tier = (n_lane >= Engine::CPU_LANE_HI_THREADS);
-        E->cpu_pct_r1 = hi_tier ? Engine::CPU_PCT_R1_HI : Engine::CPU_PCT_R1_STD;
-        E->cpu_pct_batch = hi_tier ? Engine::CPU_PCT_BATCH_HI : Engine::CPU_PCT_BATCH_STD;
+        E->cpu_pct_r1 = E->wisdom.valid ? E->wisdom.plan.cpu_pct_r1
+                                        : (hi_tier ? Engine::CPU_PCT_R1_HI : Engine::CPU_PCT_R1_STD);
+        E->cpu_pct_batch = E->wisdom.valid ? E->wisdom.plan.cpu_pct_batch
+                                           : (hi_tier ? Engine::CPU_PCT_BATCH_HI : Engine::CPU_PCT_BATCH_STD);
 
         bool r1_env = false, batch_env = false;
         if (const char* s = getenv("HY4_CPU_PCT_R1"); s && *s) {
@@ -1234,8 +1319,11 @@ Engine* create(const Options& opt) {
                     };
                 }
             }
-            const int def_spin = E->cpu_map.tp_lane_shared ? 0 : 3000;
+            const int def_spin = E->cpu_map.tp_lane_shared ? 0 : (E->wisdom.valid ? E->wisdom.plan.cpu_spin_us : 3000);
             E->cpu_lane.init(E->cpu_map.lane_cpus, ngpu, max_inter_r, def_spin);
+            if (E->wisdom.valid && E->wisdom.plan.l3_cap_mb > 0) {
+                E->cpu_lane.set_l3_cap_mb(E->wisdom.plan.l3_cap_mb);
+            }
             E->pool.pin_workers(E->cpu_map.tp_cpus);
             E->cpu_lane_on = E->cpu_lane.active();
             auto fmt_cpus = [](const std::vector<int>& v) {
@@ -1248,9 +1336,11 @@ Engine* create(const Options& opt) {
             };
             const char* pct_src = (r1_env && batch_env)
                                       ? "env"
-                                      : ((r1_env || batch_env)
-                                             ? (hi_tier ? "auto:>=14th+env" : "auto:<14th+env")
-                                             : (hi_tier ? "auto:>=14th" : "auto:<14th"));
+                                      : (E->wisdom.valid
+                                             ? ((r1_env || batch_env) ? "perf-tuner+env" : "perf-tuner")
+                                             : ((r1_env || batch_env)
+                                                    ? (hi_tier ? "auto:>=14th+env" : "auto:<14th+env")
+                                                    : (hi_tier ? "auto:>=14th" : "auto:<14th")));
             char topo_buf[160];
             if (E->cpu_map.hybrid_intel) {
                 snprintf(topo_buf, sizeof(topo_buf), "hybrid %dP+%dE%s",
@@ -1263,9 +1353,9 @@ Engine* create(const Options& opt) {
                 snprintf(topo_buf, sizeof(topo_buf), "%dP/stride8-vm%s",
                          E->cpu_map.phys_cores, E->cpu_map.compact_tp ? ", compact-tp" : "");
             }
-            logf_("hy4-tp: CPU cold-expert lane ON (%d AVX2 %s threads, %s, spin=%dus, r1=%d%% batch=%d%% [%s]) | CPUs os=[%s] tp=[%s] lane=[%s]\n",
+            logf_("hy4-tp: CPU cold-expert lane ON (%d AVX2 %s threads, %s, spin=%dus, l3_cap=%dMB, r1=%d%% batch=%d%% [%s]) | CPUs os=[%s] tp=[%s] lane=[%s]\n",
                   E->cpu_lane.num_threads(), E->cpu_lane.use_fp32() ? "FP32" : "INT16",
-                  topo_buf, E->cpu_lane.spin_us(), E->cpu_pct_r1, E->cpu_pct_batch, pct_src,
+                  topo_buf, E->cpu_lane.spin_us(), E->cpu_lane.l3_cap_mb(), E->cpu_pct_r1, E->cpu_pct_batch, pct_src,
                   fmt_cpus(E->cpu_map.os_cpus).c_str(),
                   fmt_cpus(E->cpu_map.tp_cpus).c_str(),
                   fmt_cpus(E->cpu_map.lane_cpus).c_str());
@@ -1274,6 +1364,11 @@ Engine* create(const Options& opt) {
             logf_("hy4-tp: CPU cold-expert lane OFF (%s)\n", off_reason);
         }
     }
+
+    // 10. Optional zero-bloat telemetry init (0 B VRAM when HY4_XRAY=0 / HY4_XRAY_BEH=0 / stripped)
+    E->xray.init_from_env();
+    hy4_xray_gpu_ensure(E);
+    if (E->warmup_graphs && E->graphs_on) warmup_decode_graphs(E);
 
     return E;
 }
@@ -1356,6 +1451,7 @@ void destroy(Engine* E) {
     };
     double free_pre_drop = vlog ? min_free_mib() : 0.0;
     dump_route_counts(E, false);
+    hy4_xray_gpu_destroy(E);
     drop_dec_graphs(E);
     if (vlog) {
         double free_post_drop = min_free_mib();
@@ -1382,24 +1478,24 @@ void destroy(Engine* E) {
             if (W.a_wv) cudaFree((void*)W.a_wv);
             free_linw(W.a_wgate);
             free_linw(W.a_wo);
-            if (W.a_qnorm) cudaFree(W.a_qnorm);
-            if (W.a_kvnorm) cudaFree(W.a_kvnorm);
-            if (W.a_onorm) cudaFree(W.a_onorm);
-            if (W.a_sink) cudaFree(W.a_sink);
-            if (W.attn_norm) cudaFree(W.attn_norm);
-            if (W.ffn_norm) cudaFree(W.ffn_norm);
+            if (W.a_qnorm) dfree_maybe(W.a_qnorm);
+            if (W.a_kvnorm) dfree_maybe(W.a_kvnorm);
+            if (W.a_onorm) dfree_maybe(W.a_onorm);
+            if (W.a_sink) dfree_maybe(W.a_sink);
+            if (W.attn_norm) dfree_maybe(W.attn_norm);
+            if (W.ffn_norm) dfree_maybe(W.ffn_norm);
             for (int i = 0; i < 2; i++) {
-                if (W.hc_fn[i]) cudaFree(W.hc_fn[i]);
-                if (W.hc_scale[i]) cudaFree(W.hc_scale[i]);
-                if (W.hc_base[i]) cudaFree(W.hc_base[i]);
+                if (W.hc_fn[i]) dfree_maybe(W.hc_fn[i]);
+                if (W.hc_scale[i]) dfree_maybe(W.hc_scale[i]);
+                if (W.hc_base[i]) dfree_maybe(W.hc_base[i]);
             }
             if (W.x_wq) cudaFree((void*)W.x_wq);
             if (W.x_wk_tok) cudaFree((void*)W.x_wk_tok);
             if (W.x_wproj) cudaFree((void*)W.x_wproj);
-            if (W.x_knorm_tok) cudaFree(W.x_knorm_tok);
-            if (W.x_knorm) cudaFree(W.x_knorm);
+            if (W.x_knorm_tok) dfree_maybe(W.x_knorm_tok);
+            if (W.x_knorm) dfree_maybe(W.x_knorm);
             if (W.x_kvg) cudaFree(W.x_kvg);
-            if (W.x_ape) cudaFree(W.x_ape);
+            if (W.x_ape) dfree_maybe(W.x_ape);
             if (W.x_ik_vmm.reserved > 0) vr_destroy(W.x_ik_vmm);
             else if (W.x_ik) cudaFree(W.x_ik);
             if (W.x_tail) cudaFree(W.x_tail);
@@ -1409,22 +1505,22 @@ void destroy(Engine* E) {
             free_linw(W.m_d_gate);
             free_linw(W.m_d_up);
             free_linw(W.m_d_down);
-            if (W.m_d_norm) cudaFree(W.m_d_norm);
+            if (W.m_d_norm) dfree_maybe(W.m_d_norm);
             if (W.m_gate) cudaFree((void*)W.m_gate);
-            if (W.m_gate_b) cudaFree(W.m_gate_b);
+            if (W.m_gate_b) dfree_maybe(W.m_gate_b);
             free_linw(W.m_sh_gu);
             free_linw(W.m_sh_gate);
             free_linw(W.m_sh_up);
             free_linw(W.m_sh_down);
             free_linw(W.m_xl_down);
             free_linw(W.m_xl_up);
-            if (W.m_cnorm) cudaFree(W.m_cnorm);
+            if (W.m_cnorm) dfree_maybe(W.m_cnorm);
             if (W.d_dslot) cudaFree(W.d_dslot);
             if (W.d_cold_idx) cudaFree(W.d_cold_idx);
             if (W.h_arena) host_free_mapped(W.h_arena);
             if (W.e_hnorm) cudaFree(W.e_hnorm);
             if (W.e_qk) cudaFree(W.e_qk);
-            if (W.e_gamma) cudaFree(W.e_gamma);
+            if (W.e_gamma) dfree_maybe(W.e_gamma);
             free_linw(W.e_kv);
             if (W.e_kvb) cudaFree(W.e_kvb);
             if (W.e_sc) cudaFree(W.e_sc);
@@ -1448,35 +1544,35 @@ void destroy(Engine* E) {
                 if (DL.a_wv) cudaFree((void*)DL.a_wv);
                 free_linw(DL.a_wgate);
                 free_linw(DL.a_wo);
-                if (DL.a_qnorm) cudaFree(DL.a_qnorm);
-                if (DL.a_kvnorm) cudaFree(DL.a_kvnorm);
-                if (DL.a_onorm) cudaFree(DL.a_onorm);
-                if (DL.a_sink) cudaFree(DL.a_sink);
-                if (DL.attn_norm) cudaFree(DL.attn_norm);
-                if (DL.ffn_norm) cudaFree(DL.ffn_norm);
+                if (DL.a_qnorm) dfree_maybe(DL.a_qnorm);
+                if (DL.a_kvnorm) dfree_maybe(DL.a_kvnorm);
+                if (DL.a_onorm) dfree_maybe(DL.a_onorm);
+                if (DL.a_sink) dfree_maybe(DL.a_sink);
+                if (DL.attn_norm) dfree_maybe(DL.attn_norm);
+                if (DL.ffn_norm) dfree_maybe(DL.ffn_norm);
                 free_linw(DL.m_d_gu);
                 free_linw(DL.m_d_gate);
                 free_linw(DL.m_d_up);
                 free_linw(DL.m_d_down);
             }
             free_linw(D2.f_eh);
-            if (D2.f_enorm) cudaFree(D2.f_enorm);
-            if (D2.f_hnorm) cudaFree(D2.f_hnorm);
-            if (D2.f_gate) cudaFree(D2.f_gate);
-            if (D2.f_gate1) cudaFree(D2.f_gate1);
-            if (D2.f_gate2) cudaFree(D2.f_gate2);
-            if (D2.final_norm) cudaFree(D2.final_norm);
+            if (D2.f_enorm) dfree_maybe(D2.f_enorm);
+            if (D2.f_hnorm) dfree_maybe(D2.f_hnorm);
+            if (D2.f_gate) dfree_maybe(D2.f_gate);
+            if (D2.f_gate1) dfree_maybe(D2.f_gate1);
+            if (D2.f_gate2) dfree_maybe(D2.f_gate2);
+            if (D2.final_norm) dfree_maybe(D2.final_norm);
             free_linw(D2.hc_gu_w);
             free_linw(D2.hc_gate);
             free_linw(D2.hc_up);
             free_linw(D2.hc_down);
-            if (D2.hc_hnorm) cudaFree(D2.hc_hnorm);
-            if (D2.hc_enorm) cudaFree(D2.hc_enorm);
+            if (D2.hc_hnorm) dfree_maybe(D2.hc_hnorm);
+            if (D2.hc_enorm) dfree_maybe(D2.hc_enorm);
             if (D2.lc_out) cudaFree((void*)D2.lc_out);
-            if (D2.lc_slot_scale) cudaFree(D2.lc_slot_scale);
+            if (D2.lc_slot_scale) dfree_maybe(D2.lc_slot_scale);
             if (D2.lc_low) cudaFree(D2.lc_low);
-            if (D2.conf_w) cudaFree(D2.conf_w);
-            if (D2.conf_b) cudaFree(D2.conf_b);
+            if (D2.conf_w) dfree_maybe(D2.conf_w);
+            if (D2.conf_b) dfree_maybe(D2.conf_b);
             if (D2.h) cudaFree(D2.h);
             if (D2.x) cudaFree(D2.x);
             if (D2.x_bf16) cudaFree(D2.x_bf16);
@@ -1509,10 +1605,10 @@ void destroy(Engine* E) {
         }
         if (c.h_pf_jobs) cudaFreeHost(c.h_pf_jobs);
         if (c.head) cudaFree((void*)c.head);
-        if (c.fnorm) cudaFree(c.fnorm);
-        if (c.hc_head_fn) cudaFree(c.hc_head_fn);
-        if (c.hc_head_base) cudaFree(c.hc_head_base);
-        if (c.hc_head_scale) cudaFree(c.hc_head_scale);
+        if (c.fnorm) dfree_maybe(c.fnorm);
+        if (c.hc_head_fn) dfree_maybe(c.hc_head_fn);
+        if (c.hc_head_base) dfree_maybe(c.hc_head_base);
+        if (c.hc_head_scale) dfree_maybe(c.hc_head_scale);
         if (c.d_logits) cudaFree(c.d_logits);
         if (c.d_vpart) cudaFree(c.d_vpart);
         if (c.h_vpart) cudaFreeHost(c.h_vpart);
@@ -1570,6 +1666,9 @@ void destroy(Engine* E) {
         if (c.st2) cudaStreamDestroy(c.st2);
         if (c.cp) cudaStreamDestroy(c.cp);
     });
+    if (E->h_pf_xl) { cudaFreeHost(E->h_pf_xl); E->h_pf_xl = nullptr; }
+    if (E->h_pf_aol) { cudaFreeHost(E->h_pf_aol); E->h_pf_aol = nullptr; }
+    g_static_arena.free_all();
     (void)ngpu;
     E->cpu_lane.destroy();
     E->comm.destroy();

@@ -5,6 +5,7 @@
 #include "engine.h"
 
 #include <cstddef>
+#include <vector>
 
 namespace hy4 {
 
@@ -48,9 +49,10 @@ struct Hy4Plan {
     int dsa_rank_count[HY4_MAX_GPUS] = {};
 };
 
-// Build a balanced (or HY4_TP_GROUPS-customized) TP plan for visible CUDA devices [0 .. ngpu-1].
+// Build a balanced (or HY4_TP_GROUPS / auto mixed-VRAM customized) TP plan for visible CUDA devices [0 .. ngpu-1].
+// Precedence: HY4_TP_GROUPS env > auto_groups (from Perf-Tuner L2 mixed-VRAM detection) > equal split.
 // Probes and enables full-mesh P2P when available (unless HY4_NOP2P=1).
-Hy4Plan build_tp_plan(int ngpu, const int* devs = nullptr);
+Hy4Plan build_tp_plan(int ngpu, const int* devs = nullptr, const std::vector<int>* auto_groups = nullptr);
 
 // Log a concise summary of the TP plan to stderr.
 void print_tp_plan(const Hy4Plan& p);

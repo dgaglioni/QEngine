@@ -19,28 +19,56 @@ static int decode_impl(Engine* E, int t, StepTimes* tm, float* logits_out, bool 
     E->step_cpu_ms = 0.0;
     E->step_lane_bytes = 0;
     E->step_nucold = 0;
+#if HY4_XRAY_BUILD
+    if (HY4_XRAY_UNLIKELY(E->xray.on)) E->xray.begin_step_layers();
+#endif
     ensure_x_ik_capacity(E, E->pos);
     run_forward_block(E, s, 1, true);
+    auto th0 = clk::now();
     int next_tok = 0;
     head_eval(E, 0, 1, &next_tok, nullptr, nullptr, logits_out, allow_sample);
+    const double head_wall_ms = ms_since(th0);
     dfly_save_target_h(E, 0, 0);
     maybe_capture_cp_decode(E, s, E->pos);
 
     auto td0 = clk::now();
     record_decode_routes(E, 1);
-    if (E->o.dyn && !E->all_vram) dyn_update_decode(E, 1, tm);
+    StepTimes local_tm;
+    StepTimes* tm_use = tm ? tm : (HY4_XRAY_UNLIKELY(E->xray.on) ? &local_tm : nullptr);
+    if (E->o.dyn && !E->all_vram) dyn_update_decode(E, 1, tm_use);
     const double dyn_ms = ms_since(td0);
     double head_ms = 0.0;
     if (g_prof.on) g_prof.finish(dyn_ms, &head_ms);
+    const double wall_ms = ms_since(t0);
+#if HY4_XRAY_BUILD
+    if (HY4_XRAY_UNLIKELY(E->xray.on || E->xray.futrec_fp != nullptr)) {
+        if (E->xray.futrec_fp) {
+            const int sid = (int)E->xray.total_passes;
+            for (int l = 1; l < NL; l++) {
+                const int* hds = (E->total_pool_slots > 0) ? E->dyn[l].h_dslot.data() : nullptr;
+                E->xray.record_futrec(sid, l, 1, 1, E->h_dec_rids[l], hds);
+            }
+        }
+        if (E->xray.on) {
+            float beh6[Hy4XrayState::BEH_LOGIT_FLOATS] = {};
+            if (E->xray.beh_on) hy4_xray_beh_logits_merge(E, 1, beh6);
+            E->xray.record_step(1, 1, E->pos, wall_ms, 0.0, E->step_wait_route_ms, E->step_cpu_ms,
+                                head_wall_ms, dyn_ms, tm_use ? tm_use->ncold : 0, tm_use ? tm_use->nhot : 0,
+                                E->step_lane_bytes, false, false, E->xray.beh_on ? beh6 : nullptr);
+            if (E->xray.dump_every > 0 && (E->xray.total_passes % E->xray.dump_every) == 0)
+                E->xray.dump_to_file(nullptr);
+        }
+    }
+#endif
 
     if (tm) {
-        tm->total += ms_since(t0);
+        tm->total += wall_ms;
         tm->wait_route += E->step_wait_route_ms;
         tm->cpu += E->step_cpu_ms;
         tm->lane_bytes += (double)E->step_lane_bytes;
         tm->host_bytes += (double)E->step_lane_bytes;
         tm->nucold += E->step_nucold;
-        tm->head += head_ms;
+        tm->head += (head_ms > 0.0 ? head_ms : head_wall_ms);
         tm->rows += 1;
         tm->plain += 1;
     }
@@ -149,7 +177,9 @@ static int decode_spec_tp(Engine* E, int t, std::vector<int>& out, StepTimes* tm
         }
         int nd_dfly = std::clamp(eff_dspark_n, 1, E->dfly_max_n);
         nd_dfly = std::min(nd_dfly, E->dfly_draft_nd);
-        if (!E->df_opt && eff_dspark_tau > 0.f) {
+        if (E->dfopt.enabled && E->R[0].dfly.conf_w != nullptr) {
+            nd_dfly = E->dfopt.pick_k(E->dconf, nd_dfly, (double)E->df_t_5l_ms);
+        } else if (!E->df_opt && eff_dspark_tau > 0.f) {
             float cp = 1.f;
             int k = 0;
             while (k < nd_dfly && (cp *= (1.f / (1.f + expf(-E->dconf[k])))) >= eff_dspark_tau) k++;
@@ -190,6 +220,9 @@ static int decode_spec_tp(Engine* E, int t, std::vector<int>& out, StepTimes* tm
     E->step_cpu_ms = 0.0;
     E->step_lane_bytes = 0;
     E->step_nucold = 0;
+#if HY4_XRAY_BUILD
+    if (HY4_XRAY_UNLIKELY(E->xray.on)) E->xray.begin_step_layers();
+#endif
     ensure_x_ik_capacity(E, s + R);
     auto tv0 = clk::now();
     run_forward_block(E, s, R, true);
@@ -218,6 +251,7 @@ static int decode_spec_tp(Engine* E, int t, std::vector<int>& out, StepTimes* tm
             k_hc_pre<<<cdiv((size_t)R * D, 256), 256, 0, st>>>(c.h, c.hpre, R, c.head_x);
             rms(st, c.head_x, D, c.fnorm, c.head_x, D, R, D);
             head_rows_gemv_local(R, c.head, c.rp.vr, c.head_x, c.d_logits, st);
+            hy4_xray_beh_logits_rank(E, rank, c.d_logits, c.rp.vr, R, st);
             samp_topk_local(c.d_logits, c.rp.vr, R, c.rp.v0, c.d_spairs, st);
             DCK(cudaMemcpyAsync(c.h_spairs, c.d_spairs, (size_t)R * SAMP_TOPK * 2 * 4,
                                 cudaMemcpyDeviceToHost, st));
@@ -254,9 +288,16 @@ static int decode_spec_tp(Engine* E, int t, std::vector<int>& out, StepTimes* tm
     for (int j = 0; j <= a; j++) out.push_back(g[j]);
 
     // Update dynamic LFU ONLY on the (a + 1) accepted rows (deferred after DFly2 when HY4_BG_BOUND=1 to avoid PCIe clash!)
+    if (E->dfopt.enabled) {
+        E->dfopt.observe(R, ver_ms, use_lk ? 0 : nd, a, use_lk ? nullptr : E->dconf, false);
+        E->df_t_base_ms = (float)E->dfopt.a;
+        E->df_t_row_ms = (float)E->dfopt.b;
+    }
+    StepTimes local_tm;
+    StepTimes* tm_use = tm ? tm : (HY4_XRAY_UNLIKELY(E->xray.on) ? &local_tm : nullptr);
     auto tc0 = clk::now();
     record_decode_routes(E, a + 1);
-    if (!E->bg_bound && E->o.dyn && !E->all_vram) dyn_update_decode(E, a + 1, tm);
+    if (!E->bg_bound && E->o.dyn && !E->all_vram) dyn_update_decode(E, a + 1, tm_use);
     double commit_ms = ms_since(tc0);
 
     // Zero-copy exact rollback to s + a + 1 (linear DSA KV/x_ik + 16-slot x_tail + 1024-slot SWA ring)
@@ -291,9 +332,30 @@ static int decode_spec_tp(Engine* E, int t, std::vector<int>& out, StepTimes* tm
     draft_ms += ms_since(td1);
     if (E->bg_bound && E->o.dyn && !E->all_vram) {
         auto tc1 = clk::now();
-        dyn_update_decode(E, a + 1, tm);
+        dyn_update_decode(E, a + 1, tm_use);
         commit_ms += ms_since(tc1);
     }
+    const double wall_ms = ms_since(t0);
+#if HY4_XRAY_BUILD
+    if (HY4_XRAY_UNLIKELY(E->xray.on || E->xray.futrec_fp != nullptr)) {
+        if (E->xray.futrec_fp) {
+            const int sid = (int)E->xray.total_passes;
+            for (int l = 1; l < NL; l++) {
+                const int* hds = (E->total_pool_slots > 0) ? E->dyn[l].h_dslot.data() : nullptr;
+                E->xray.record_futrec(sid, l, R, a + 1, E->h_dec_rids[l], hds);
+            }
+        }
+        if (E->xray.on) {
+            float beh6[MAXR * Hy4XrayState::BEH_LOGIT_FLOATS] = {};
+            if (E->xray.beh_on) hy4_xray_beh_logits_merge(E, R, beh6);
+            E->xray.record_step(R, a + 1, E->pos, wall_ms, draft_ms, E->step_wait_route_ms, E->step_cpu_ms,
+                                head_ms, commit_ms, tm_use ? tm_use->ncold : 0, tm_use ? tm_use->nhot : 0,
+                                E->step_lane_bytes, true, use_lk, E->xray.beh_on ? beh6 : nullptr);
+            if (E->xray.dump_every > 0 && (E->xray.total_passes % E->xray.dump_every) == 0)
+                E->xray.dump_to_file(nullptr);
+        }
+    }
+#endif
 
     if (tm) {
         tm->wait_route += E->step_wait_route_ms;
@@ -304,7 +366,7 @@ static int decode_spec_tp(Engine* E, int t, std::vector<int>& out, StepTimes* tm
         tm->head += head_ms;
         tm->draft += draft_ms;
         tm->commit += commit_ms;
-        tm->total += ms_since(t0);
+        tm->total += wall_ms;
         tm->npass += 1;
         tm->nacc += a;
         tm->rows = R;
@@ -412,5 +474,185 @@ double tier_reset(Engine* E) {
     });
     E->dyn_clock = 0;
     return ms_since(t0);
+}
+
+// ---- Performance Tuner & Zero-Reload Telemetry / Probe API ----
+
+void xray_reset(Engine* E) {
+    if (!E) return;
+    E->xray.reset();
+}
+
+std::string xray_dump(Engine* E) {
+    if (!E) return "{}";
+#if HY4_XRAY_BUILD
+    return E->xray.dump_json();
+#else
+    return "{\"xray_build\":false}\n";
+#endif
+}
+
+void xray_set_trace(Engine* E, const std::string& path) {
+    if (!E) return;
+#if HY4_XRAY_BUILD
+    E->xray.open_jsonl(path);
+    if (!path.empty()) E->xray.on = true;
+#else
+    (void)path;
+#endif
+}
+
+void xray_set_tier_freeze(Engine* E, bool on) {
+    if (!E) return;
+#if HY4_XRAY_BUILD
+    E->xray.tier_freeze = on;
+#else
+    (void)on;
+#endif
+}
+
+// Probe B: Time `n_passes` forced-R verify passes at the current sequence position with tier frozen,
+// rolling back `pos` / `toks` after each pass so state stays invariant. Returns median wall ms/pass.
+double verify_fixed_r(Engine* E, int R_rows, int n_passes) {
+    if (!E || R_rows < 1 || R_rows > MAXR || n_passes < 1) return -1.0;
+    if (E->pos + R_rows > E->o.maxctx) return -1.0;
+    ensure_dec_thread_pinned(E);
+    dyn_apply_all(E, true);
+    const int saved_pos = E->pos;
+    const size_t saved_toks = E->toks.size();
+#if HY4_XRAY_BUILD
+    const bool saved_freeze = E->xray.tier_freeze;
+    E->xray.tier_freeze = true;
+#endif
+    int dummy_toks[MAXR];
+    for (int i = 0; i < R_rows; i++) dummy_toks[i] = (saved_toks > 0) ? E->toks[saved_toks - 1] : 1;
+    std::vector<double> samples;
+    samples.reserve(n_passes);
+    for (int p = 0; p < n_passes + 2; p++) {
+        E->pos = saved_pos;
+        E->toks.resize(saved_toks);
+        for (int i = 0; i < R_rows; i++) E->toks.push_back(dummy_toks[i]);
+        E->pos = saved_pos + R_rows;
+        ensure_x_ik_capacity(E, E->pos);
+        auto t0 = clk::now();
+        run_forward_block(E, saved_pos, R_rows, true);
+        int g[MAXR] = {};
+        head_eval(E, 0, R_rows, g, nullptr, nullptr, nullptr, false);
+        const double ms = ms_since(t0);
+        if (p >= 2) samples.push_back(ms);
+    }
+    E->pos = saved_pos;
+    E->toks.resize(saved_toks);
+    E->dfly_have_draft = false;
+#if HY4_XRAY_BUILD
+    E->xray.tier_freeze = saved_freeze;
+#endif
+    return qe_pt::median_val(samples);
+}
+
+// Probe C: Live zero-reload environment hot-reload for rapid A/B sweeps (drops CUDA graphs whenever ANY
+// graph-baked knob changes, and cleanly restores startup/L2 defaults when an env var is unset!).
+void reload_knobs(Engine* E) {
+    if (!E) return;
+    if (!E->reload_base_saved) {
+        E->reload_base_saved = true;
+        E->rb_q8_h16 = E->q8_h16;
+        E->rb_ar_early = E->ar_early;
+        E->rb_graphs_on = E->graphs_on;
+        E->rb_cpu_pct_r1 = E->cpu_pct_r1;
+        E->rb_cpu_pct_batch = E->cpu_pct_batch;
+        E->rb_cpu_max_cnt_r1 = E->cpu_max_cnt_r1;
+        E->rb_cpu_max_cnt_batch = E->cpu_max_cnt_batch;
+        E->rb_cpu_spin_us = E->wisdom.valid ? E->wisdom.plan.cpu_spin_us : 5000;
+        E->rb_l3_cap_mb = E->wisdom.valid ? E->wisdom.plan.l3_cap_mb : 24;
+        E->rb_bar_touch = E->wisdom.valid ? E->wisdom.plan.bar_touch : true;
+        E->rb_bg_bound = E->bg_bound;
+        E->rb_admit_step_cap = E->admit_step_cap;
+        E->rb_dual_ema = E->dual_ema;
+        E->rb_dyn_decay = E->o.dyn_decay;
+        E->rb_dyn_margin = E->o.dyn_margin;
+        E->rb_dyn_window = E->o.dyn_window;
+        E->rb_dfly_adapt = E->dfly_adapt;
+        E->rb_pf_hybrid = E->pf_hybrid;
+        E->rb_pf_adapt = E->pf_adapt;
+        E->rb_pf_cpu_max_m = E->pf_cpu_max_m;
+        E->rb_df_opt = E->df_opt;
+        E->rb_df_opt_mode = E->dfopt.mode;
+        E->rb_df_kmin = E->dfopt.k_min;
+    }
+    auto env_bool = [](const char* k, bool def) -> bool {
+        const char* s = getenv(k);
+        return (s && *s) ? (atoi(s) != 0) : def;
+    };
+    auto env_int = [](const char* k, int def) -> int {
+        const char* s = getenv(k);
+        return (s && *s) ? atoi(s) : def;
+    };
+    auto env_flt = [](const char* k, float def) -> float {
+        const char* s = getenv(k);
+        return (s && *s) ? (float)atof(s) : def;
+    };
+
+    bool need_drop_graphs = false;
+    auto upd_graph_b = [&](bool& field, bool v) {
+        if (v != field) { field = v; need_drop_graphs = true; }
+    };
+    auto upd_graph_i = [&](int& field, int v) {
+        if (v != field) { field = v; need_drop_graphs = true; }
+    };
+    upd_graph_b(E->q8_h16, env_bool("HY4_Q8_H16", E->rb_q8_h16));
+    upd_graph_b(E->ar_early, env_bool("HY4_AR_EARLY", E->rb_ar_early));
+    upd_graph_b(E->graphs_on, env_bool("HY4_GRAPH", E->rb_graphs_on));
+    upd_graph_i(E->cpu_pct_r1, std::clamp(env_int("HY4_CPU_PCT_R1", E->rb_cpu_pct_r1), 0, 100));
+    upd_graph_i(E->cpu_pct_batch, std::clamp(env_int("HY4_CPU_PCT_BATCH", E->rb_cpu_pct_batch), 0, 100));
+    upd_graph_i(E->cpu_max_cnt_r1, std::clamp(env_int("HY4_CPU_MAX_CNT_R1", E->rb_cpu_max_cnt_r1), 0, MAXR));
+    upd_graph_i(E->cpu_max_cnt_batch, std::clamp(env_int("HY4_CPU_MAX_CNT_BATCH", E->rb_cpu_max_cnt_batch), 0, MAXR));
+
+    E->cpu_lane.set_spin_us(env_int("HY4_CPU_SPIN_US", E->rb_cpu_spin_us));
+    E->cpu_lane.set_l3_cap_mb(env_int("HY4_CPU_PF_MAX_MB", E->rb_l3_cap_mb), true);
+    E->cpu_lane.set_btouch(env_bool("HY4_CPU_BTOUCH", E->rb_bar_touch));
+    E->bg_bound = env_bool("HY4_BG_BOUND", E->rb_bg_bound);
+    E->admit_step_cap = std::clamp(env_int("HY4_ADMIT_STEP_CAP", E->rb_admit_step_cap), 1, NL * 2);
+    E->dual_ema = env_bool("HY4_DUAL_EMA", E->rb_dual_ema);
+    E->o.dyn_decay = std::clamp(env_flt("HY4_DYN_DECAY", E->rb_dyn_decay), 0.50f, 0.9999f);
+    E->o.dyn_margin = std::max(0.0f, env_flt("HY4_DYN_MARGIN", E->rb_dyn_margin));
+    E->o.dyn_window = env_int("HY4_DYN_WINDOW", E->rb_dyn_window);
+    E->dfly_adapt = env_bool("HY4_DFLY_ADAPT", E->rb_dfly_adapt);
+    E->pf_hybrid = env_bool("HY4_PF_HYBRID", E->rb_pf_hybrid);
+    E->pf_adapt = env_bool("HY4_PF_ADAPT", E->rb_pf_adapt);
+    E->pf_cpu_max_m = std::clamp(env_int("HY4_PF_CPU_MAX_M", E->rb_pf_cpu_max_m), 1, CPU_PF_MAX_M);
+    if (const char* s = getenv("HY4_DF_OPT"); s && *s) {
+        const int v = atoi(s);
+        E->df_opt = (v != 0);
+        E->dfopt.enabled = (v != 0);
+        E->dfopt.mode = (v == 2) ? 2 : (v != 0 ? 1 : 0);
+    } else {
+        E->df_opt = E->rb_df_opt;
+        E->dfopt.enabled = E->rb_df_opt;
+        E->dfopt.mode = E->rb_df_opt_mode;
+    }
+    E->dfopt.k_min = std::clamp(env_int("HY4_DF_KMIN", E->rb_df_kmin), 0, 7);
+    if (const char* s = getenv("HY4_CHECK_POOL"); s && *s) E->check_pool = (atoi(s) != 0);
+    if (const char* s = getenv("HY4_CPU_VERIFY"); s && *s) E->cpu_verify = (atoi(s) != 0);
+    if (need_drop_graphs) drop_dec_graphs(E);
+    E->xray.init_from_env();
+    hy4_xray_gpu_ensure(E);
+}
+
+// Opt-in startup CUDA Graph warmup (HY4_WARMUP_GRAPHS=1): pre-captures decode graphs for R = 1, 2, 4, 6
+// (and R = 8 if DFly2.1) at pos=0 with tier frozen, then resets pos=0 so first real decode step has 0 capture jitter.
+static void warmup_decode_graphs(Engine* E) {
+    if (!E || !E->graphs_on) return;
+    auto t0 = clk::now();
+    const int rs_v21[5] = {1, 2, 4, 6, 8};
+    const int rs_v20[4] = {1, 2, 4, 6};
+    const int* rs = E->dfly_v21 ? rs_v21 : rs_v20;
+    const int nr = E->dfly_v21 ? 5 : 4;
+    for (int i = 0; i < nr; i++) {
+        const int r = rs[i];
+        if (r <= MAXR && r < E->o.maxctx) (void)verify_fixed_r(E, r, 1);
+    }
+    reset(E);
+    logf_("hy4-tp: startup CUDA Graph warmup completed in %.1f ms\n", ms_since(t0));
 }
 

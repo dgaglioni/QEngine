@@ -101,8 +101,15 @@ class Hy4CpuLane {
     bool active() const { return nthreads_ > 0; }
     int num_threads() const { return nthreads_; }
     int spin_us() const { return spin_us_; }
+    void set_spin_us(int us) { spin_us_ = std::max(0, us); }
+    int l3_cap_mb() const { return (int)(l3_cap_bytes_ / (1024ULL * 1024ULL)); }
+    void set_l3_cap_mb(int mb, bool force = false) {
+        if (force || !l3_cap_env_) l3_cap_bytes_ = (size_t)std::max(0, mb) * 1024ULL * 1024ULL;
+    }
+    void set_btouch(bool on) { btouch_ = on; }
     bool use_fp32() const { return use_fp32_; }
     void set_use_fp32(bool v) { use_fp32_ = v; }
+    double last_straggler_ratio() const;
 
     // Non-blocking background L3 prefetch of predicted cold expert slabs for upcoming layer.
     // Aborts instantaneously (<1 us) when `abort_prefetch()` or `run_layer()` is called.
@@ -174,13 +181,25 @@ class Hy4CpuLane {
     void exec_prefill_slice(int tid, int slice_idx);
     void wait_idle();
 
+    static constexpr int MAX_LANE_THREADS = 64;
+    struct alignas(64) WorkerDone {
+        std::atomic<uint64_t> p1_seq{0};
+        std::atomic<uint64_t> p2_seq{0};
+        double last_ms = 0.0;
+    };
+
     int nthreads_ = 0;
     int max_ngpu_ = 0;
     int max_inter_r_ = 0;
     int spin_us_ = 3000;
+    size_t l3_cap_bytes_ = 24ULL * 1024ULL * 1024ULL;
+    bool l3_cap_env_ = false;
+    bool btouch_ = true;
+    bool pin_threads_ = true;
     bool use_avx2_ = false;  // runtime CPUID AVX2+FMA+F16C availability
     bool use_fp32_ = false;  // false = 15-bit INT16 vpmaddwd (default, ~115 GB/s); HY4_CPU_FP32=1 for FP32 FMA
     bool busy_ = false;
+    uint64_t cur_gen_ = 0;
     std::vector<int> cpus_;
     std::vector<std::thread> workers_;
 
@@ -202,15 +221,14 @@ class Hy4CpuLane {
     std::vector<float> pf_slice_out_;
 
     Job job_;
-    std::atomic<uint64_t> gen_{0};
-    std::atomic<int> p1_next_{0};
-    std::atomic<int> p1_done_{0};
-    std::atomic<int> p2_next_{0};
-    std::atomic<int> p2_done_{0};
-    std::atomic<int> sleeping_{0};
-    std::atomic<bool> waiter_sleeping_{false};
-    std::atomic<bool> pf_abort_{false};
-    std::atomic<bool> quit_{false};
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<int> p1_next_{0};
+    alignas(64) std::atomic<int> p2_next_{0};
+    alignas(64) std::atomic<int> sleeping_{0};
+    alignas(64) std::atomic<bool> waiter_sleeping_{false};
+    alignas(64) std::atomic<bool> pf_abort_{false};
+    alignas(64) std::atomic<bool> quit_{false};
+    WorkerDone wdone_[MAX_LANE_THREADS];
     std::mutex mu_;
     std::condition_variable cv_go_;
     std::condition_variable cv_done_;

@@ -940,5 +940,44 @@ public:
     size_t host_expert_bytes = 0;
     size_t host_kv_bytes = 0;
     size_t host_engram_bytes = 0;
+
+    // Shared L1 Hardware Profiler & L2 Model Wisdom (QEngine Performance Tuner)
+    qe_pt::HwProfile hw_profile{};
+    Hy4ModelWisdom wisdom{};
+    double dram_bw_gb_s = 0.0;
+    int l3_effective_mb = 0;
+
+    // Zero-bloat telemetry & online 2-parameter DFly2/DFly2.1 optimizer
+    Hy4XrayState xray{};
+    Hy4DfOpt dfopt{};
+
+    // Closed-loop adaptive hybrid CPU+GPU tail-expert prefill (HY4_PF_HYBRID=0|1, opt-in default 0)
+    bool pf_hybrid = false;
+    bool pf_adapt = true;
+    int pf_cpu_max_m = 4;
+    double pf_cpu_bw_gbs = 0.0;
+    uint16_t* h_pf_xl = nullptr;   // lazily allocated pinned [chunk * ELAT] when pf_hybrid == true
+    float* h_pf_aol = nullptr;     // lazily allocated pinned [chunk * ELAT] when pf_hybrid == true
+
+    // Opt-in runtime integrity / parity verifiers (0 in prod; hot-reloadable for Probe A isolation)
+    bool check_pool = false;
+    bool cpu_verify = false;
+
+    // Baseline knob snapshot captured before live diagnostic A/B overrides so unsetting an env var restores cleanly
+    bool reload_base_saved = false;
+    bool rb_q8_h16 = false, rb_ar_early = true, rb_graphs_on = true, rb_bg_bound = true;
+    bool rb_dual_ema = false, rb_dfly_adapt = true, rb_pf_hybrid = false, rb_pf_adapt = true;
+    bool rb_df_opt = false, rb_bar_touch = true;
+    int rb_cpu_pct_r1 = 70, rb_cpu_pct_batch = 65, rb_cpu_max_cnt_r1 = 1, rb_cpu_max_cnt_batch = 8;
+    int rb_cpu_spin_us = 5000, rb_l3_cap_mb = 24, rb_admit_step_cap = 84, rb_dyn_window = 16;
+    int rb_pf_cpu_max_m = 4, rb_df_opt_mode = 0, rb_df_kmin = 0;
+    float rb_dyn_decay = 0.999f, rb_dyn_margin = 1.0f;
+
+    // Opt-in startup CUDA Graph warmup (HY4_WARMUP_GRAPHS=0|1, default 0)
+    bool warmup_graphs = false;
+
+    // Lock-free real-time prefill progress for /metrics (done=-1 when idle)
+    std::atomic<int> pf_live_done{-1};
+    std::atomic<int> pf_live_reused{0};
 };
 

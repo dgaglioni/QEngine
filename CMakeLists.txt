@@ -483,7 +483,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py AND NOT WIN3
   endif()
 endif()
 
-# Hy4-flash synthetic CPU topology + INT16/FP32 lane parity + objdump baseline ISA gate (no GPU required)
+# Hy4-flash synthetic CPU topology + INT16/FP32 lane parity + L2 Model Wisdom + objdump baseline ISA gate (no GPU required)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_topo_unit.cpp AND
    EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/hy4/tier_lane.cpp AND NOT WIN32)
   find_package(Threads REQUIRED)
@@ -500,6 +500,14 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_topo_unit.cpp AND
       add_custom_target(hy4_isa_audit DEPENDS hy4_topo_unit)
     endif()
   endif()
+endif()
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_wisdom_unit.cpp AND NOT WIN32)
+  find_package(Threads REQUIRED)
+  add_executable(hy4_wisdom_unit tests/hy4_wisdom_unit.cpp)
+  target_include_directories(hy4_wisdom_unit PRIVATE src)
+  target_compile_options(hy4_wisdom_unit PRIVATE -O3 -mtune=generic -DHY4_XRAY_BUILD=0)
+  target_link_libraries(hy4_wisdom_unit PRIVATE Threads::Threads)
+  add_test(NAME hy4_wisdom_unit COMMAND hy4_wisdom_unit)
 endif()
 
 # Mistral 5 Flash CPU topology, MXFP4 AVX2/scalar parity, .m5k disk cache, ISA portability, and server profile tests (no GPU)

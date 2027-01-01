@@ -92,6 +92,8 @@ docker run -d --name qengine-hy41 \
 
 | Flag | Default | Description |
 |---|---|---|
+| `--recalibrate` / `--recalibrate-hw` / `--recalibrate-model` | *(off)* | Force full Level 1+2, Level 1 (`Hardware_Profiler`), or Level 2 (`Model_Wisdom`) Performance Tuner recalibration (otherwise cached under `--cache-dir/perf_tuner/` for `< 1 ms` reload) |
+| `--no-perf-tuner` / `--perf-cache-dir DIR` | *(off)* / `<cache>/perf_tuner` | Disable Performance Tuner L1+L2 overrides, or specify custom cache directory for profiles |
 | `--max-ctx` | `1048576` (`1M`) | Active context per conversation (supports up to **`2M–4M`** with `--kv-ram ram` + lazy VMM `x_ik`) |
 | `--kv-ram {auto,ram,vram,0,1}` | `auto` | Active DSA KV cache placement (`auto` = host RAM when `--max-ctx > 65536` or `HY4_KV=ram`; `ram`/`1` = shared pinned host RAM; `vram`/`0` = lazy CUDA VMM GPU VRAM, `HY4_KV_VMM=1`) |
 | `--kv-ram-tokens N` | `4M` | Total host-RAM KV capacity across active (`--max-ctx`) + archived conversations (`HY4_KV_RAM_TOKENS`) |
@@ -117,9 +119,12 @@ docker run -d --name qengine-hy41 \
 |---|---|---|
 | `HY4_TP` / `HY4_TP_GROUPS` | all visible GPUs / balanced | Override TP GPU count (`1..12`) or heterogeneous per-rank expert group split summing to `12` |
 | `HY4_NOP2P` | `0` | `1` = force no-P2P host-RAM collectives even when P2P is available |
-| `HY4_PF_AR_SM` | `1` (P2P) | SM-driven P2P AllReduce during prefill (replaces host bounce; automatic no-P2P fallback) |
+| `HY4_PF_AR_SM` | `1` (P2P) | Zero-copy-engine SM-driven P2P Hamiltonian Ring AllReduce during prefill (auto-selects fastest ring permutation via Level 2 Model Wisdom; automatic PeerDMA / host fallback) |
 | `HY4_PF_MOE_I8` | `1` (Ampere+) | Per-row INT8 activations × INT8 weights (`dp4a`/`imma`) MoE prefill GEMM (exact W8A16 weights, `+26–32%` prefill tok/s, `0.000` PPL regression) |
-| `HY4_Q8_H16` | `1` (Full-W8) | High-throughput `H16` (`mma.sync.m16n8k16` FP16/INT8) decode GEMM kernel for Full-W8A16 trunk & experts |
+| `HY4_PF_HYBRID` / `HY4_PF_ADAPT` / `HY4_PF_CPU_MAX_M` | `0` / `1` / `auto` | Opt-in closed-loop adaptive hybrid CPU+GPU tail-expert prefill offload (zero extra VRAM; reuses phase scratch) |
+| `HY4_Q8_H16` | `1` (Full-W8) | High-throughput `H16` (`mma.sync.m16n8k16` FP16/INT8) decode GEMM kernel for Full-W8A16 trunk & experts (gated by L2 `R=1` & `R=6` crossover) |
+| `HY4_DF_OPT` / `HY4_WARMUP_GRAPHS` | `0` / `0` | Opt-in online marginal-cost speculative draft-length optimizer (`1`=binned WLS, `2`=Huber-RLS + online `cal_eff`); opt-in startup decode CUDA Graph pre-capture |
+| `HY4_DYN_DECAY` / `HY4_DYN_MARGIN` / `HY4_DYN_WINDOW` | `0.999` / `1.0` / `16` | Dynamic LFU expert-cache score decay, eviction hysteresis margin, and re-miss admission window |
 | `HY4_DFLY_W4` | `0` | Optional INT4-packed DFly2.1 drafter weights (default `0` = W8A16/BF16 exact) |
 | `HY4_KV` / `HY4_KV_RAM_TOKENS` | `auto` / `4M` | Host-RAM DSA KV mode (`ram`/`vram`) and total token pool |
 | `HY4_KV_FMT` | `bf16` | Active DSA KV storage format: `bf16` (`13.50 GiB / 1M`, default) or `q8` (`7.69 GiB / 1M`, opt-in INT8 KV) |
@@ -150,12 +155,12 @@ docker run -d --name qengine-hy41 \
 # Default: auto-detect host GPUs via nvidia-smi (always including sm_86), generic x86-64 tuning
 bash src/models/hy4/build.sh
 
-# Multi-arch SASS + PTX (Ampere A100/3090, Ada 4090, Hopper H100) + custom CUDA toolkit root
-CU=/usr/local/cuda CUDA_ARCH="80;86;89;90" CPU_TUNE=generic OUT=/path/to/build_hy4 bash src/models/hy4/build.sh
+# Multi-arch SASS + PTX (Ampere A100/3090, Ada 4090, Hopper H100, Blackwell 5090/PRO 6000) + custom CUDA toolkit root
+CU=/usr/local/cuda CUDA_ARCH="80;86;89;90;120" CPU_TUNE=generic OUT=/path/to/build_hy4 bash src/models/hy4/build.sh
 
-# CPU-only portability & ISA verification (no GPU required)
-cmake --build build_hy4 --target hy4_topo_unit hy4_isa_audit kv_disk_unit
-ctest --test-dir build_hy4 -R '^(hy4_topo_unit|hy4_isa_audit|kv_disk_unit)$' --output-on-failure
+# CPU-only portability, ISA & Model Wisdom verification (no GPU required)
+cmake --build build_hy4 --target hy4_topo_unit hy4_wisdom_unit hy4_isa_audit kv_disk_unit
+ctest --test-dir build_hy4 -R '^(hy4_topo_unit|hy4_wisdom_unit|hy4_isa_audit|kv_disk_unit)$' --output-on-failure
 ```
 
 - `hy4_topo_unit` verifies `build_cpu_core_map_from_topo()` across bare-metal EPYC, ESXi/KVM flattened-L3 VMs, 1-CCD/2-CCD Ryzen X3D, Intel Hybrid P+E (with & without HT), 2P Xeon/EPYC (44C–192C), 12-GPU high-TP, plus INT16 vs FP32 Q8 CPU-lane slice parity.
@@ -167,13 +172,15 @@ ctest --test-dir build_hy4 -R '^(hy4_topo_unit|hy4_isa_audit|kv_disk_unit)$' --o
 
 Measured on **4× NVIDIA GeForce RTX 3090** (24 GB, 290 W cap, PCIe Gen4 x16, **PHB P2P enabled**), **1× AMD EPYC 7R13** (dedicated `16C/32T` across 6 CCDs, 8-channel DDR4-3200), `1M` context, `HY4_KV=ram` (`4M` pool), `--engram-ram 1`, Vision ON (CPU), Thinking ON (`--think 1 --reasoning-effort high --thinking-budget 0`), **`dgaglioni/Hy4.1-Flash-W8A16`** (Full-W8A16 + original BF16 Engram, `283.2/512` = `55.3%` VRAM experts):
 
-- **Startup & Engram preload:** `118.02 GiB` BF16 Engram preloaded in **`36.7 s`** (`3,289 MB/s`), `0 B` swap (`60.24 GiB` INT8 Engram in `~19 s`).
-- **[`club-3090`](https://github.com/noonghunna/club-3090) `bench.sh` (Thinking ON):**
-  - Narrative (`n=5`, 1K tok): **`96.00 tok/s`** mean (peak `99.15`, `CV 2.0%`, TTFT `37 ms`)
-  - Code (`n=5`, 800 tok): **`123.09 tok/s`** mean (peak `131.52`, `CV 5.6%`, TTFT `34 ms`)
-  - 10K Prefill / Decode (`n=3`): **`2,260.46 tok/s`** (`TTFT 4.47 s`, `CV 1.9%`) / **`139.29 tok/s`** (peak `169.29`)
-  - 90K Prefill / Decode (`86,798` tok): **`2,861.42 tok/s`** (`TTFT 30.33 s`, engine peak `2,942`) / **`72.13 tok/s`**
-  - Synthetic peak chunk (`8K`): **`3,319 tok/s`** · 10K PPL (`10,302` pos): **`6.8802`** (`top1 0.5766`) · `tfgr 0/16` & `snapchk 0/17` bit-identical · `HY4_CHECK_POOL=1` at `--ctx 2M`: `0` errors · `HY4_CPU_VERIFY=1`: `0` alerts · `0 B` swap.
+- **Startup, Perf-Tuner & Engram preload:** Level 1 `Hardware_Profiler` (`~3.5 s`) + Level 2 `MW_Hy4.1_W8A16` (`~0.8 s`) calibrate once and reload in **`< 1 ms`** thereafter; `118.02 GiB` BF16 Engram preloaded in **`36.7 s`** (`3,289 MB/s`, 16 threads), `0 B` swap (`60.24 GiB` INT8 Engram in `~19 s`).
+- **[`club-3090`](https://github.com/noonghunna/club-3090) `bench.sh` (Thinking ON, `1M` context, `--engram-ram 1`):**
+  - Narrative (`n=5`, 1K tok): **`93.26–96.00 tok/s`** mean (peak `96.85–99.15`, `CV 2.0–2.9%`, TTFT `37 ms`)
+  - Code (`n=5`, 800 tok): **`120.44–123.09 tok/s`** mean (peak `123.95–131.52`, `CV 4.1–5.6%`, TTFT `34 ms`)
+  - Overall engine decode (`n=20`): **`109.54 tok/s`** mean / **`108.34 tok/s`** median (`0.0%` client/engine divergence)
+  - 10K Prefill / Decode (`n=3`): **`2,648.03 tok/s`** (`TTFT 3.91 s`, `CV 0.2%`) / **`126.24 tok/s`** (peak `137.08`)
+  - 90K Prefill / Decode (`83.6K–94.0K` tok): **`3,340.72 tok/s`** (`TTFT 25.02 s`, `warm-1 3,526.58`, engine peak **`3,548.52 tok/s`**) / **`162.59 tok/s`**
+  - Extended Context (`--max-ctx 4M`, `--engram-ram 0`, `0 B` swap): **`2,304.2 tok/s`** cold prefill at `1.00M` (`62.29 tok/s` decode), **`1,539.9 tok/s`** at `1.25M` (`82.27 tok/s` decode), **`1,173.0 tok/s`** at `2.00M`, **`878.0 tok/s`** at `3.00M`, **`811.4 tok/s`** at `3.99M` (`4,182,829` tok, lazy VMM `x_ik` `2 → 144 → 2 MiB/layer`, clean reset reclaim; native unmodified `rope_type="default"` `theta=1e7` retains 100% long-range exact recall through `1.25M`).
+  - Synthetic peak chunk (`8K`): **`3,604 tok/s`** · 10K PPL (`10,302` pos): **`6.8802`** (`top1 0.5766`) · `tfgr 0/16` & `snapchk 0/17` bit-identical · `HY4_CHECK_POOL=1`: `0` errors · `HY4_CPU_VERIFY=1`: `worst_rel 2.04e-4` · `0 B` swap.
 - **Full 7-Domain / 169-Task Quality Suite via [`local-llm-quality-pack`](https://github.com/dgaglioni/local-llm-quality-pack) (Thinking ON, `--reasoning-effort high --thinking-budget 0`, `max_tokens=16384`, 400 reqs, `1.18M` completion tokens, `91.27 tok/s` marathon avg, `3h 36m 22s`, `0` errors, `0 B` swap):**
   - **`131 / 169` (77.5%)**:
     - [LiveCodeBench v6](https://github.com/LiveCodeBench/LiveCodeBench): **`30/30` (100.0%)** pass@1 (`0/30` truncations, `37m 36s`)

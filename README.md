@@ -24,7 +24,7 @@
 
 ## Quick Start — DeepSeek-V4.1-Flash (Native Lossless `--ckpt`, up to `4M` Context)
 
-> *Quick Start currently covers **DeepSeek-V4.1-Flash-1214** and **Mistral 5 Flash (422B MXFP4)**; other model ports are being promoted sequentially onto this fork.*
+> *Quick Start currently covers **DeepSeek-V4.1-Flash-1214**, **Mistral 5 Flash (422B MXFP4)**, and **Tencent Hy4 / Hy4.1-Flash (Full-W8A16)**; other model ports are being promoted sequentially onto this fork.*
 
 ### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`)
 
@@ -146,6 +146,71 @@ docker run -d --name qengine-mistral5 --restart unless-stopped \
 ```
 
 - **First boot:** Runs Level 1 Hardware Profile (`~3.2 s`) + Level 2 Model Wisdom (`MW_Mistral5_Flash`, `~0.68 s`) automatically and caches both under `/cache/perf_tuner/`; every subsequent boot reloads in **`< 1 ms`**. Pass `--recalibrate` (`--recalibrate-hw` / `--recalibrate-model`) to force re-tuning at any time. See [docs/models/mistral-5-flash.md](docs/models/mistral-5-flash.md) for full tuning flags.
+- **Endpoints:** OpenAI API at `http://localhost:8080/v1` (`/health`), live metrics & web dashboard at `http://localhost:9393/` (`/metrics`, `/api/stats`).
+
+## Quick Start — Tencent Hy4 / Hy4.1-Flash (Full-W8A16, up to `4M` Context)
+
+### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`)
+
+Official `dgaglioni/Hy4.1-Flash-W8A16` is **269 GiB** on disk (Full-W8A16 group-128 + DFly2.1 7-draft speculative drafter + bundled `expert_prior.bin` + original BF16 Engram; `dgaglioni/Hy4.1-Flash-W8A16-EngramINT8` is **211 GiB** with per-row INT8 Engram — auto-detected by the same binary): `140.5 GiB` W8A16 routed experts (`~113.5 GiB` compact cold host arena with static prior) + `118.02 GiB` BF16 Engram (`60.24 GiB` INT8 Engram) + `~10.5 GiB` dense trunk/attention/DFly2.1/SigLIP2 vision + unified **BF16** host-RAM DSA KV cache (`14.25 GiB` per `1M` tokens, or `7.69 GiB` with `HY4_KV_FMT=q8`).
+
+| Engram Mode | Flag | Minimum Host RAM | Recommended Host RAM (Zero-Swap) | Storage & Behavior |
+| :--- | :--- | :---: | :---: | :--- |
+| **Engram on NVMe (Default)** | `--engram-ram 0` | **`192 GiB`** *(128 GiB w/ `HY4_STATIC_FRAC=0.80`)* | **`256 GiB`** | Fast NVMe required (`EgAsyncPrefetch` overlaps layers 1/11/21/31); keeps routed experts + `1M–4M` host-RAM DSA KV in RAM with `0 B` swap. |
+| **Engram in Host RAM (INT8)** | `--engram-ram 1` | **`256 GiB`** | **`256–320 GiB`** | Uses `dgaglioni/Hy4.1-Flash-W8A16-EngramINT8` (`60.24 GiB` INT8 Engram preloaded into RAM via parallel `pread()`, `0` NVMe IOPS during inference, automatic NVMe fallback if `MemAvailable` is short). |
+| **Engram in Host RAM (BF16)** | `--engram-ram 1` | **`320 GiB`** | **`384 GiB+`** | Uses `dgaglioni/Hy4.1-Flash-W8A16` (`118.02 GiB` original BF16 Engram preloaded into RAM via parallel `pread()`, `0` NVMe IOPS during inference, `0 B` swap). |
+
+- **GPUs:** Any `1..12` NVIDIA GPUs (Ampere `sm_80/86`, Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_120` + forward PTX; `≥192 GB` uniform VRAM runs `100%` `all_vram` with `0 GiB` host expert RAM). PCIe P2P enables zero-copy-engine SM-posted Hamiltonian Ring prefill collectives and DDR4-loaded P2P/Host-L3 decode collectives automatically; non-P2P rigs fall back cleanly to write-through host-RAM collectives.
+- **Measured Performance (4× RTX 3090 P2P, `290 W @ 1590 MHz`, EPYC 16C/32T DDR4):**
+  - **Decode:** `93.3–96.0 tok/s` narrative (`max 99.2`), **`120.4–123.1 tok/s`** code (`max 131.5`), **`108.3 tok/s`** median across runs, **`126.2 tok/s`** @ 10K depth, **`162.6 tok/s`** @ 90K depth, `62.3–82.3 tok/s` @ `1.00M–1.25M` (`0 B` swap).
+  - **Prefill:** **`2,648 tok/s`** @ 10K (`TTFT 3.91 s`), **`3,341 tok/s`** @ 90K (engine peak **`3,549 tok/s`**), **`2,304 tok/s`** @ `1.00M` cold, **`1,540 tok/s`** @ `1.25M`, **`1,173 tok/s`** @ `2.00M`, **`811 tok/s`** @ `3.99M` (`0 B` swap).
+
+### 1. Download Weights
+
+```bash
+# Full-W8A16 with original BF16 Engram (or dgaglioni/Hy4.1-Flash-W8A16-EngramINT8 for 256 GiB RAM hosts)
+hf download dgaglioni/Hy4.1-Flash-W8A16 \
+  --local-dir /path/to/models/Hy4.1-Flash-W8A16
+```
+
+### 2. Build from Source (or Docker Image)
+
+```bash
+# Multi-arch build (default: Ampere sm_80/86, Ada sm_89, Hopper sm_90, Blackwell sm_120 + forward PTX)
+cmake -S . -B build_hy4 -DCMAKE_BUILD_TYPE=Release
+cmake --build build_hy4 --target qhy4 hy4_run qe_hwprobe -j"$(nproc)"
+```
+
+Or build the Docker image directly:
+
+```bash
+docker build -t qengine-hpc .                       # full multi-arch (80;86;89;90;120 + PTX)
+docker build -t qengine-hpc --build-arg CUDA_ARCHS=86 .  # faster RTX 3090-only build
+```
+
+### 3. Run the OpenAI + Metrics Server
+
+```bash
+# Example: 4x 24 GB GPUs, 1M default context (supports --max-ctx 2M / 4M), NVMe .hy4k disk cache, CPU SigLIP2 vision (0 MiB VRAM)
+# Pass --engram-ram 1 on >= 384 GiB RAM hosts (or >= 256 GiB with Hy4.1-Flash-W8A16-EngramINT8) to pin Engram in RAM.
+docker run -d --name qengine-hy4 --restart unless-stopped \
+  --gpus all --ipc=host --security-opt seccomp=unconfined --ulimit memlock=-1 --init \
+  -p 8080:8080 -p 9393:9393 \
+  -v /path/to/models:/models:ro \
+  -v /path/to/qengine-cache:/cache \
+  qengine-hpc \
+  python3 server/app.py \
+    --host 0.0.0.0 --port 8080 --metrics-host 0.0.0.0 --metrics-port 9393 \
+    --devices 0,1,2,3 \
+    --model /models/Hy4.1-Flash-W8A16 \
+    --cache-dir /cache \
+    --max-ctx 1M --kv-ram ram --archive-gib 32 \
+    --disk-cache /cache/hy4_kv --disk-cache-gb 200 --disk-replies-mb 64 --persist-idle 120 \
+    --think 1 --reasoning-effort high --thinking-budget 0 \
+    --engram-ram 0 --vision 1 --vision-device cpu
+```
+
+- **First boot:** Runs Level 1 Hardware Profile (`~3.5 s`) + Level 2 Model Wisdom (`MW_Hy4.1_W8A16`, `~0.8 s`) automatically (calibrating CPU Q8 bandwidth, DDR4-contended decode collectives, topology-optimal SM-posted Hamiltonian prefill ring, `q8_h16` `R=1`/`R=6` crossover, prefill IMMA crossover, and dynamic L3 prefetch cap) and caches both under `/cache/perf_tuner/`; every subsequent boot reloads in **`< 1 ms`**. Pass `--recalibrate` (`--recalibrate-hw` / `--recalibrate-model`) to force re-tuning at any time. See [docs/models/hy4-flash.md](docs/models/hy4-flash.md) for full tuning flags.
 - **Endpoints:** OpenAI API at `http://localhost:8080/v1` (`/health`), live metrics & web dashboard at `http://localhost:9393/` (`/metrics`, `/api/stats`).
 
 ---

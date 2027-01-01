@@ -51,6 +51,7 @@
 
 #include "../../common/json.h"
 #include "../../common/load_safetensors.h"
+#include "../../common/perf_tuner/hw_probe_cuda.cuh"
 #include "engine.h"
 #include "exchange_comm.cuh"
 #include "tier_lane.h"
@@ -58,6 +59,8 @@
 #include "kernels.cuh"
 #include "engine_plan.h"
 #include "sample.h"
+#include "hy4_wisdom.h"
+#include "xray_hy4.h"
 
 #ifndef MADV_POPULATE_READ
 #define MADV_POPULATE_READ 22
@@ -122,6 +125,8 @@ static double mem_avail_gib() {
 #include "state.cuh"
 #include "step_engram.cuh"
 #include "load_util.cuh"
+#include "hy4_wisdom_tune.cuh"
+#include "xray_hy4_gpu.cuh"
 #include "load.cuh"
 #include "attention.cuh"
 #include "tier_slots.cuh"

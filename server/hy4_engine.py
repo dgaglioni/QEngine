@@ -142,6 +142,24 @@ class Hy4CLib:
         if self.has_vram_lend:
             L.hy4_vram_lend.restype = ctypes.c_longlong
             L.hy4_vram_lend.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong]
+        self.has_pf_prog = hasattr(L, "hy4_prefill_progress")
+        if self.has_pf_prog:
+            L.hy4_prefill_progress.restype = ctypes.c_int
+            L.hy4_prefill_progress.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        self.has_xray = hasattr(L, "hy4_xray_dump")
+        if self.has_xray:
+            L.hy4_xray_reset.restype = None
+            L.hy4_xray_reset.argtypes = [ctypes.c_void_p]
+            L.hy4_xray_dump.restype = ctypes.c_char_p
+            L.hy4_xray_dump.argtypes = [ctypes.c_void_p]
+            L.hy4_xray_set_trace.restype = None
+            L.hy4_xray_set_trace.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            L.hy4_xray_set_tier_freeze.restype = None
+            L.hy4_xray_set_tier_freeze.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.hy4_verify_fixed_r.restype = ctypes.c_double
+            L.hy4_verify_fixed_r.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            L.hy4_reload_knobs.restype = None
+            L.hy4_reload_knobs.argtypes = [ctypes.c_void_p]
         self._mm_refs = None
         self.h = L.hy4_create(args.encode())
         if not self.h:
@@ -330,6 +348,33 @@ class Hy4CLib:
             return None
         return int(self.L.hy4_vram_lend(self.h, int(dev), int(nbytes)))
 
+    def xray_reset(self):
+        if self.has_xray:
+            self.L.hy4_xray_reset(self.h)
+
+    def xray_dump(self):
+        if not self.has_xray:
+            return "{}"
+        b = self.L.hy4_xray_dump(self.h)
+        return b.decode("utf-8", "replace") if b else "{}"
+
+    def xray_set_trace(self, path=""):
+        if self.has_xray:
+            self.L.hy4_xray_set_trace(self.h, (path or "").encode())
+
+    def xray_set_tier_freeze(self, on=True):
+        if self.has_xray:
+            self.L.hy4_xray_set_tier_freeze(self.h, 1 if on else 0)
+
+    def verify_fixed_r(self, r_rows, n_passes=8):
+        if not self.has_xray:
+            return -1.0
+        return float(self.L.hy4_verify_fixed_r(self.h, int(r_rows), int(n_passes)))
+
+    def reload_knobs(self):
+        if self.has_xray:
+            self.L.hy4_reload_knobs(self.h)
+
 
 def _parse_tok_env(v, default):
     if not v:
@@ -381,6 +426,18 @@ def hy4_engine_args(a):
         if not (0.0 <= a.drop_w <= 1.5):
             raise SystemExit("--drop-w: a value in [0, 1.5] (0 = exact routing)")
         args += f" --drop-w {a.drop_w}"
+    if getattr(a, "cache_dir", ""):
+        args += f" --cache-dir {a.cache_dir}"
+    if getattr(a, "recalibrate", False):
+        args += " --recalibrate"
+    elif getattr(a, "recalibrate_hw", False):
+        args += " --recalibrate-hw"
+    elif getattr(a, "recalibrate_model", False):
+        args += " --recalibrate-model"
+    if getattr(a, "no_perf_tuner", False):
+        args += " --no-perf-tuner"
+    if getattr(a, "perf_cache_dir", ""):
+        args += f" --perf-cache-dir {a.perf_cache_dir}"
     disk_dir = getattr(a, "disk_cache", "") or ""
     if disk_dir:
         args += f" --disk-cache {disk_dir} --disk-cache-gb {float(getattr(a, 'disk_cache_gb', 200.0))}"
@@ -669,6 +726,15 @@ class Hy4Engine(SteeringMixin):
         s = self.seqs.get(slot)
         return -1 if s is None or s.first is not None else s.fed
 
+    def live_prefill_progress(self):
+        """Lock-free (done_tokens, reused_tokens) of the active C++ prefill call, or None when idle."""
+        c = self.c
+        if not getattr(c, "has_pf_prog", False) or not c.h:
+            return None
+        reused = ctypes.c_int(0)
+        done = int(c.L.hy4_prefill_progress(c.h, ctypes.byref(reused)))
+        return (done, int(reused.value)) if done >= 0 else None
+
     def num_prefills(self):
         return sum(1 for s in self.seqs.values() if s.first is None)
 
@@ -704,9 +770,12 @@ class Hy4Engine(SteeringMixin):
         if self.held != slot:
             self._apply_sampling(s, False)
         ch = int(budget) if budget and budget > 0 else 0
-        # Always chunk long prefills when time-slicing is on (even if alone) so queued short requests
-        # can cut in between 4K chunks (~4-6 s) and dashboard prefill progress updates live.
-        if self.sched and 0 < ch < (1 << 30):
+        # Chunk in Python ONLY when interleaving multiple concurrent sequences (or tiny explicit test budgets).
+        # When alone in service, feed the whole prompt in ONE C++ start() call so pf_ws_borrow/unborrow and
+        # pf_warm_cache_tp execute ONCE instead of thrashing PCIe refills on every 8K slice (live :9393
+        # progress and client-disconnect abort stay active per internal C++ chunk via hy4_prefill_progress).
+        others = any(i != slot for i in self.seqs)
+        if self.sched and 0 < ch < (1 << 30) and (others or ch < 1024):
             if s.reuse is None and s.cache:
                 s.fed = c.reusable(ids_arr)
             if len(ids) - s.fed > ch:

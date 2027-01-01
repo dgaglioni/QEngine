@@ -92,6 +92,11 @@ bool parse(const char* args, Options& o, std::string& err) {
     auto nx = [&](std::string& v) { return (bool)(is >> v); };
     while (is >> a) {
         if (a == "--no-cpu-lane") { o.cpu_lane = 0; continue; }
+        if (a == "--recalibrate") { o.recalibrate_hw = true; o.recalibrate_model = true; continue; }
+        if (a == "--recalibrate-hw") { o.recalibrate_hw = true; continue; }
+        if (a == "--recalibrate-model") { o.recalibrate_model = true; continue; }
+        if (a == "--no-perf-tuner") { o.perf_tuner_off = true; continue; }
+        if (a.rfind("--perf-cache-dir=", 0) == 0) { o.perf_cache_dir = a.substr(17); continue; }
         if (a.rfind("--cpu-lane=", 0) == 0) {
             std::string cv = a.substr(11);
             o.cpu_lane = (cv == "auto" || cv == "AUTO") ? -1 : ((atoi(cv.c_str()) != 0) ? 1 : 0);
@@ -137,10 +142,11 @@ bool parse(const char* args, Options& o, std::string& err) {
         else if (a == "--cpu-lane") {
             o.cpu_lane = (v == "auto" || v == "AUTO") ? -1 : ((atoi(v.c_str()) != 0) ? 1 : 0);
         }
-        else if (a == "--cpu-threads") o.cpu_threads = atoi(v.c_str());
+        else if (a == "--cpu-threads") { o.cpu_threads = atoi(v.c_str()); o.cpu_threads_set = true; }
         else if (a == "--dyn-window") o.dyn_window = atoi(v.c_str());   // [hy4-rel6-sched] tests: -1 = frozen tier
         else if (a == "--reserve-gb") o.reserve_gb = atof(v.c_str());
-        else if (a == "--chunk") o.chunk = atoi(v.c_str());
+        else if (a == "--chunk") { o.chunk = atoi(v.c_str()); o.chunk_set = true; }
+        else if (a == "--perf-cache-dir") o.perf_cache_dir = v;
         else if (a == "--host-budget-gib") o.host_budget_gib = atof(v.c_str());
         else if (a == "--tier-reset" || a == "--archive-gib" || a == "--lookup" ||
                  a == "--disk-cache" || a == "--disk-cache-gb" || a == "--disk-min-tokens" ||
@@ -805,11 +811,19 @@ static int start_safe(H* h, const int* ids, int n, int* reuse_out, bool part) {
 // [srv-disconnect] the cancel flag of the prompt the next hy4_start / hy4_prefill_part prefills (nullptr = none): read
 // before every prefill chunk; non-zero stops the prefill there and the call returns -5 (the engine holds the prefix done)
 void hy4_set_abort(void* p, const int* flag) { set_prefill_abort(((H*)p)->e, flag); }
-int hy4_start(void* p, const int* ids, int n, int* reuse_out) { return start_safe((H*)p, ids, n, reuse_out, false); }
+int hy4_start(void* p, const int* ids, int n, int* reuse_out) {
+    H* h = (H*)p;
+    struct BusyScope { hy4_disk::DiskCache* d; explicit BusyScope(hy4_disk::DiskCache* x) : d(x) { if (d) d->set_engine_busy(true); } ~BusyScope() { if (d) d->set_engine_busy(false); } } bs(h ? h->disk.get() : nullptr);
+    return start_safe(h, ids, n, reuse_out, false);
+}
 // [hy4-rel6-sched] chunked prefill: feed the prompt prefix ids[0, n) (reusing what the engine or the archive holds, as
 // hy4_start) without a pending token and without the prompt-end snapshot; a later hy4_start / hy4_prefill_part of a
 // longer prompt continues it. 0 = done, -1 = context overflow
-int hy4_prefill_part(void* p, const int* ids, int n, int* reuse_out) { return start_safe((H*)p, ids, n, reuse_out, true); }
+int hy4_prefill_part(void* p, const int* ids, int n, int* reuse_out) {
+    H* h = (H*)p;
+    struct BusyScope { hy4_disk::DiskCache* d; explicit BusyScope(hy4_disk::DiskCache* x) : d(x) { if (d) d->set_engine_busy(true); } ~BusyScope() { if (d) d->set_engine_busy(false); } } bs(h ? h->disk.get() : nullptr);
+    return start_safe(h, ids, n, reuse_out, true);
+}
 // [hy4-xcall] the next hy4_prefill_part's prompt goes on for n more tokens, all fed by later hy4_prefill_part /
 // hy4_start calls (not by a step): its tail may skip layers 21-39 (the cone across chunks, order-only as within one
 // call). A wrong count costs a re-prefill of the held tokens, never a wrong state. HY4_NOXCALL=1 off
@@ -896,6 +910,7 @@ int hy4_snap_pos(void* p) { return ((H*)p)->snap.empty() ? -1 : (int)((H*)p)->sn
 // never runs past what the caller keeps at max_tokens (it broke the next turn's prefix reuse)
 int hy4_step(void* p, int* out, int cap) {
     H* h = (H*)p;
+    struct BusyScope { hy4_disk::DiskCache* d; explicit BusyScope(hy4_disk::DiskCache* x) : d(x) { if (d) d->set_engine_busy(true); } ~BusyScope() { if (d) d->set_engine_busy(false); } } bs(h ? h->disk.get() : nullptr);
     std::unique_lock<std::mutex> lk(h->mu);
     h->wait();
     if (cap <= 0) return 0;   // (review dec3 L2: nothing fed, toks stays in step with the engine)
@@ -931,6 +946,7 @@ int hy4_step(void* p, int* out, int cap) {
 // next token from them (its mask, its sampling) and sets it with hy4_set_next
 int hy4_step_logits(void* p, float* out) {
     H* h = (H*)p;
+    struct BusyScope { hy4_disk::DiskCache* d; explicit BusyScope(hy4_disk::DiskCache* x) : d(x) { if (d) d->set_engine_busy(true); } ~BusyScope() { if (d) d->set_engine_busy(false); } } bs(h ? h->disk.get() : nullptr);
     std::unique_lock<std::mutex> lk(h->mu);
     h->wait();
     if (++h->steps % 32 == 0) arch_pressure(h);
@@ -1112,13 +1128,22 @@ void hy4_persist(void* p) {
         const size_t approx = seq_bytes(h->e, false);
         const uint64_t sig = hy4_disk::entry_sig(h->toks, h->next, sok, sok ? h->snap.size() : 0, 0, approx, cp_st);
         if (approx > 0 && !h->disk->has_sig(sig)) {
-            try {
-                auto blob = std::make_shared<std::vector<uint8_t>>();
-                if (seq_save(h->e, *blob) > 0) {
-                    h->disk->enqueue(h->toks, h->next, h->snap, sok, 0, std::move(blob), true, cp_st);
+            const double need_gib = (double)approx / (double)(1ull << 30);
+            const double av_gib = meminfo_gib("MemAvailable");
+            const double floor_gib = std::max(arch_floor_gib(), 12.0);
+            if (av_gib >= 0.0 && (av_gib - need_gib) < floor_gib) {
+                fprintf(stderr,
+                        "[hy4] disk cache: skipping %.2f GiB snapshot (%zu tokens) — MemAvailable %.1f GiB < floor %.1f GiB\n",
+                        need_gib, h->toks.size(), av_gib, floor_gib);
+            } else {
+                try {
+                    auto blob = std::make_shared<std::vector<uint8_t>>();
+                    if (seq_save(h->e, *blob) > 0) {
+                        h->disk->enqueue(h->toks, h->next, h->snap, sok, 0, std::move(blob), true, cp_st);
+                    }
+                } catch (const std::bad_alloc&) {
+                    fprintf(stderr, "[hy4] disk cache: no host memory to snapshot active sequence (%zu tokens)\n", h->toks.size());
                 }
-            } catch (const std::bad_alloc&) {
-                fprintf(stderr, "[hy4] disk cache: no host memory to snapshot active sequence (%zu tokens)\n", h->toks.size());
             }
         }
     }
@@ -1170,5 +1195,56 @@ int hy4_stats(void* p, double* out7) {
     const double v[7] = {(double)h->st_pass, (double)h->st_tok, h->st_ms, h->st_lane, h->st_route, h->st_hostb / 1e9, h->st_laneb / 1e9};
     for (int i = 0; i < 7; i++) out7[i] = v[i];
     return 1;
+}
+// Lock-free real-time prefill progress for /metrics & dashboard (-1 when idle).
+int hy4_prefill_progress(void* p, int* reused_out) {
+    H* h = (H*)p;
+    if (!h || !h->e) return -1;
+    return prefill_progress(h->e, reused_out);
+}
+// Optional zero-bloat telemetry & zero-reload diagnostic hooks (no-op / stub when HY4_XRAY_BUILD=0).
+void hy4_xray_reset(void* p) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    std::lock_guard<std::mutex> lk(h->mu);
+    h->wait();
+    xray_reset(h->e);
+}
+const char* hy4_xray_dump(void* p) {
+    static thread_local std::string buf;
+    H* h = (H*)p;
+    if (!h || !h->e) { buf = "{}"; return buf.c_str(); }
+    std::lock_guard<std::mutex> lk(h->mu);
+    h->wait();
+    buf = xray_dump(h->e);
+    return buf.c_str();
+}
+void hy4_xray_set_trace(void* p, const char* path) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    std::lock_guard<std::mutex> lk(h->mu);
+    h->wait();
+    xray_set_trace(h->e, path ? path : "");
+}
+void hy4_xray_set_tier_freeze(void* p, int on) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    std::lock_guard<std::mutex> lk(h->mu);
+    h->wait();
+    xray_set_tier_freeze(h->e, on != 0);
+}
+double hy4_verify_fixed_r(void* p, int R_rows, int n_passes) {
+    H* h = (H*)p;
+    if (!h || !h->e) return -1.0;
+    std::lock_guard<std::mutex> lk(h->mu);
+    h->wait();
+    return verify_fixed_r(h->e, R_rows, n_passes);
+}
+void hy4_reload_knobs(void* p) {
+    H* h = (H*)p;
+    if (!h || !h->e) return;
+    std::lock_guard<std::mutex> lk(h->mu);
+    h->wait();
+    reload_knobs(h->e);
 }
 }

@@ -1,6 +1,8 @@
 
 static void ensure_dec_thread_pinned(Engine* E) {
     if (!E->cpu_lane_on || E->cpu_map.tp_cpus.empty()) return;
+    static const bool do_pin = !(getenv("HY4_CPU_PIN") && atoi(getenv("HY4_CPU_PIN")) == 0);
+    if (!do_pin) return;
     const pthread_t self = pthread_self();
     if (!E->dec_tid_pinned || !pthread_equal(E->pinned_dec_tid, self)) {
         pin_current_thread(E->cpu_map.tp_cpus[0]);
@@ -118,17 +120,32 @@ static void moe_decode_cpu_rank0(Engine* E, int l, int R_rows) {
 
     auto tw0 = clk::now();
     DCK(cudaEventSynchronize(c.ev_xl_ready));
-    E->step_wait_route_ms += ms_since(tw0);
+    const double wr_ms = ms_since(tw0);
+    E->step_wait_route_ms += wr_ms;
 
     uint64_t lbytes = 0;
     auto tc0 = clk::now();
     const int nc = E->cpu_lane.run_layer(
         R_rows, E->h_dec_rids[l], E->h_dec_rw[l], h_dslot, max_cnt, cpu_pct,
         E->h_cpu_xl, E->cpu_slices[l], E->plan.ngpu, E->h_cpu_aol, &lbytes);
-    E->step_cpu_ms += ms_since(tc0);
+    const double ln_ms = ms_since(tc0);
+    E->step_cpu_ms += ln_ms;
     E->step_lane_bytes += lbytes;
     E->step_nucold += nc;
     E->step_last_nc = nc;
+#if HY4_XRAY_BUILD
+    if (HY4_XRAY_UNLIKELY(E->xray.on)) {
+        int nh = 0, nc_j = 0;
+        const int M = R_rows * TOPK;
+        for (int i = 0; i < M; i++) {
+            if (E->h_dec_rw[l][i] == 0.f) continue;
+            const int e = E->h_dec_rids[l][i];
+            if (e >= 0 && e < NE && h_dslot && h_dslot[e] >= 0) nh++;
+            else nc_j++;
+        }
+        E->xray.record_layer_moe(l, wr_ms, ln_ms, nc_j, nh, nc, lbytes);
+    }
+#endif
 
     if (!E->ar_early) {
         DCK(cudaMemcpyAsync(q.d_cpu_aol, E->h_cpu_aol, (size_t)R_rows * ELAT * 4, cudaMemcpyHostToDevice, c.st));
@@ -168,8 +185,7 @@ static void moe_decode_stage_c(Engine* E, int rank, int l, int R_rows) {
 }
 
 static void verify_cpu_layer_diag(Engine* E, int rank, int l, int R_rows) {
-    static const bool v_on = getenv("HY4_CPU_VERIFY") && atoi(getenv("HY4_CPU_VERIFY")) != 0;
-    if (!v_on || R_rows != 1 || l < 1 || l >= NL) return;
+    if (!E || !E->cpu_verify || R_rows != 1 || l < 1 || l >= NL) return;
     static std::atomic<int> v_step_r[HY4_MAX_GPUS]{};
     const int call_idx = v_step_r[rank].fetch_add(1, std::memory_order_relaxed);
     const int step = call_idx / (NL - 1);

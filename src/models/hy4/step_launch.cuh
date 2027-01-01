@@ -132,7 +132,7 @@ static float* up_f32(const TensorInfo& t, int r0 = 0, int nr = -1) {
     } else {
         DCHECK(false, "up_f32: unsupported dtype %s", t.dtype.c_str());
     }
-    float* d = (float*)dmalloc(n * 4);
+    float* d = (float*)dmalloc_static(n * 4);
     DCK(cudaMemcpy(d, buf.data(), n * 4, cudaMemcpyHostToDevice));
     return d;
 }

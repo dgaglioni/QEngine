@@ -67,10 +67,6 @@ static void pf_warm_cache_tp(Engine* E, int n_tot, int s0 = 0) {
     if (!E || !E->pf_warm || !E->o.dyn || E->all_vram || E->total_pool_slots <= 0 || E->o.dyn_window < 0) return;
     if (!E->pf_used_pfs_any && !E->pf_used_ws_any && n_tot < 64) return;
     dyn_apply_all(E, true);
-    const int ngpu = E->plan.ngpu;
-    int r_order[HY4_MAX_GPUS];
-    if (ngpu == 4) { r_order[0] = 1; r_order[1] = 3; r_order[2] = 0; r_order[3] = 2; }
-    else { for (int r = 0; r < ngpu; r++) r_order[r] = r; }
 
     const bool followup = (s0 > 0);
     static const int env_warm_cap = (getenv("HY4_PF_WARM_CAP") && *getenv("HY4_PF_WARM_CAP"))
@@ -156,29 +152,35 @@ static void pf_warm_cache_tp(Engine* E, int n_tot, int s0 = 0) {
         }
         if (!D_.pend_ops.empty()) {
             // Evict live victims from h_dslot & d_dslot BEFORE c.cp overwrites their VRAM slots (zero read/write race!)
-            bool has_victim = false;
             for (const auto& op : D_.pend_ops) {
                 if (op.victim >= 0) {
                     if (D_.h_dslot[op.victim] == op.gslot) D_.h_dslot[op.victim] = -1;
                     D_.dyn_e[op.j] = -1;
-                    has_victim = true;
                 }
             }
-            for (int ri = 0; ri < ngpu; ri++) {
-                const int r = r_order[ri];
-                RankState& c = E->R[r];
-                DCK(cudaSetDevice(c.dev));
-                if (has_victim) {
-                    int* dslot = c.L[l].d_dslot;
-                    for (const auto& op : D_.pend_ops) {
-                        if (op.victim >= 0) k_set_i32<<<1, 1, 0, c.st>>>(dslot, op.victim, -1);
+        }
+    }
+    if (total_warm > 0) {
+        // Dispatch all N GPUs' victim-clear + H2D uploads in parallel via TP worker pool (avoids single-GPU launch stalls)
+        E->pool.run([&](int rank) {
+            RankState& c = E->R[rank];
+            uint8_t* pbase = c.dpool;
+            const size_t slb = c.rp.sl_bytes;
+            for (int l = 1; l < NL; l++) {
+                DynLayer& D_ = E->dyn[l];
+                if (D_.pend_ops.empty()) continue;
+                bool has_victim = false;
+                for (const auto& op : D_.pend_ops) {
+                    if (op.victim >= 0) {
+                        k_set_i32<<<1, 1, 0, c.st>>>(c.L[l].d_dslot, op.victim, -1);
+                        has_victim = true;
                     }
+                }
+                if (has_victim) {
                     DCK(cudaEventRecord(c.ev_adm_cut, c.st));
                     DCK(cudaStreamWaitEvent(c.cp, c.ev_adm_cut, 0));
                 }
-                uint8_t* pbase = c.dpool;
                 const char* hbase = c.L[l].h_arena;
-                const size_t slb = c.rp.sl_bytes;
                 for (const auto& op : D_.pend_ops) {
                     const int cidx = D_.h_cold_idx[op.e];
                     DCK(cudaMemcpyAsync(pbase + (size_t)op.gslot * slb, hbase + (size_t)cidx * slb, slb,
@@ -186,7 +188,7 @@ static void pf_warm_cache_tp(Engine* E, int n_tot, int s0 = 0) {
                 }
                 DCK(cudaEventRecord(c.ev_adm[l], c.cp));
             }
-        }
+        });
     }
     DCK(cudaSetDevice(E->R[0].dev));
     // For longer prefills (>= 256 tok), commit immediately (~25-30 ms once) so decode token 1 starts warm!

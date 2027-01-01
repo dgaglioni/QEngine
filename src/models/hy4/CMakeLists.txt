@@ -50,7 +50,9 @@ endforeach()
 if(NOT DEFINED HY4_CPU_TUNE OR "${HY4_CPU_TUNE}" STREQUAL "")
   set(HY4_CPU_TUNE "generic")
 endif()
-message(STATUS "QEngine: Hy4 CUDA archs: ${_hy4_archs} (SASS+PTX), CPU_TUNE=${HY4_CPU_TUNE}")
+option(QE_HY4_XRAY_BUILD "Compile optional Hy4 telemetry hooks (0-overhead when OFF)" OFF)
+set(QE_HY4_XRAY_DEF "-DHY4_XRAY_BUILD=$<IF:$<BOOL:${QE_HY4_XRAY_BUILD}>,1,0>")
+message(STATUS "QEngine: Hy4 CUDA archs: ${_hy4_archs} (SASS+PTX), CPU_TUNE=${HY4_CPU_TUNE}, QE_HY4_XRAY_BUILD=${QE_HY4_XRAY_BUILD}")
 
 set(CMAKE_CUDA_FLAGS "${QE_CUDA_FLAGS_USER}")
 foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
@@ -63,7 +65,7 @@ set(CMAKE_CUDA_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CUDA_ARCHITECTURES OFF)
 
-set(QE_HY4_COMMON $<$<COMPILE_LANGUAGE:CUDA>:${QE_HY4_GENCODE}> -O3)
+set(QE_HY4_COMMON $<$<COMPILE_LANGUAGE:CUDA>:${QE_HY4_GENCODE}> ${QE_HY4_XRAY_DEF} -O3 $<$<COMPILE_LANGUAGE:CXX>:-mtune=${HY4_CPU_TUNE}>)
 
 add_library(hy4_obj OBJECT
   engine.cu
@@ -79,14 +81,14 @@ add_library(hy4_obj OBJECT
   ../../common/kernels/gemv_x.cu
 )
 set_source_files_properties(engine.cu exchange_comm.cu format_q8.cu
-  PROPERTIES COMPILE_OPTIONS "-lineinfo;-Xcompiler=-O3")
+  PROPERTIES COMPILE_OPTIONS "-lineinfo;-Xcompiler=-O3,-mtune=${HY4_CPU_TUNE}")
 
 add_library(hy4_gemm OBJECT ../../common/kernels/gemm.cu)
 target_compile_options(hy4_gemm PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:${QE_HY4_GENCODE};--expt-relaxed-constexpr;-diag-suppress=549> -O3)
 
 add_library(hy4_lane OBJECT tier_lane.cpp)
-target_compile_options(hy4_lane PRIVATE -O3 "-mtune=${HY4_CPU_TUNE}")
+target_compile_options(hy4_lane PRIVATE -O3 "-mtune=${HY4_CPU_TUNE}" ${QE_HY4_XRAY_DEF})
 
 set(QE_HY4_OBJS $<TARGET_OBJECTS:hy4_obj> $<TARGET_OBJECTS:hy4_gemm> $<TARGET_OBJECTS:hy4_lane>)
 
@@ -95,14 +97,22 @@ set_target_properties(hy4_run PROPERTIES POSITION_INDEPENDENT_CODE OFF)
 add_library(qhy4 SHARED capi.cpp ${QE_HY4_OBJS})
 set_target_properties(qhy4 PROPERTIES DEFINE_SYMBOL "")
 
-foreach(t hy4_obj hy4_gemm hy4_lane hy4_run qhy4)
+# Shared Level 1 Hardware Profiler CLI (if not already registered by another model subdirectory)
+set(QE_HY4_EXTRA_TARGETS)
+if(NOT TARGET qe_hwprobe AND EXISTS ${CMAKE_SOURCE_DIR}/src/common/perf_tuner/qe_hwprobe_main.cu)
+  add_executable(qe_hwprobe ${CMAKE_SOURCE_DIR}/src/common/perf_tuner/qe_hwprobe_main.cu)
+  set_target_properties(qe_hwprobe PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+  list(APPEND QE_HY4_EXTRA_TARGETS qe_hwprobe)
+endif()
+
+foreach(t hy4_obj hy4_gemm hy4_lane hy4_run qhy4 ${QE_HY4_EXTRA_TARGETS})
   if(NOT t STREQUAL "hy4_gemm" AND NOT t STREQUAL "hy4_lane")
     target_compile_options(${t} PRIVATE ${QE_HY4_COMMON})
   endif()
-  target_include_directories(${t} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${QE_HY4_CUDA_INC}>)
+  target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src $<$<COMPILE_LANGUAGE:CXX>:${QE_HY4_CUDA_INC}>)
   set_target_properties(${t} PROPERTIES EXCLUDE_FROM_ALL ON)
 endforeach()
-foreach(t hy4_run qhy4)
+foreach(t hy4_run qhy4 ${QE_HY4_EXTRA_TARGETS})
   set_target_properties(${t} PROPERTIES LINKER_LANGUAGE CUDA CUDA_RUNTIME_LIBRARY Static
                         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
                         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})

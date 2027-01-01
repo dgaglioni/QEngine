@@ -86,6 +86,11 @@ struct Hy4Comm {
     bool p2p_pf = false;      // P2P prefill collectives (SM or DMA Ring RS+AG + peer allgather/bcast; HY4_COMM=auto|p2p|host)
     bool p2p_pf_sm = false;   // Zero-copy-engine SM-posted-write P2P prefill collectives (overlaps 100% with c.cp H2D!)
     int devs[HY4_MAX_GPUS] = {};
+    // Topology-optimal Hamiltonian ring permutation for P2P prefill AllReduce (discovered by L2 Model Wisdom)
+    int ring_ord[HY4_MAX_GPUS] = {};
+    int ring_pos[HY4_MAX_GPUS] = {};
+    int ring_src[HY4_MAX_GPUS] = {};
+    int ring_dst[HY4_MAX_GPUS] = {};
     int sum_threads = 1;      // CPU threads used for No-P2P bulk prefill rank-order FP32 sum
     int dec_max_n4 = 0;       // max float4/int4 count for GPU-side decode collectives
     int dec_max_n8 = 0;       // max uint4 (bf16x8) count for 1-block BF16x8 decode collectives
@@ -139,7 +144,11 @@ struct Hy4Comm {
     int graph_capture_end(int rank);
     void graph_replay_prepare(int rank, int n_ar, cudaStream_t st);
 
-    void init(const Hy4Plan& plan, int max_chunk_rows, int cpu_threads);
+    // comm_hints (optional, from Perf-Tuner L2): {use_p2p_dec, use_p2p_dec_rsag, use_p2p_pf_sm, use_p2p_pf}
+    // ring_order (optional, length ngpu): topology-optimal Hamiltonian cycle permutation for P2P prefill Ring AR.
+    void set_ring_order(const std::vector<int>& ord);
+    void init(const Hy4Plan& plan, int max_chunk_rows, int cpu_threads,
+              const int* comm_hints = nullptr, const std::vector<int>* ring_order = nullptr);
     void destroy();
 
     // FP32 AllReduce: sum[0..n_elems-1] = sum_{g=0}^{ngpu-1} part_g[0..n_elems-1].
@@ -156,5 +165,20 @@ struct Hy4Comm {
     // Reuses h_bulk[rank] pinned staging (0 extra RAM/VRAM). Called concurrently by all ranks 0..ngpu-1.
     void allgather_i32_slices(int rank, int* buf, const int* off_elems, const int* cnt_elems, cudaStream_t st);
 };
+
+// Level 2 Model Wisdom collective micro-benchmark result (0 B persistent VRAM; freed before return)
+struct Hy4CommL2Bench {
+    double dec_ar_host_us = 0.0;      // R=6 (36 KiB BF16) Host-RAM AR under live >=2x L3 DDR4 streaming load
+    double dec_ar_p2p_push_us = 0.0;  // R=6 (36 KiB BF16) P2P BF16x8 PUSH under live DDR4 load
+    double dec_ar_p2p_rsag_us = 0.0;  // R=6 (36 KiB BF16) P2P BF16x8 RSAG under live DDR4 load
+    double pf_ar_sm_us = 0.0;         // Fastest Hamiltonian Ring SM-posted BF16 prefill AR (4096*D)
+    double pf_ar_dma_us = 0.0;        // Fastest Hamiltonian Ring PeerDMA prefill AR (4096*D)
+    double pf_ar_host_us = 0.0;       // Equivalent simultaneous R-way Host D2H+H2D prefill AR (4096*D)
+    std::vector<int> best_ring_order; // Winning Hamiltonian cycle permutation across devs
+};
+
+// Live Level 2 collective benchmark (DDR4-contended decode AR + Hamiltonian Ring prefill AR).
+void hy4_bench_collectives_l2(const std::vector<int>& devs, bool p2p_active, int cpu_physical,
+                              int l3_effective_mib, Hy4CommL2Bench& out);
 
 }  // namespace hy4

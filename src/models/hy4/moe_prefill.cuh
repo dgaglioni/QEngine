@@ -11,6 +11,8 @@ static void moe_prefill_rank(Engine* E, int rank, int l, int n) {
     static const bool g_pf_moe_i8 = !(getenv("HY4_PF_MOE_I8") && atoi(getenv("HY4_PF_MOE_I8")) == 0);
     static const bool pf_grouped_only = !(getenv("HY4_PF_GROUPED_ONLY") && atoi(getenv("HY4_PF_GROUPED_ONLY")) == 0);
     const bool use_pf_i8 = use_grouped && g_pf_moe_i8 && pf_grouped_only && ((e_inter & 63) == 0);
+    const bool do_pf_hybrid = E->pf_hybrid && use_grouped && !E->all_vram && E->cpu_lane_on &&
+                              n >= 128 && E->pf_cpu_max_m > 0;
     const bool sp_pf = g_sub.on && rank == 0;
 
     // 1. Rank 0 computes router in FP32 and async-D2Hs ids/weights; all ranks overlap xl_down + shared expert
@@ -80,8 +82,20 @@ static void moe_prefill_rank(Engine* E, int rank, int l, int n) {
         lin32(c, W.m_xl_down, ELAT, D, c.x, D, n, Yq8, ELAT);
         if (use_pf_i8) {
             k_hy4_pf_xl_to_i8<<<n, 96, 0, st>>>(Yq8, ELAT, xl_q, xl_sc);
+            if (do_pf_hybrid && rank == 0) {
+                k_to_bf16s<<<cdiv((size_t)n * ELAT, 256), 256, 0, st>>>(Yq8, ELAT, n, ELAT, c.xb, ELAT);
+            }
         } else {
             k_to_bf16s<<<cdiv((size_t)n * ELAT, 256), 256, 0, st>>>(Yq8, ELAT, n, ELAT, xl, ELAT);
+        }
+        if (do_pf_hybrid && rank == 0) {
+            if (!E->h_pf_xl) {
+                DCK(cudaHostAlloc(&E->h_pf_xl, (size_t)E->o.chunk * ELAT * 2, cudaHostAllocPortable));
+                DCK(cudaHostAlloc(&E->h_pf_aol, (size_t)E->o.chunk * ELAT * 4, cudaHostAllocPortable));
+            }
+            const bf16* src_xl = use_pf_i8 ? c.xb : xl;
+            DCK(cudaMemcpyAsync(E->h_pf_xl, src_xl, (size_t)n * ELAT * 2, cudaMemcpyDeviceToHost, st));
+            DCK(cudaEventRecord(c.ev_xl_ready, st));
         }
         DCK(cudaMemsetAsync(aol, 0, (size_t)n * ELAT * 4, st));
 
@@ -232,6 +246,38 @@ static void moe_prefill_rank(Engine* E, int rank, int l, int n) {
 
         // [hy4-opt] Split grouped jobs into VRAM-resident [0..n_res_jobs) and cold [n_res_jobs..n_jobs):
         // launch resident experts IMMEDIATELY BEFORE waiting on c.pfs_rdy[buf] so PCIe cold H2D overlaps 100%!
+        // When HY4_PF_HYBRID=1, partition small-m cold experts (m <= pf_cpu_max_m) to Hy4CpuLane in parallel!
+        std::vector<PrefillColdExp> cpu_pf_exps;
+        uint8_t is_cpu_exp[NE] = {};
+        if (do_pf_hybrid) {
+            int n_cold_tot = 0;
+            for (int e : E->pf_order) if (D_ro.h_dslot[e] < 0) n_cold_tot++;
+            const int max_cpu_exps = std::min(CPU_PF_MAX_EXPS, (n_cold_tot * 2) / 5);
+            if (max_cpu_exps > 0) {
+                cpu_pf_exps.reserve(max_cpu_exps);
+                for (int e : E->pf_order) {
+                    if ((int)cpu_pf_exps.size() >= max_cpu_exps) break;
+                    if (D_ro.h_dslot[e] >= 0) continue;
+                    const int m = E->pf_cnt[e];
+                    if (m <= 0 || m > E->pf_cpu_max_m || m > CPU_PF_MAX_M) continue;
+                    if (E->pf_seed_slot[e] >= 0) continue;  // keep warm-seeded experts on GPU path
+                    is_cpu_exp[e] = 1;
+                    if (rank == 0) {
+                        PrefillColdExp pe{};
+                        pe.e = e;
+                        pe.m = m;
+                        const int base = E->pf_base[e];
+                        for (int k = 0; k < m; k++) {
+                            pe.rows[k] = E->h_rows[base + k];
+                            pe.wts[k] = E->h_wts[base + k];
+                        }
+                        cpu_pf_exps.push_back(pe);
+                    }
+                }
+            }
+        }
+        const bool ran_cpu_pf = (rank == 0 && !cpu_pf_exps.empty());
+
         PfMoeJob* const hj = c.h_pf_jobs + (size_t)(l - 1) * (size_t)c.pf_jobs_cap;
         int n_res_jobs = 0, n_jobs = 0;
         std::vector<int> big_exps;
@@ -240,6 +286,7 @@ static void moe_prefill_rank(Engine* E, int rank, int l, int n) {
             for (int e : E->pf_order) {
                 const bool is_res = (D_ro.h_dslot[e] >= 0);
                 if ((pass == 0) != is_res) continue;
+                if (!is_res && is_cpu_exp[e]) continue;
                 const int m = E->pf_cnt[e];
                 if (!pf_grouped_only && m >= pf_gemm_min_m) {
                     big_exps.push_back(e);
@@ -291,6 +338,29 @@ static void moe_prefill_rank(Engine* E, int rank, int l, int n) {
                     cold_jobs, n_cold_jobs, c.rows, c.rwt, e_inter, c.rp.sl_gu_s, xl, pf_act);
                 launch_hy4_pf_dn_q8_tp(c.rp.e_ng, n_cold_jobs, cold_jobs, c.rows,
                                        c.rp.sl_dn_q, c.rp.sl_dn_s, pf_act, aol, st);
+            }
+        }
+        if (ran_cpu_pf) {
+            DCK(cudaEventSynchronize(c.ev_xl_ready));
+            memset(E->h_pf_aol, 0, (size_t)n * ELAT * sizeof(float));
+            auto tc0 = clk::now();
+            E->cpu_lane.run_prefill_cold(n, cpu_pf_exps.data(), (int)cpu_pf_exps.size(),
+                                         E->h_pf_xl, E->cpu_slices[l], E->plan.ngpu, E->h_pf_aol);
+            const double cpu_ms = ms_since(tc0);
+            auto tg0 = clk::now();
+            // Reuse Yq8 in c.phase (dead after Phase A/B MoE kernels on stream `st`; 0 permanent VRAM, OOM-proof)
+            DCK(cudaMemcpyAsync(Yq8, E->h_pf_aol, (size_t)n * ELAT * 4, cudaMemcpyHostToDevice, st));
+            k_add4<<<cdiv((size_t)n * ELAT / 4, 256), 256, 0, st>>>(
+                (float4*)aol, (const float4*)Yq8, (size_t)n * ELAT / 4);
+            if (E->pf_adapt) {
+                DCK(cudaStreamSynchronize(st));
+                const double tail_gpu_ms = ms_since(tg0);
+                // Closed-loop balance: if CPU finished well ahead of GPU (tail_gpu_ms > cpu_ms * 0.35), grow pf_cpu_max_m;
+                // if GPU was already idle waiting on CPU (tail_gpu_ms < 0.15 * cpu_ms), shrink pf_cpu_max_m.
+                if (tail_gpu_ms > cpu_ms * 0.35 && E->pf_cpu_max_m < std::min(16, CPU_PF_MAX_M))
+                    E->pf_cpu_max_m++;
+                else if (tail_gpu_ms < cpu_ms * 0.10 && E->pf_cpu_max_m > 1)
+                    E->pf_cpu_max_m--;
             }
         }
 

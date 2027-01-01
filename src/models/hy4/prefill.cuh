@@ -57,6 +57,14 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
 
     int last_tok = 0;
     const int C = E->o.chunk;
+    struct PfLiveGuard {
+        Engine* E;
+        PfLiveGuard(Engine* e, int s0_) : E(e) {
+            E->pf_live_reused.store(s0_, std::memory_order_relaxed);
+            E->pf_live_done.store(0, std::memory_order_relaxed);
+        }
+        ~PfLiveGuard() { E->pf_live_done.store(-1, std::memory_order_relaxed); }
+    } pf_live_guard(E, s0);
     {
         PrefillWsGuard ws_guard(E);
         for (int c0 = 0; c0 < n_tot;) {
@@ -113,6 +121,7 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
                 dfly_save_target_h(E, 0, m <= MAXR ? m - 1 : 0);
             }
             c0 += m;
+            E->pf_live_done.store(c0, std::memory_order_relaxed);
         }
     }
     if (mm_active) {
@@ -124,4 +133,10 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
     pf_warm_cache_tp(E, n_tot, s0);
     verify_pool_integrity(E, "post_prefill");
     return last_tok;
+}
+
+int prefill_progress(const Engine* E, int* reused_out) {
+    if (!E) return -1;
+    if (reused_out) *reused_out = E->pf_live_reused.load(std::memory_order_relaxed);
+    return E->pf_live_done.load(std::memory_order_relaxed);
 }

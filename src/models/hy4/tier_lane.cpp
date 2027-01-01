@@ -886,14 +886,22 @@ bool pin_current_thread_set(const std::vector<int>& cpus) {
 
 void Hy4CpuLane::init(const std::vector<int>& lane_cpus, int ngpu, int max_inter_r, int default_spin_us) {
     destroy();
-    nthreads_ = (int)lane_cpus.size();
+    nthreads_ = std::min((int)lane_cpus.size(), MAX_LANE_THREADS);
     if (nthreads_ <= 0) return;
-    cpus_ = lane_cpus;
+    cpus_.assign(lane_cpus.begin(), lane_cpus.begin() + nthreads_);
     max_ngpu_ = std::max(1, ngpu);
     max_inter_r_ = std::max(128, max_inter_r);
     use_avx2_ = cpu_has_avx2_fma_f16c();
     use_fp32_ = !use_avx2_;  // Default to 15-bit INT16 vpmaddwd on AVX2 hosts; scalar FP32 fallback otherwise
     spin_us_ = std::max(0, default_spin_us);
+    l3_cap_bytes_ = 24ULL * 1024ULL * 1024ULL;
+    l3_cap_env_ = false;
+    if (const char* s = getenv("HY4_CPU_PF_MAX_MB"); s && *s) {
+        l3_cap_bytes_ = (size_t)std::max(0, atoi(s)) * 1024ULL * 1024ULL;
+        l3_cap_env_ = true;
+    }
+    btouch_ = !(getenv("HY4_CPU_BTOUCH") && atoi(getenv("HY4_CPU_BTOUCH")) == 0);
+    pin_threads_ = !(getenv("HY4_CPU_PIN") && atoi(getenv("HY4_CPU_PIN")) == 0);
     if (const char* s = getenv("HY4_CPU_SPIN_US"); s && *s) spin_us_ = std::max(0, atoi(s));
     if (const char* s = getenv("HY4_CPU_INT16"); s && *s) use_fp32_ = (!use_avx2_) || (atoi(s) == 0);
     if (const char* s = getenv("HY4_CPU_FP32"); s && *s) use_fp32_ = (!use_avx2_) || (atoi(s) != 0);
@@ -911,19 +919,36 @@ void Hy4CpuLane::init(const std::vector<int>& lane_cpus, int ngpu, int max_inter
     slice_out_.assign(max_slices * CPU_MAXR * CPU_ELAT, 0.f);
 
     busy_ = false;
+    cur_gen_ = 0;
     pf_abort_.store(false, std::memory_order_relaxed);
     quit_.store(false, std::memory_order_relaxed);
     gen_.store(0, std::memory_order_relaxed);
     p1_next_.store(0, std::memory_order_relaxed);
-    p1_done_.store(0, std::memory_order_relaxed);
     p2_next_.store(0, std::memory_order_relaxed);
-    p2_done_.store(0, std::memory_order_relaxed);
     sleeping_.store(0, std::memory_order_relaxed);
+    waiter_sleeping_.store(false, std::memory_order_relaxed);
+    for (int i = 0; i < MAX_LANE_THREADS; i++) {
+        wdone_[i].p1_seq.store(0, std::memory_order_relaxed);
+        wdone_[i].p2_seq.store(0, std::memory_order_relaxed);
+        wdone_[i].last_ms = 0.0;
+    }
 
     workers_.reserve(nthreads_);
     for (int tid = 0; tid < nthreads_; tid++) {
         workers_.emplace_back([this, tid] { worker_loop(tid); });
     }
+}
+
+double Hy4CpuLane::last_straggler_ratio() const {
+    if (nthreads_ <= 1) return 1.0;
+    double sum = 0.0, mx = 0.0;
+    for (int i = 0; i < nthreads_; i++) {
+        const double v = wdone_[i].last_ms;
+        sum += v;
+        if (v > mx) mx = v;
+    }
+    const double avg = sum / (double)nthreads_;
+    return (avg > 1e-6) ? (mx / avg) : 1.0;
 }
 
 void Hy4CpuLane::destroy() {
@@ -945,14 +970,19 @@ void Hy4CpuLane::wait_idle() {
     if (!busy_) return;
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
-    while (p2_done_.load(std::memory_order_acquire) < nthreads_) {
+    auto all_done = [&]() {
+        for (int j = 0; j < nthreads_; j++) {
+            if (wdone_[j].p2_seq.load(std::memory_order_acquire) < cur_gen_) return false;
+        }
+        return true;
+    };
+    while (!all_done()) {
         for (int k = 0; k < 64; k++) _mm_pause();
         if (spin_us_ == 0 ||
             std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - t0).count() >= spin_us_) {
             std::unique_lock<std::mutex> lk(mu_);
             waiter_sleeping_.store(true, std::memory_order_seq_cst);
-            cv_done_.wait_for(lk, std::chrono::microseconds(100),
-                              [&] { return p2_done_.load(std::memory_order_acquire) >= nthreads_; });
+            cv_done_.wait_for(lk, std::chrono::microseconds(100), all_done);
             waiter_sleeping_.store(false, std::memory_order_relaxed);
         }
     }
@@ -976,9 +1006,9 @@ void Hy4CpuLane::start_prefetch(const int* exps, int n_exps, const CpuSliceView*
     job_.pf_n = n;
     for (int i = 0; i < n; i++) job_.pf_exps[i] = exps[i];
     pf_abort_.store(false, std::memory_order_relaxed);
-    p2_done_.store(0, std::memory_order_relaxed);
     busy_ = true;
-    gen_.fetch_add(1, std::memory_order_seq_cst);
+    cur_gen_ = gen_.load(std::memory_order_relaxed) + 1;
+    gen_.store(cur_gen_, std::memory_order_seq_cst);
     if (sleeping_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(mu_);
         cv_go_.notify_all();
@@ -987,13 +1017,9 @@ void Hy4CpuLane::start_prefetch(const int* exps, int n_exps, const CpuSliceView*
 
 void Hy4CpuLane::exec_prefetch_worker(int tid) {
     // L3-bounded, gate_up-before-down priority-ordered striped prefetch across lane threads / CCDs:
-    // Cap total touched bytes at HY4_CPU_PF_MAX_MB (default 24 MB, ~3 experts) so prefetch never evicts
-    // hot working set out of L3 (e.g. 32 MiB/CCD on EPYC/Ryzen), and touch gate_up slabs before down slabs.
-    static const size_t max_pf_bytes = []() -> size_t {
-        const char* s = getenv("HY4_CPU_PF_MAX_MB");
-        const int mb = (s && *s) ? std::max(0, atoi(s)) : 24;
-        return (size_t)mb * 1024ULL * 1024ULL;
-    }();
+    // Cap total touched bytes at l3_cap_bytes_ (auto-sized from L1/L2 effective L3 or HY4_CPU_PF_MAX_MB,
+    // default 24 MB) so prefetch never evicts hot working set out of L3, touching gate_up before down.
+    const size_t max_pf_bytes = l3_cap_bytes_;
     if (max_pf_bytes == 0) return;
     unsigned acc = 0;
     const int ng = job_.ngpu;
@@ -1375,7 +1401,7 @@ void Hy4CpuLane::exec_prefill_slice(int /*tid*/, int slice_idx) {
 }
 
 void Hy4CpuLane::worker_loop(int tid) {
-    pin_current_thread(cpus_[tid]);
+    if (pin_threads_) pin_current_thread(cpus_[tid]);
 #if defined(__SSE__)
     _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
 #endif
@@ -1405,32 +1431,46 @@ void Hy4CpuLane::worker_loop(int tid) {
         }
         if (quit_.load(std::memory_order_acquire)) return;
         seen = g;
+        const auto tw0 = clk::now();
 
         if (job_.kind == JobKind::Prefetch) {
             exec_prefetch_worker(tid);
         } else if (job_.kind == JobKind::Prefill) {
+            const int lim = job_.p1_tasks;
             for (;;) {
+                if (p1_next_.load(std::memory_order_relaxed) >= lim) break;
                 const int s = p1_next_.fetch_add(1, std::memory_order_relaxed);
-                if (s >= job_.p1_tasks) break;
+                if (s >= lim) break;
                 exec_prefill_slice(tid, s);
             }
         } else if (job_.fused) {
+            const int lim = job_.p1_tasks;
             for (;;) {
+                if (p1_next_.load(std::memory_order_relaxed) >= lim) break;
                 const int s = p1_next_.fetch_add(1, std::memory_order_relaxed);
-                if (s >= job_.p1_tasks) break;
+                if (s >= lim) break;
                 exec_fused_slice(tid, s);
             }
         } else {
+            const int lim1 = job_.p1_tasks;
             for (;;) {
+                if (p1_next_.load(std::memory_order_relaxed) >= lim1) break;
                 const int t = p1_next_.fetch_add(1, std::memory_order_relaxed);
-                if (t >= job_.p1_tasks) break;
+                if (t >= lim1) break;
                 exec_phase1_task(t);
             }
-            // Barrier-touch: while waiting for peers to finish Phase 1, prefetch Phase-2 Down slabs into L2/L3!
-            p1_done_.fetch_add(1, std::memory_order_acq_rel);
+            // Cache-line-isolated Phase-1 barrier (zero shared RMW contention across 24-48 workers) +
+            // optional barrier pre-touch of Phase-2 Down slabs into L2/L3 (HY4_CPU_BTOUCH=1 default).
+            wdone_[tid].p1_seq.store(seen, std::memory_order_release);
             int pf_task = tid;
-            while (p1_done_.load(std::memory_order_acquire) < nthreads_) {
-                if (pf_task < job_.p2_tasks) {
+            auto p1_all_done = [&]() {
+                for (int j = 0; j < nthreads_; j++) {
+                    if (wdone_[j].p1_seq.load(std::memory_order_acquire) < seen) return false;
+                }
+                return true;
+            };
+            while (!p1_all_done()) {
+                if (btouch_ && pf_task < job_.p2_tasks) {
                     const int sidx = pf_task / job_.p2_chunks_per_slice;
                     const int ch = pf_task % job_.p2_chunks_per_slice;
                     const int u = sidx / job_.ngpu;
@@ -1447,15 +1487,28 @@ void Hy4CpuLane::worker_loop(int tid) {
                 }
             }
 
+            const int lim2 = job_.p2_tasks;
             for (;;) {
+                if (p2_next_.load(std::memory_order_relaxed) >= lim2) break;
                 const int t = p2_next_.fetch_add(1, std::memory_order_relaxed);
-                if (t >= job_.p2_tasks) break;
+                if (t >= lim2) break;
                 exec_phase2_task(t);
             }
         }
 
-        if (p2_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == nthreads_) {
-            if (waiter_sleeping_.load(std::memory_order_seq_cst)) {
+        if (job_.kind != JobKind::Prefetch) {
+            wdone_[tid].last_ms = std::chrono::duration<double, std::milli>(clk::now() - tw0).count();
+        }
+        wdone_[tid].p2_seq.store(seen, std::memory_order_seq_cst);
+        if (waiter_sleeping_.load(std::memory_order_seq_cst)) {
+            bool done = true;
+            for (int j = 0; j < nthreads_; j++) {
+                if (wdone_[j].p2_seq.load(std::memory_order_acquire) < seen) {
+                    done = false;
+                    break;
+                }
+            }
+            if (done) {
                 std::lock_guard<std::mutex> lk(mu_);
                 cv_done_.notify_one();
             }
@@ -1577,11 +1630,10 @@ int Hy4CpuLane::run_layer(int R, const int* rids, const float* rw, const int* h_
     }
 
     p1_next_.store(0, std::memory_order_relaxed);
-    p1_done_.store(0, std::memory_order_relaxed);
     p2_next_.store(0, std::memory_order_relaxed);
-    p2_done_.store(0, std::memory_order_relaxed);
     busy_ = true;
-    gen_.fetch_add(1, std::memory_order_seq_cst);
+    cur_gen_ = gen_.load(std::memory_order_relaxed) + 1;
+    gen_.store(cur_gen_, std::memory_order_seq_cst);
     if (sleeping_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(mu_);
         cv_go_.notify_all();
@@ -1636,9 +1688,9 @@ int Hy4CpuLane::run_prefill_cold(int n_tok, const PrefillColdExp* exps, int n_ex
     }
 
     p1_next_.store(0, std::memory_order_relaxed);
-    p2_done_.store(0, std::memory_order_relaxed);
     busy_ = true;
-    gen_.fetch_add(1, std::memory_order_seq_cst);
+    cur_gen_ = gen_.load(std::memory_order_relaxed) + 1;
+    gen_.store(cur_gen_, std::memory_order_seq_cst);
     if (sleeping_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(mu_);
         cv_go_.notify_all();

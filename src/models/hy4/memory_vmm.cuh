@@ -21,6 +21,79 @@ static const char* MTAG_NAME[NMTAG] = {
 static std::atomic<int64_t> g_vram_bytes[HY4_MAX_GPUS][NMTAG];
 static thread_local int tl_mtag = MT_OTHER;
 
+// 16 MiB bump-allocated per-GPU StaticArena for small static per-layer norm/scale/HC tensors (<= 2 MiB),
+// eliminating ~700 tiny fragmented cudaMalloc calls per card. Freed cleanly in destroy().
+struct Hy4StaticArena {
+    struct Chunk { uint8_t* base = nullptr; size_t cap = 0; size_t used = 0; int dev = -1; };
+    std::mutex mu;
+    std::vector<Chunk> chunks[HY4_MAX_GPUS];
+
+    void* alloc(int dev, size_t b, int mtag) {
+        constexpr size_t ALIGN = 256;
+        constexpr size_t CHUNK_B = 16ULL << 20;
+        const size_t ab = (b + ALIGN - 1) & ~(ALIGN - 1);
+        std::lock_guard<std::mutex> lk(mu);
+        auto& vec = chunks[dev];
+        if (!vec.empty() && vec.back().used + ab <= vec.back().cap) {
+            void* p = vec.back().base + vec.back().used;
+            vec.back().used += ab;
+            g_vram_bytes[dev][mtag].fetch_add((int64_t)ab, std::memory_order_relaxed);
+            return p;
+        }
+        const size_t cap = std::max(CHUNK_B, ab);
+        uint8_t* mem = nullptr;
+        DCK(cudaMalloc(&mem, cap));
+        vec.push_back(Chunk{mem, cap, ab, dev});
+        g_vram_bytes[dev][mtag].fetch_add((int64_t)ab, std::memory_order_relaxed);
+        return mem;
+    }
+
+    bool contains(const void* p) {
+        if (!p) return false;
+        const uintptr_t addr = (uintptr_t)p;
+        std::lock_guard<std::mutex> lk(mu);
+        for (int d = 0; d < HY4_MAX_GPUS; d++) {
+            for (const auto& ch : chunks[d]) {
+                const uintptr_t a0 = (uintptr_t)ch.base;
+                if (addr >= a0 && addr < a0 + ch.cap) return true;
+            }
+        }
+        return false;
+    }
+
+    void free_all() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (int d = 0; d < HY4_MAX_GPUS; d++) {
+            for (const auto& ch : chunks[d]) {
+                if (ch.base) {
+                    (void)cudaSetDevice(ch.dev);
+                    (void)cudaFree(ch.base);
+                }
+            }
+            chunks[d].clear();
+        }
+    }
+};
+static Hy4StaticArena g_static_arena;
+
+static void* dmalloc_static(size_t b) {
+    int dev = 0;
+    DCK(cudaGetDevice(&dev));
+    if (dev >= 0 && dev < HY4_MAX_GPUS && b > 0 && b <= (2ULL << 20)) {
+        return g_static_arena.alloc(dev, b, tl_mtag);
+    }
+    void* p = nullptr;
+    DCK(cudaMalloc(&p, b));
+    if (dev >= 0 && dev < HY4_MAX_GPUS)
+        g_vram_bytes[dev][tl_mtag].fetch_add((int64_t)b, std::memory_order_relaxed);
+    return p;
+}
+
+static inline void dfree_maybe(void* p) {
+    if (!p) return;
+    if (!g_static_arena.contains(p)) cudaFree(p);
+}
+
 static void* dmalloc(size_t b) {
     void* p = nullptr;
     DCK(cudaMalloc(&p, b));
@@ -35,7 +108,7 @@ static void dfree(void* p, size_t b, int tag = -1) {
     if (!p) return;
     int dev = 0;
     DCK(cudaGetDevice(&dev));
-    DCK(cudaFree(p));
+    if (!g_static_arena.contains(p)) DCK(cudaFree(p));
     const int t = tag >= 0 ? tag : tl_mtag;
     if (dev >= 0 && dev < HY4_MAX_GPUS)
         g_vram_bytes[dev][t].fetch_sub((int64_t)b, std::memory_order_relaxed);

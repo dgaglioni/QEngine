@@ -115,7 +115,7 @@ bool probe_and_enable_p2p(int ngpu, const int* devs) {
 
 }  // namespace
 
-Hy4Plan build_tp_plan(int ngpu, const int* devs) {
+Hy4Plan build_tp_plan(int ngpu, const int* devs, const std::vector<int>* auto_groups) {
     DCHECK(ngpu >= 1 && ngpu <= HY4_MAX_GPUS && ngpu <= NGRP,
            "hy4 TP: ngpu=%d outside supported range [1 .. %d]", ngpu, NGRP);
 
@@ -129,6 +129,15 @@ Hy4Plan build_tp_plan(int ngpu, const int* devs) {
     p.p2p = probe_and_enable_p2p(ngpu, dev_list);
 
     std::vector<int> egroups = parse_tp_groups(ngpu);
+    if (egroups.empty() && auto_groups && (int)auto_groups->size() == ngpu) {
+        int s = 0;
+        bool ok = true;
+        for (int v : *auto_groups) {
+            if (v < 1) ok = false;
+            s += v;
+        }
+        if (ok && s == NGRP) egroups = *auto_groups;
+    }
     if (egroups.empty()) {
         egroups.resize(ngpu);
         for (int i = 0; i < ngpu; i++) egroups[i] = NGRP / ngpu + (i < (NGRP % ngpu) ? 1 : 0);

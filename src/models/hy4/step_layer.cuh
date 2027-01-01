@@ -56,10 +56,12 @@ static void layer_fwd_rank(Engine* E, int rank, int l, int s, int n) {
         };
 
         if (E->graphs_on && !g_prof.on) {
+            hy4_xray_stamp_rec(E, rank, l, 0, st);
             // [B2] Graph 1: position-independent attention pre-projections (fused iHC -> merged qkv_a + fused norms)
             run_dec_graph(E, rank, c.g_layer_pre[l][n - 1], st, emit_attn_pre);
             // Position-dependent attention core (RoPE, KV store, DSA indexer, attention scores -> o)
             attention_rank(E, rank, l, s, n, true, true);
+            hy4_xray_stamp_rec(E, rank, l, 1, st);
             // [B2/W4B] Post-attention + FFN/MoE tail
             const int anh = W.anh;
             const int SQ = MAXR;
@@ -138,12 +140,16 @@ static void layer_fwd_rank(Engine* E, int rank, int l, int s, int n) {
                     emit_ffn_post();
                 });
             }
+            hy4_xray_stamp_rec(E, rank, l, 3, st);
+            hy4_xray_beh_layer(E, rank, l, c.h, st);
             return;
         }
 
         // Eager decode path (bit-identical kernel sequence to graph path for tfgr/snapchk & HY4_TP_PROF!)
+        hy4_xray_stamp_rec(E, rank, l, 0, st);
         emit_attn_pre();
         attention_rank(E, rank, l, s, n, true, false);
+        hy4_xray_stamp_rec(E, rank, l, 1, st);
         k_ihc_post_norm_dot<<<dim3(IHC_BLK, n), 256, 0, st>>>(
             c.h, c.ao, W.a_onorm, c.apost, W.hc_fn[1], c.hc_part);
         if (pr) g_prof.rec(l, 3, st);
@@ -154,6 +160,8 @@ static void layer_fwd_rank(Engine* E, int rank, int l, int s, int n) {
         if (is_dense(l)) dense_mlp_rank(E, rank, l, n);
         else moe_decode_rank(E, rank, l, n);
         emit_ffn_post();
+        hy4_xray_stamp_rec(E, rank, l, 3, st);
+        hy4_xray_beh_layer(E, rank, l, c.h, st);
         if (pr) g_prof.rec(l, 5, st);
         return;
     }
@@ -294,6 +302,7 @@ static void head_eval(Engine* E, int row0, int n, int* tok_out, const int* tgt, 
             k_hc_pre<<<cdiv((size_t)m * D, 256), 256, 0, st>>>(hptr, c.hpre, m, c.head_x);
             rms(st, c.head_x, D, c.fnorm, c.head_x, D, m, D);
             head_rows_gemv_local(m, c.head, c.rp.vr, c.head_x, c.d_logits, st);
+            hy4_xray_beh_logits_rank(E, rank, c.d_logits, c.rp.vr, m, st);
 
             if (logits_out) {
                 for (int r = 0; r < m; r++) {
@@ -386,6 +395,7 @@ static void run_forward_block(Engine* E, int s, int n, bool async_engram, const 
         g_sub.dc_flush();
         g_sub.pf_begin();
     }
+    const clk::time_point tpf_x0 = (HY4_XRAY_UNLIKELY(E->xray.on) && n > MAXR) ? clk::now() : clk::time_point{};
     E->pool.run([&](int rank) {
         RankState& c = E->R[rank];
         if (chunk_rope3) {
@@ -421,6 +431,15 @@ static void run_forward_block(Engine* E, int s, int n, bool async_engram, const 
     E->pf_use_pfs = false;
     E->pf_use_lookahead = false;
     if (E->cpu_lane_on) E->cpu_lane.abort_prefetch();
+#if HY4_XRAY_BUILD
+    if (HY4_XRAY_UNLIKELY(E->xray.on && n > MAXR)) {
+        DCK(cudaSetDevice(E->R[0].dev));
+        DCK(cudaStreamSynchronize(E->R[0].st));
+        E->xray.pf_chunks++;
+        E->xray.pf_toks += n;
+        E->xray.pf_wall_ms += ms_since(tpf_x0);
+    }
+#endif
     if (g_pf_prof.on && n > MAXR) {
         DCK(cudaSetDevice(E->R[0].dev));
         DCK(cudaStreamSynchronize(E->R[0].st));

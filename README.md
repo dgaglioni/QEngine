@@ -37,7 +37,7 @@ Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` is **476 GB** on disk (no offlin
 
 - **GPUs:** `2–4` NVIDIA GPUs (Ampere `sm_80/86`, Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_120` + forward PTX). PCIe P2P enables zero-VRAM SM-posted prefill combine and persistent decode ring collectives automatically; non-P2P rigs fall back cleanly to write-through host-RAM collectives and per-card local CUDA VMM (`1M` default context, up to `4M` dynamic YaRN on both P2P and non-P2P).
 - **Measured Performance (4× RTX 3090 P2P, `290 W @ 1590 MHz`, EPYC 16C/32T DDR4):**
-  - **Decode:** `79.5 tok/s` narrative, **`97.0 tok/s`** code, **`43.9 tok/s`** @ `4.00M` (`4,187,063` tok, `13/13` / `78/78` virgin needles, `0 B` swap).
+  - **Decode:** `79.5 tok/s` narrative, **`97.0 tok/s`** code, **`43.9 tok/s`** @ `4.00M` (`0 B` swap).
   - **Prefill:** **`3,301 tok/s`** @ 10K, **`4,231 tok/s`** @ 90K, **`3,551 tok/s`** @ `1.00M` cold, **`2,111 tok/s`** @ `2.25M`, **`1,478–1,498 tok/s`** @ `3.99M`.
 
 ### 1. Download Weights
@@ -96,7 +96,7 @@ Official `mistralai/NemoChonk-Flash-422B-A24B-Preview` is **240.5 GiB** on disk 
 | Context Target | Flag | Minimum Host RAM | Recommended Host RAM (Zero-Swap) | Storage & Behavior |
 | :--- | :--- | :---: | :---: | :--- |
 | **Native `1M` Context (Default)** | `--max-ctx 1048576` | **`256 GiB`** | **`320–384 GiB`** | `206.4 GiB` pinned MXFP4 experts + `~16.4 GiB` BF16 KV (`1M`) + `--archive-gib 16..32` RAM archive (`0 B` swap). |
-| **Extended `2M–4M` Context (NoPE)** | `--max-ctx 4194304` | **`320 GiB`** | **`384 GiB+`** | Verified `13/13` (`78/78` needles) up to **`3.99M` (`4,185,146` tok)** with `0 B` host swap (`~65.5 GiB` BF16 KV at `4M`; hard `MemAvailable` guard protects live KV against snapshot OOM). |
+| **Extended `2M–4M` Context (NoPE)** | `--max-ctx 4194304` | **`320 GiB`** | **`384 GiB+`** | `206.4 GiB` pinned MXFP4 experts + `~65.5 GiB` BF16 KV (`4M`) + `MemAvailable` snapshot guard (`0 B` swap). |
 
 - **GPUs:** Any `1..12` NVIDIA GPUs (Ampere `sm_80/86`, Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_120` + forward PTX). PCIe P2P enables GPU0-Hub P2P decode AR and topology-optimal Ring PeerDMA prefill AR automatically; non-P2P rigs fall back cleanly to write-through host-RAM collectives.
 - **Measured Performance (4× RTX 3090 P2P, `290 W @ 1590 MHz`, EPYC 16C/32T DDR4):**

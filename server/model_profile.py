@@ -516,27 +516,27 @@ def _card_ids(v):
 
 
 def dsv4_cards(devices=None):
-    """The cards the DSV4 engine uses: auto-detect clamp(visible, 2, 4) when DSV4_NC is unset/auto, else 2/3/4."""
+    """The cards the DSV4 engine uses: auto-detect clamp(visible, 1, 12) when DSV4_NC is unset/auto, else 1..12."""
     v = os.environ.get("DSV4_NC", "").strip()
-    if v in ("2", "3", "4"):
+    if v.isdigit() and 1 <= int(v) <= 12:
         return int(v)
     if devices:
         n = len(_card_ids(devices))
-        if n >= 2:
-            return min(4, n)
+        if n >= 1:
+            return min(12, n)
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if cvd and cvd != "-1":
         n = len(_card_ids(cvd))
-        if n >= 2:
-            return min(4, n)
+        if n >= 1:
+            return min(12, n)
     try:
         out = subprocess.check_output(["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=3)
         n = sum(1 for ln in out.splitlines() if ln.strip().startswith("GPU "))
-        if n >= 2:
-            return min(4, n)
+        if n >= 1:
+            return min(12, n)
     except Exception:
         pass
-    return 3
+    return 1
 
 
 class Knob:
@@ -563,9 +563,9 @@ FLAGS = {
     "split": Knob(QWEN | {GLM}, note="the engine places its weights itself"),  # (GLM: routed expert columns per card)
     # (server/run.sh always passes --devices 0..n-1 of the visible cards: only another order or subset counts; GLM takes
     # the first 4 of more, unless GLM_NGPU is set)
-    # (feature_matrix_review L2: DSV4, the only engine without the flag, runs on the first 3 visible cards, or the
-    # first 4 with DSV4_NC=4, so a leading subset or a longer list is ignored too)
-    "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards (2 with DSV4_NC=2, 4 with DSV4_NC=4); choose them with CUDA_VISIBLE_DEVICES",
+    # (feature_matrix_review L2: DSV4 uses the first 1..12 visible cards via DSV4_NC=auto/1..12, so a non-prefix subset
+    # or custom ordering is ignored; select exact GPUs with CUDA_VISIBLE_DEVICES)
+    "devices": Knob(ALL - {DSV4}, note="the engine uses the first 1..12 visible cards (DSV4_NC=auto or 1..12); choose them with CUDA_VISIBLE_DEVICES",
                     when=lambda v, a: _card_ids(v) != [str(i) for i in range(dsv4_cards())]),
     "max_ctx": Knob(QWEN | {DSV4, INK, GL, HY4} | M5_ALL, when=lambda v, a: v is not None and v > 262144,
                     note="the engine serves its own maximum: GLM-5.3-Flash 262,144 (GLM_MAX_CTX sets it), gpt-oss-120B "

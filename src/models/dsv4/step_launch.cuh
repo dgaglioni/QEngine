@@ -626,7 +626,7 @@ static void xlog_dump(const Engine* E) {
     }
     xring_dump(E);   // (last: the longest part)
 }
-// DSV4_NC=4 only (create() sets dsv4_on_fatal): a failed check or CUDA call ends the process; say what it means for the user
+// DSV4_NC >= 4 (create() sets dsv4_on_fatal): a failed check or CUDA call ends the process; say what it means for the user
 static Engine* g_fatal_E = nullptr;
 static void cards_fatal() {
     static std::atomic<int> state{0};   // 0 nobody, 1 a thread is telling, 2 told
@@ -640,8 +640,8 @@ static void cards_fatal() {
     mine = true;
     const Engine* E = g_fatal_E;
     const size_t nc = E ? E->cards.size() : 4;
-    logf_("FATAL: DSV4_NC=%zu: the engine stopped (reason above); the request and the server end here. To run on three cards again, start "
-          "without DSV4_NC (or with DSV4_NC=3). tools/dsv4/cards_compare.py tests this machine with four cards.\n", nc);
+    logf_("FATAL: DSV4_NC=%zu: the engine stopped (reason above); the request and the server end here. "
+          "Retry with DSV4_NOP2P=1 (host-memory collectives) or a smaller DSV4_NC (1..%d).\n", nc, MAXCARDS);
     for (size_t k = 0; E && k < nc; k++)
         if (E->ev_probe[k] && cudaEventQuery(E->ev_probe[k]) == cudaErrorLaunchFailure)
             logf_("FATAL: card %zu stopped with an error: it waited 20 s or more for data of another card or of the CPU that never came, or a "

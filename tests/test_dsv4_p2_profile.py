@@ -74,8 +74,42 @@ def test_max_ctx_hard_clamp():
     print("PASS 3: server/core/args.py DSV4 1M default, 128GB disk default & max_ctx_hard checks verified")
 
 
+def test_dsv4_cards_1_to_12():
+    old_nc = os.environ.get("DSV4_NC")
+    old_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    try:
+        os.environ.pop("DSV4_NC", None)
+        for n in (1, 2, 3, 4, 5, 6, 7, 8, 10, 12):
+            devs = ",".join(str(i) for i in range(n))
+            assert mp.dsv4_cards(devices=devs) == n, f"dsv4_cards({devs}) != {n}"
+            ns = types.SimpleNamespace(devices=devs)
+            assert de._detect_visible_cards(ns) == n, f"_detect_visible_cards({devs}) != {n}"
+        # Clamps >12 visible devices to 12
+        devs16 = ",".join(str(i) for i in range(16))
+        assert mp.dsv4_cards(devices=devs16) == 12
+        # Explicit DSV4_NC=1..12 overrides
+        for n in (1, 5, 8, 12):
+            os.environ["DSV4_NC"] = str(n)
+            assert mp.dsv4_cards(devices="0,1,2,3") == n
+        # DSV4_NC=auto falls back to visible cards
+        os.environ["DSV4_NC"] = "auto"
+        assert mp.dsv4_cards(devices="0") == 1
+        assert mp.dsv4_cards(devices="0,1,2,3,4,5,6,7,8,9,10,11") == 12
+    finally:
+        if old_nc is None:
+            os.environ.pop("DSV4_NC", None)
+        else:
+            os.environ["DSV4_NC"] = old_nc
+        if old_cvd is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = old_cvd
+    print("PASS 4: model_profile.dsv4_cards & dsv4_engine._detect_visible_cards support NC=1..12 cleanly")
+
+
 if __name__ == "__main__":
     test_profile_and_ignored_settings()
     test_engine_args_forwarding()
     test_max_ctx_hard_clamp()
-    print("ALL DSV4 P2 SERVER PROFILE TESTS PASSED (3/3)")
+    test_dsv4_cards_1_to_12()
+    print("ALL DSV4 P2 SERVER PROFILE TESTS PASSED (4/4)")

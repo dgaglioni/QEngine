@@ -541,7 +541,12 @@ struct PeerDst {
 static_assert(sizeof(PeerDst::p) / sizeof(uint4*) >= MAXCARDS - 1 && sizeof(XDst::p) / sizeof(uint4*) >= MAXCARDS - 1 &&
               sizeof(XSrcs::m) / sizeof(XSrc) >= MAXCARDS - 1, "room for every peer");
 static void xpush_all(Card& c, const XSeg& g, int n, const PeerDst& d, unsigned tag) {
-    if (d.n <= 2) {
+    if (d.n <= 0 || g.wpr <= 0) return;
+    if (d.n == 1) {
+        xpush(c, g, n, d.p[0], nullptr, tag);
+        return;
+    }
+    if (d.n == 2) {
         xpush(c, g, n, d.p[0], d.p[1], tag);
         return;
     }
@@ -567,20 +572,32 @@ static void xpull2(Card& c, const XSeg& g1, const uint4* s1, const XSeg& g2, con
                                           tl_mr_cap ? &c.d_sctx->xseq : nullptr);
     xlog(c, "pull from the others", tag);
 }
-// one message from every other card `j` (seg(j) = where it goes, src(j) = its words); two peers: xpull2
+// one message from every other card `j` with non-empty segment (seg(j).wpr > 0); 0: no-op, 1: xpull, 2: xpull2, 3+: k_xpull_n
 template <class S, class P>
 static void xpull_all(Card& c, int nc, int self, int n, unsigned tag, S seg, P src) {
     int js[MAXCARDS], nj = 0;
-    for (int j = 0; j < nc; j++)
-        if (j != self) js[nj++] = j;
+    XSeg gs[MAXCARDS];
+    for (int j = 0; j < nc; j++) {
+        if (j == self) continue;
+        XSeg sj = seg(j);
+        if (sj.wpr <= 0) continue;   // e.g. NC > OG (=8) cards with ng == 0 do not send X2
+        js[nj] = j;
+        gs[nj] = sj;
+        nj++;
+    }
+    if (nj == 0) return;
+    if (nj == 1) {
+        xpull(c, gs[0], n, src(js[0]), tag);
+        return;
+    }
     if (nj == 2) {
-        xpull2(c, seg(js[0]), src(js[0]), seg(js[1]), src(js[1]), n, tag);
+        xpull2(c, gs[0], src(js[0]), gs[1], src(js[1]), n, tag);
         return;
     }
     XSrcs x{};
     unsigned nb = 0;
     for (int i = 0; i < nj; i++) {
-        x.m[i].g = seg(js[i]);
+        x.m[i].g = gs[i];
         x.m[i].src = src(js[i]);
         x.m[i].b0 = (int)nb;
         nb += cdiv((size_t)n * x.m[i].g.wpr, 128);
@@ -605,20 +622,26 @@ static auto attn_kern(int nk = 1 << 30, int nsplit = 1) {
 static const bool E_x2q_off = getenv("DSV4_NOX2Q") != nullptr;
 // Wave 2: native FP8 X2 as FP8-rounded BF16 (2x less P2P traffic, bit-exact to wo_b's q_fp8; DSV4_X2_BF16=0 off)
 static const bool E_x2bf_on = !getenv("DSV4_X2_BF16") || atoi(getenv("DSV4_X2_BF16")) != 0;
-// (review dec2 L2 / L3: one decision per layer for sender and receivers: every share's wo_b Q8_0 and >= 1 head group,
-// every card's int8 scratch allocated)
+// (review dec2 L2 / L3: one decision per layer for sender and receivers: every share's wo_b Q8_0 / FP8 and
+// every card's scratch allocated; cards with ng == 0 when NC > OG simply skip stage 0/1 and X2 push)
 static bool x2q_on(const Engine* E, const Layer& W, int n) {
     if (E_x2q_off || n > MAXR) return false;
-    for (int j = 0; j < (int)E->cards.size(); j++)
-        if (!W.ash[j].wo_b.sq || W.ash[j].ng <= 0 || !E->cards[j].d_di8) return false;
-    return true;
+    bool any_ng = false;
+    for (int j = 0; j < (int)E->cards.size(); j++) {
+        if (!W.ash[j].wo_b.sq || !E->cards[j].d_di8) return false;
+        any_ng |= W.ash[j].ng > 0;
+    }
+    return any_ng;
 }
 static bool x2bf_on(const Engine* E, const Layer& W, int n) {
     if (!E_x2bf_on || E_fuse_off || n > MAXR) return false;
     if (!E_f8_mma && E_f8t_off && (size_t)n * OG * OLR * 2 > F8_SMEM_MAX) return false;
-    for (int j = 0; j < (int)E->cards.size(); j++)
-        if (!W.ash[j].wo_b.s || W.ash[j].wo_b.sq || W.ash[j].wo_b.si || W.ash[j].ng <= 0) return false;
-    return true;
+    bool any_ng = false;
+    for (int j = 0; j < (int)E->cards.size(); j++) {
+        if (!W.ash[j].wo_b.s || W.ash[j].wo_b.sq || W.ash[j].wo_b.si) return false;
+        any_ng |= W.ash[j].ng > 0;
+    }
+    return any_ng;
 }
 // (k_stamp_gt and xray_stamp_rec live in self-contained xray_dsv4_gpu.cuh)
 
@@ -659,6 +682,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
     float* o2 = o + (size_t)SQ * NH * HD;
     const int h0 = A.g0 * AT_HG, nh = A.ng * AT_HG;
     if (stage == 0) {
+        if (A.ng <= 0) return;   // NC > OG (=8): cards with 0 head groups skip wq_b
         // review r15 L3 / N5: with qrb a peer's fp32 qr is stale: linq must have taken the bf16 input
         const bool qu = linq(k, A.wq_b, k.qr, QLR, n, q + (size_t)h0 * HD, NH * HD, 0, qrb_on() ? k.qrb : nullptr);
         DCHECK(!qrb_on() || qu, "wq_b: linq did not take the bf16 qr (n %d)", n);
@@ -666,6 +690,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         return;
     }
     if (stage == 1) {
+        if (A.ng <= 0) return;   // NC > OG (=8): cards with 0 head groups skip attention, wo_a, and X2 push
         const bool rf = !E_rf_off;   // R10: both ropes inside the attention kernels
         if (!rf) rope(st, q + (size_t)h0 * HD, NH * HD, n, nh, HD, kind, s, 1, 0, tl_mr_cap ? &k.d_sctx->s : nullptr);
         const int nk = std::min(WIN, s + n) + nsel;
@@ -703,7 +728,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         }
         if (x2bf_on(E, W, n)) {   // Wave 4E: fused q_fp8 + FP8-rounded BF16 X2 LL12 push (-160 launches/pass, bit-exact!)
             const int kc = A.ng * OLR;
-            if (kc % 96 == 0) {
+            if (kc % 96 == 0 && dst.n > 0) {
                 XDst xd{};
                 for (int i = 0; i < dst.n; i++) xd.p[i] = dst.p[i];
                 xd.n = dst.n;
@@ -726,9 +751,10 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
     }
     const bool x2q = x2q_on(E, W, n);
     const bool x2b = !x2q && x2bf_on(E, W, n);
-    // theirs into mine (R10: all peers in one launch); [dsv4-dec2-x2q]: int8; Wave 2: FP8-rounded BF16
+    // theirs into mine (R10: all peers with ng > 0 in one launch); [dsv4-dec2-x2q]: int8; Wave 2: FP8-rounded BF16
     xpull_all(k, NC, ki, n, tag + 1, [&](int j) {
         const Layer::AShare& B = W.ash[j];
+        if (B.ng <= 0) return XSeg{};
         if (x2q)
             return xseg({{k.d_di8 + (size_t)B.g0 * OLR, OG * OLR / 4, B.ng * OLR / 4, 0, -1},
                          {k.d_di8s + (size_t)B.g0 * OLR / 32, OG * OLR / 32, B.ng * OLR / 32, 0, -1}});
@@ -754,19 +780,21 @@ static bool E_astage_off = getenv("DSV4_NOASTAGE") != nullptr;   // R9: old orde
 // Wave 2.2b: overlap owner's wq_b on prio_hi side stream c.sxc beside wkv + kv_tail + X1 push on non-kv/non-idx layers
 // (eliminates ~20 us/layer owner X2 lag across 32 layers = ~0.64 ms/pass; 100% bit-identical; DSV4_OWNER_WQB_OVL=0 off).
 static const bool E_own_wqb_ovl = seedtier::env_switch(getenv("DSV4_OWNER_WQB_OVL"), true);
-// [dsv4-200-chainA] X1a: the owner's bf16 qr to the peers (tag + 5), then each peer's stage 0 (pull, wq_b share)
+// [dsv4-200-chainA] X1a: the owner's bf16 qr to the peers with ng > 0 (tag + 5), then each peer's stage 0 (pull, wq_b share)
 static void x1a_push(Engine* E, Card& c, const Layer& W, int l, int s, int n, int kind) {
     const unsigned tag = asplit_tag(E, l) + 5u;
     const int oi = W.card, NC = (int)E->cards.size();
+    if (NC <= 1) return;
     PeerDst dst;
     for (int j = 0; j < NC; j++)
-        if (j != oi) dst.add(E->cards[j].rx1a);
+        if (j != oi && W.ash[j].ng > 0) dst.add(E->cards[j].rx1a);
+    if (dst.n == 0) return;
     // review dsv4_200 H1: the GGUF mode runs with qrb off (fp32 qr): send qr in X1's format
     void* q1 = qrb_on() ? (void*)c.qrb : (void*)c.qr;
     const int qw1 = qrb_on() ? QLR / 2 : QLR;
     xpush_all(c, xseg({{q1, qw1, qw1, 0, -1}}), n, dst, tag);
     for (int j = 0; j < NC; j++) {
-        if (j == oi) continue;
+        if (j == oi || W.ash[j].ng <= 0) continue;
         Card& k = E->cards[j];
         DCK(cudaSetDevice(k.dev));
         xpull(k, xseg({{qrb_on() ? (void*)k.qrb : (void*)k.qr, qw1, qw1, 0, -1}}), n, k.rx1a, tag);
@@ -777,6 +805,7 @@ static void x1a_push(Engine* E, Card& c, const Layer& W, int l, int s, int n, in
 static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind, bool own_wqb_ovl = false) {
     const unsigned tag = asplit_tag(E, l);   // X1..X3 = + 0..2; R9 X4 / X5 = + 3 / + 4; [dsv4-200-chainA] X1a + 5
     const int oi = W.card, NC = (int)E->cards.size();
+    if (NC <= 1) return;
     const bool x1a = x1a_on(E, W, n);   // (the same decision as attention()'s: the peers' stage 0 is already queued)
     // X1 from the owner: qr [n][1280] fp32, window rows [n][512] bf16 (= 256 u32), selection [n][512] when used
     // ([dsv4-200-chainA] X1a: without qr)
@@ -1426,7 +1455,8 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
         k_kv_tail<<<n, 256, 0, st>>>(nullptr, QLR, W.kv_norm, kind, s, kvb, 0, y, W.q_norm, c.qr,
                                      qb ? c.qrb : nullptr, s, kvm, p_pos_a);   // n = 0: every block is a q-norm block (row = block)
         x1a_push(E, c, W, l, s, n, kind);
-        if (E_own_wqb_ovl && (!tl_cap || tl_mr_cap) && c.sxc && c.ev_ox && c.ev_oxe && !is_kv_src(l) && !is_idx_src(l)) {
+        if (E_own_wqb_ovl && (!tl_cap || tl_mr_cap) && c.sxc && c.ev_ox && c.ev_oxe && !is_kv_src(l) && !is_idx_src(l) &&
+            W.ash[W.card].ng > 0) {
             const Layer::AShare& A = W.ash[W.card];
             const int h0 = A.g0 * AT_HG;
             float* q = (float*)c.phase;
@@ -1501,6 +1531,7 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
                 const F8* sl[3] = {&A.wq_b, &A.wo_a, &A.wo_b};
                 const int r0[3] = {A.g0 * AT_HG * HD, A.g0 * OLR, A.n0};
                 for (int i = 0; i < 3; i++) {
+                    if (sl[i]->N <= 0) continue;   // NC > OG (=8): cards with ng == 0 hold no wq_b/wo_a rows
                     const int K = f[i]->K;
                     DCK(cudaMemcpyPeerAsync(c.stg_w[i] + (size_t)r0[i] * K, c.dev, sl[i]->w, E->cards[j].dev,
                                             (size_t)sl[i]->N * K, st));
@@ -1516,9 +1547,12 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
         }
         if (c.ev_stg) DCK(cudaEventRecord(c.ev_stg, st));   // [dsv4-pf3-pfx]
         if (pf) pf_rec(E, W.card, 0, st, l, PK_STG);
+        int j_ng = 0;
+        for (int j = 0; j < (int)E->cards.size(); j++)
+            if (W.ash[j].ng > 0) { j_ng = j; break; }
+        const F8* sh[3] = {&W.ash[j_ng].wq_b, &W.ash[j_ng].wo_a, &W.ash[0].wo_b};   // (Q8_0 or FP8: as the shares)
         for (int i = 0; i < 3; i++) {
             f[i]->w = c.stg_w[i];
-            const F8* sh[3] = {&W.ash[0].wq_b, &W.ash[0].wo_a, &W.ash[0].wo_b};   // (Q8_0 or FP8: as the shares)
             if (sh[i]->sq) f[i]->sq = (const __half*)c.stg_s[i];
             else f[i]->s = c.stg_s[i];
         }

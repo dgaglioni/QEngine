@@ -159,7 +159,7 @@ static void l2_bench_gpu_kernels(const qe_pt::HwProfile& hw, const std::vector<i
     };
 
     const size_t XB = expert_bytes(XF_FP4); // 18.80 MB
-    const int V_sl = std::min((V + NC - 1) / NC, 65536);
+    const int V_sl = std::max(8192, std::min((((V + NC - 1) / NC + 31) / 32) * 32, 65536));
 
     uint8_t* d_exp = nullptr;      // 2 experts
     bf16* d_deq = nullptr;         // INTER * D bf16

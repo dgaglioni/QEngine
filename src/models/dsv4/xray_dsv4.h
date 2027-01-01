@@ -29,6 +29,8 @@
 #define DSV4_XRAY_UNLIKELY(x) (!!(x))
 #endif
 
+#include "engine_plan.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -264,7 +266,7 @@ struct DsparkOpt {
 struct XrayState {
     static constexpr int STAMP_MAX_STEPS = 256;
     static constexpr int STAMP_SLOTS = 4;  // 0=pre_x2, 1=post_x2(barrier), 2=pre_x5, 3=post_x5
-    static constexpr int STAMP_MAX_CARDS = 8;
+    static constexpr int STAMP_MAX_CARDS = MAXCARDS;
     static constexpr int BEH_LAYER_FLOATS = 4;  // [rms, abs_max, mean, nan_inf_cnt]
     static constexpr int BEH_LOGIT_FLOATS = 6;  // [top1_prob, margin, entropy_bits, top1_logit, logit_rms, nan_inf_cnt]
 

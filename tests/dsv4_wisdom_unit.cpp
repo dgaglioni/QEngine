@@ -56,7 +56,7 @@ static qe_pt::HwProfile make_rig(int ngpu, const std::string& gname, int sm_maj,
 }
 
 int main() {
-    printf("=== dsv4_wisdom_unit (0%% GPU, 9 simulated rig archetypes) ===\n");
+    printf("=== dsv4_wisdom_unit (0%% GPU, 13 simulated rig archetypes across NC=1..12) ===\n");
 
     // Archetype 1: 4x RTX 3090 24GB P2P + 32C EPYC ESXi VM (our reference rig!)
     {
@@ -198,6 +198,75 @@ int main() {
         printf("[PASS 9] Pre-AVX2 Scalar CPU fallback verified (cpu_pf_max_rows=0)!\n");
     }
 
-    printf("ALL 9/9 RIG ARCHETYPES IN dsv4_wisdom_unit PASSED!\n");
+    // Archetype 10: Single-GPU NC=1 96 GB VRAM (RTX PRO 6000 / H100 / B200 / Colab)
+    {
+        auto hw = make_rig(1, "RTX PRO 6000", 12, 0, 188, 98304, 1750.0, 480.0, false,
+                           {48.0}, 32, 0, 1, 128, 180.0, "avx2,fma,f16c,avx512f", 262144, true, 30.0, 8, 128);
+        dsv4::WisdomKey k; k.hw_fp_sha256 = hw.fp_sha256; k.nc = 1; k.p2p_active = false; k.max_ctx = 1048576; k.zero_swap_possible = false;
+        dsv4::WisdomBench b;
+        auto p = dsv4::derive_dsv4_wisdom_plan(hw, k, b, false, 98304, 16384);
+        assert(!p.xring_host);
+        assert(!p.hsred_push);
+        assert(!p.use_sharded_head);
+        assert(p.small_prefill == 64);
+        assert(p.cpu_minn == 128);
+        assert(p.max_mrg >= 48);
+        assert(p.chunk == 16384);
+        dsv4::ModelWisdom w; w.key = k; w.key_sha256 = k.sha256(); w.bench = b; w.plan = p; w.valid = true;
+        dsv4::ModelWisdom w2;
+        assert(dsv4::parse_dsv4_wisdom(dsv4::serialize_dsv4_wisdom(w), w2));
+        assert(w2.key.nc == 1 && !w2.plan.use_sharded_head && !w2.plan.xring_host);
+        printf("[PASS 10] Single-GPU NC=1 96GB (RTX PRO 6000 / Colab) verified (xring_host=0, sharded_head=0, small_pf=64, max_mrg=%d)!\n", p.max_mrg);
+    }
+
+    // Archetype 11: Single-GPU NC=1 24 GB VRAM (1x RTX 3090 + CPU offload)
+    {
+        auto hw = make_rig(1, "RTX 3090", 8, 6, 82, 24576, 800.0, 120.0, false,
+                           {16.0}, 32, 0, 1, 160, 91.0, "avx2,fma,f16c", 348449, true, 45.0, 8, 128);
+        dsv4::WisdomKey k; k.hw_fp_sha256 = hw.fp_sha256; k.nc = 1; k.p2p_active = false; k.max_ctx = 1048576; k.zero_swap_possible = true;
+        dsv4::WisdomBench b;
+        auto p = dsv4::derive_dsv4_wisdom_plan(hw, k, b, false);
+        assert(!p.xring_host && !p.hsred_push && !p.use_sharded_head);
+        assert(p.small_prefill == 96 && p.cpu_minn == 128);
+        printf("[PASS 11] Single-GPU NC=1 24GB (1x RTX 3090 + CPU offload) verified (small_pf=96, cpu_minn=128)!\n");
+    }
+
+    // Archetype 12: 12-GPU Server (NC=12) with Linux 8-peer-per-GPU P2P rollback (p2p_active=false -> hostx)
+    {
+        std::vector<double> h2d12(12, 14.0);
+        auto hw = make_rig(12, "RTX 3090", 8, 6, 82, 24576, 800.0, 120.0, false,
+                           h2d12, 64, 0, 2, 256, 260.0, "avx2,fma,f16c", 524288, true, 35.0, 8, 128);
+        dsv4::WisdomKey k; k.hw_fp_sha256 = hw.fp_sha256; k.nc = 12; k.p2p_active = false; k.max_ctx = 1048576; k.zero_swap_possible = true;
+        dsv4::WisdomBench b;
+        auto p = dsv4::derive_dsv4_wisdom_plan(hw, k, b, false);
+        assert(p.xring_host == true);
+        assert(p.hsred_push == false);
+        assert(p.use_sharded_head == true);
+        assert(p.small_prefill == 128 && p.pfas_min == 1024 && p.pfwob_min == 4096);
+        assert(p.cpu_threads == 48);
+        dsv4::ModelWisdom w; w.key = k; w.key_sha256 = k.sha256(); w.bench = b; w.plan = p; w.valid = true;
+        dsv4::ModelWisdom w2;
+        assert(dsv4::parse_dsv4_wisdom(dsv4::serialize_dsv4_wisdom(w), w2));
+        assert(w2.key.nc == 12 && w2.plan.xring_host && !w2.plan.hsred_push);
+        auto k8 = k; k8.nc = 8; k8.p2p_active = true;
+        assert(dsv4::diff_wisdom_keys(k, k8).size() == 2);
+        printf("[PASS 12] 12-GPU Server (NC=12, 8-peer P2P rollback -> hostx) verified (xring_host=1, hsred_push=0, threads=48)!\n");
+    }
+
+    // Archetype 13: Odd-count 5-GPU and 7-GPU P2P Servers (NC=5, NC=7)
+    {
+        for (int nc : {5, 7}) {
+            std::vector<double> h2d(nc, 18.0);
+            auto hw = make_rig(nc, "RTX 4090", 8, 9, 128, 24576, 940.0, 300.0, true,
+                               h2d, 48, 0, 1, 192, 180.0, "avx2,fma,f16c,avx512f", 524288, true, 30.0, 8, 128);
+            dsv4::WisdomKey k; k.hw_fp_sha256 = hw.fp_sha256; k.nc = nc; k.p2p_active = true;
+            dsv4::WisdomBench b;
+            auto p = dsv4::derive_dsv4_wisdom_plan(hw, k, b, false);
+            assert(!p.xring_host && p.hsred_push && p.use_sharded_head && p.head_mma_min_r == 4);
+        }
+        printf("[PASS 13] Odd-count 5-GPU & 7-GPU P2P Servers verified!\n");
+    }
+
+    printf("ALL 13/13 RIG ARCHETYPES IN dsv4_wisdom_unit PASSED!\n");
     return 0;
 }

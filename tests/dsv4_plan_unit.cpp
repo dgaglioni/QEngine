@@ -1,6 +1,7 @@
 // DSV4 split plan (src/models/dsv4/engine_plan.h): 3 cards give exactly the numbers the engine had before the planner
-// (shares, head rows, and the layer cut of the old two-loop search on random cards), 2 and 4 cards the even split,
-// 5-8 cards complete and near-even shares; DSV4_NC is read strictly (2, 3 and 4). CPU only (ctest).
+// (shares, head rows, and the layer cut of the old two-loop search on random cards), 1 card runs locally, 2 and 4
+// cards the even split, 5-12 cards complete and near-even shares (including NC > OG=8 where spare cards have ng=0);
+// DSV4_NC accepts auto/unset or 1..12. CPU only (ctest).
 #include "models/dsv4/engine_plan.h"
 #include "models/dsv4/tier_seed.h"
 
@@ -26,6 +27,12 @@ static int fails = 0;
 constexpr int OG = 8, D = 5120, V = 129280, NL = 40, DS_T0 = 37;
 
 static void shares() {
+    CHECK(MAXCARDS == 12, "MAXCARDS expected 12, got %d", MAXCARDS);
+    const AttnShares s1 = attn_shares(1, OG, D);
+    CHECK(s1.ng[0] == OG && s1.g0[0] == 0 && s1.nn[0] == D && s1.n0[0] == 0, "1 card: %d@%d %d@%d", s1.ng[0], s1.g0[0], s1.nn[0], s1.n0[0]);
+    CHECK(att_max_rows(1, D) == D && att_max_groups(1, OG) == OG, "1 card max");
+    CHECK(share_correction(1, NL, NL) == 0.0 && std::isfinite(share_correction(1, NL, NL)), "1 card share_correction");
+
     const AttnShares s3 = attn_shares(3, OG, D);
     const int ng[3] = {2, 3, 3}, g0[3] = {0, 2, 5}, nn[3] = {1696, 1728, 1696}, n0[3] = {0, 1696, 3424};
     for (int i = 0; i < 3; i++)
@@ -37,18 +44,28 @@ static void shares() {
     const AttnShares s2 = attn_shares(2, OG, D);
     for (int i = 0; i < 2; i++)
         CHECK(s2.ng[i] == 4 && s2.g0[i] == 4 * i && s2.nn[i] == 2560 && s2.n0[i] == 2560 * i, "2 cards position %d", i);
-    for (int nc = 2; nc <= MAXCARDS; nc++) {
+
+    for (int nc = 1; nc <= MAXCARDS; nc++) {
         const AttnShares s = attn_shares(nc, OG, D);
-        int g = 0, n = 0;
+        int g = 0, n = 0, n_zero_g = 0;
         for (int i = 0; i < nc; i++) {
             CHECK(s.g0[i] == g && s.n0[i] == n, "%d cards: position %d does not follow the one before", nc, i);
-            CHECK(s.ng[i] >= 1 && s.ng[i] <= att_max_groups(nc, OG) && std::abs(s.ng[i] * nc - OG) < nc, "%d cards: %d groups", nc, s.ng[i]);
-            CHECK(s.nn[i] % WOB_UNIT == 0 && s.nn[i] <= att_max_rows(nc, D) && std::abs(s.nn[i] * nc - D) <= nc * WOB_UNIT, "%d cards: %d rows", nc, s.nn[i]);
+            if (nc <= OG)
+                CHECK(s.ng[i] >= 1 && s.ng[i] <= att_max_groups(nc, OG) && std::abs(s.ng[i] * nc - OG) < nc, "%d cards: %d groups", nc, s.ng[i]);
+            else {
+                const int exp_ng = (i >= nc - OG) ? 1 : 0;
+                CHECK(s.ng[i] == exp_ng && s.ng[i] <= att_max_groups(nc, OG), "%d cards pos %d: ng=%d exp=%d", nc, i, s.ng[i], exp_ng);
+                if (s.ng[i] == 0) n_zero_g++;
+            }
+            CHECK(s.nn[i] > 0 && s.nn[i] % WOB_UNIT == 0 && s.nn[i] <= att_max_rows(nc, D) && std::abs(s.nn[i] * nc - D) <= nc * WOB_UNIT,
+                  "%d cards: %d rows", nc, s.nn[i]);
             CHECK(s.ng[0] <= s.ng[i], "%d cards: the owner has the larger share", nc);
             g += s.ng[i];
             n += s.nn[i];
         }
         CHECK(g == OG && n == D, "%d cards: %d groups, %d rows", nc, g, n);
+        if (nc > OG) CHECK(n_zero_g == nc - OG, "%d cards: expected %d zero-group cards, got %d", nc, nc - OG, n_zero_g);
+        CHECK(std::isfinite(share_correction(nc, std::max(1, NL / nc), NL)), "%d cards: share_correction finite", nc);
         for (int o = 0; o < nc; o++) {
             int ord[MAXCARDS];
             share_order(nc, o, ord);
@@ -58,7 +75,7 @@ static void shares() {
         CHECK(head_row(nc, 0, V) == 0 && head_row(nc, nc, V) == V, "head ends");
         for (int k = 0; k < nc; k++) {
             const int r = head_row(nc, k + 1, V) - head_row(nc, k, V);
-            CHECK(head_row(nc, k, V) % 8 == 0 && std::abs(r * nc - V) < 16 * nc, "%d cards: head slice %d has %d rows", nc, k, r);
+            CHECK(r > 0 && head_row(nc, k, V) % 8 == 0 && std::abs(r * nc - V) < 16 * nc, "%d cards: head slice %d has %d rows", nc, k, r);
         }
     }
     const int hr[4] = {0, 43088, 86184, 129280};   // V * k / 3 / 8 * 8
@@ -105,13 +122,14 @@ static void cuts() {
         const double n = layer_cut(3, NL, ds ? DS_T0 : NL - 1, [&](int k, int x, int y) { return spare(E, 3, k, x, y); }, cut);
         CHECK(n == o && cut[0] == 0 && cut[1] == a && cut[2] == b && cut[3] == NL, "case %d: %d %d, was %d %d", t, cut[1], cut[2], a, b);
     }
-    // this box's shape (dev numbers): the third card also holds the drafter and the head's logits
-    for (int nc = 4; nc <= 6; nc++)
+    // Validate NC = 1, 2, 3, 4, 5, 6, 7, 8, 10, 12 (including 1x 96GB and 12x 24GB servers)
+    const int test_ncs[] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12};
+    for (int nc : test_ncs)
         for (int t = 0; t < 4; t++) {
             Est E;
             for (int l = 0; l < NL; l++) E.pre[l + 1] = E.pre[l] + 250e6;
-            for (double& c : E.cap) c = 21e9;
-            E.cap[nc - 1] = 15e9;
+            for (double& c : E.cap) c = (nc == 1 ? 92e9 : 21e9);
+            if (nc > 1) E.cap[nc - 1] = 15e9;
             E.per_layer = t & 1;
             const bool ds = t & 2;
             std::vector<int> cut;
@@ -133,27 +151,37 @@ static void cuts() {
                 }
         }
     std::vector<int> cut;   // nothing fits: the fallback start, as before
-    CHECK(layer_cut(3, NL, NL - 1, [](int, int, int) { return -1e31; }, cut) == -1e30 && cut == std::vector<int>({0, 1, 2, NL}), "fallback");
+    CHECK(layer_cut(1, NL, NL - 1, [](int, int, int) { return -1e31; }, cut) == -1e30 && cut == std::vector<int>({0, NL}), "fallback nc=1");
+    CHECK(layer_cut(3, NL, NL - 1, [](int, int, int) { return -1e31; }, cut) == -1e30 && cut == std::vector<int>({0, 1, 2, NL}), "fallback nc=3");
+    CHECK(layer_cut(12, NL, NL - 1, [](int, int, int) { return -1e31; }, cut) == -1e30 &&
+          cut == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, NL}), "fallback nc=12");
 }
 
 static void count() {
     std::string e;
-    CHECK(card_count(nullptr, 4, e) == 4 && card_count("", 8, e) == 4 && card_count(nullptr, 3, e) == 3 &&
-          card_count(nullptr, 2, e) == 2 && card_count("auto", 4, e) == 4 && e.empty(),
-          "unset/auto = clamp(visible, 2, 4)");
+    CHECK(card_count(nullptr, 1, e) == 1 && card_count(nullptr, 2, e) == 2 && card_count(nullptr, 3, e) == 3 &&
+          card_count(nullptr, 4, e) == 4 && card_count("", 8, e) == 8 && card_count("auto", 12, e) == 12 &&
+          card_count("auto", 16, e) == 12 && e.empty(),
+          "unset/auto = clamp(visible, 1, 12)");
     e.clear();
-    CHECK(card_count(nullptr, 1, e) == 0 && e.find("found 1") != std::string::npos, "unset with 1 GPU refused");
+    CHECK(card_count(nullptr, 0, e) == 0 && e.find("found 0") != std::string::npos, "unset with 0 GPUs refused");
     e.clear();
-    CHECK(card_count("2", 4, e) == 2 && card_count("3", 4, e) == 3 && card_count("4", 4, e) == 4 && card_count("4", 6, e) == 4 && e.empty(),
-          "2, 3 and 4");
-    for (const char* v : {"5", "8", "0", "-4", "4x", "four", "3.5"}) {
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 10, 12}) {
+        std::string sv = std::to_string(n);
         e.clear();
-        CHECK(card_count(v, 8, e) == 0 && e.find(v) != std::string::npos, "DSV4_NC=%s", v);
+        CHECK(card_count(sv.c_str(), 12, e) == n && e.empty(), "DSV4_NC=%d accepted with 12 visible", n);
+        e.clear();
+        CHECK(card_count(sv.c_str(), n, e) == n && e.empty(), "DSV4_NC=%d accepted with %d visible", n, n);
+        if (n > 1) {
+            e.clear();
+            CHECK(card_count(sv.c_str(), n - 1, e) == 0 && e.find("found " + std::to_string(n - 1)) != std::string::npos,
+                  "DSV4_NC=%d refused with %d visible", n, n - 1);
+        }
     }
-    e.clear();
-    CHECK(card_count("4", 3, e) == 0 && e.find("found 3") != std::string::npos, "%s", e.c_str());
-    e.clear();
-    CHECK(card_count("2", 1, e) == 0 && e.find("found 1") != std::string::npos, "%s", e.c_str());
+    for (const char* v : {"0", "13", "16", "-1", "-4", "4x", "four", "3.5"}) {
+        e.clear();
+        CHECK(card_count(v, 16, e) == 0 && e.find(v) != std::string::npos, "DSV4_NC=%s refused", v);
+    }
 }
 
 static void dual_ema_and_seedtier_fp4() {

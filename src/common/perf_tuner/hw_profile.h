@@ -412,6 +412,7 @@ struct HwProfileOptions {
     bool force_recalibrate = false;
     bool disable_cache = false;
     bool cpu_only = false;
+    bool disable_p2p = false;
     bool quiet = false;
 };
 

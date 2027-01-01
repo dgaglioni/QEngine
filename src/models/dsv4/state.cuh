@@ -157,6 +157,8 @@ constexpr int x2w_of(int nc) {   // rx2 slot, LL12 words per row: the wider of t
 static_assert(x3w_of(3) == 576 && x2w_of(3) == 1024, "NC=3 LL12 sizing must not change");
 static_assert(x3w_of(2) == 854 && x2w_of(2) == 1366, "NC=2 LL12 sizing (the fix)");
 static_assert(x3w_of(4) == 427 && x2w_of(4) == 683, "NC=4 LL12 sizing (shrinks, safe)");
+static_assert(x3w_of(1) == 1707 && x2w_of(1) == 2731, "NC=1 LL12 sizing");
+static_assert(x3w_of(12) == 150 && x2w_of(12) == 342, "NC=12 LL12 sizing");
 constexpr int X1AW = (QLR + 2) / 3;        // [dsv4-200-chainA] X1a: qr per row as X1 sends it (bf16 QLR / 2 or fp32 QLR u32)
 
 struct SrcCache {
@@ -393,7 +395,7 @@ struct Card {
     uint32_t* d_gq8t = nullptr;   // [d14-200-i2a-wire]: k_moe_gq8 tables (gq7_tables_host), DSV4_GQ8=1 only
     uint8_t* d_gq8scr = nullptr;  // [d14-200-i2a-wire] review M3: one expert, GGUF order, for the xswap victim's D2H
     cudaStream_t gq8s = nullptr;  // review L1: the card's repack stream (lowest priority), with persistent events
-    cudaEvent_t gq8_ea[8] = {}, gq8_eb[8] = {};   // per other device: ea recorded here for it, eb recorded here after a pack
+    cudaEvent_t gq8_ea[MAXCARDS] = {}, gq8_eb[MAXCARDS] = {};   // per other device: ea recorded here for it, eb recorded here after a pack
     // [d14-200-seedtier]: fork of a compute stream to cpd for a W13 copy (re-recorded per copy), cpd's end for the join
     cudaEvent_t ev_stf = nullptr, ev_stt = nullptr;
     cudaEvent_t ev_stp = nullptr, ev_stq = nullptr;   // copy done on cpd -> the slot card's gq8s; gq8s's end for the join

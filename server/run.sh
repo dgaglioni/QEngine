@@ -3,7 +3,7 @@
 # usage: server/run.sh <port> [extra args for server/app.py]
 #
 # GPU selection (default: every GPU present (nvidia-smi -L; 0,1,2 without nvidia-smi); Inkling-2-Mini: one card;
-# DeepSeek-V4.1-Flash: 3 cards, or 2 / 4 with DSV4_NC=2 / DSV4_NC=4):
+# DeepSeek-V4.1-Flash: 1..12 cards, auto-detected or explicit DSV4_NC=1..12):
 #   QE_DEVICES=0,2 server/run.sh 8080     # physical GPU ids; sets CUDA_VISIBLE_DEVICES=0,2, --devices 0,1
 #   CUDA_VISIBLE_DEVICES=0,2 server/run.sh 8080   # same, all visible GPUs are used
 #   server/run.sh 8080 --devices 0,1      # explicit --devices (indices within CUDA_VISIBLE_DEVICES) is passed through
@@ -60,9 +60,8 @@ if [ "$_uniq" -gt "$_avail" ] || [ "${_max:-0}" -ge "$_avail" ]; then
   echo "QEngine: ${_uniq} devices requested (--devices $_devices) but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)" >&2
   exit 1
 fi
-# DeepSeek-V4.1-Flash (a GGUF split set, general.architecture deepseek41) runs on the first 3 visible cards, with
-# DSV4_NC=2 on the first 2 or DSV4_NC=4 on the first 4 (both opt-in): with fewer, stop here instead of failing in the
-# engine's load
+# DeepSeek-V4.1-Flash (native checkpoint or GGUF split set) supports any 1..12 visible GPUs (auto-detect or explicit
+# DSV4_NC=1..12): stop here early if DSV4_NC is invalid or exceeds visible GPUs.
 _gg=""
 if [ -n "${_model:-}" ] && [ -d "$_model" ]; then
   for f in "$_model"/*-00001-of-*.gguf "$_model"/*.gguf; do [ -f "$f" ] && { _gg=$f; break; }; done
@@ -74,26 +73,18 @@ if [ -n "${_model:-}" ] && [ -f "$_model/config.json" ] && grep -qsE '"model_typ
   _ds4=1
 fi
 if [ "$_ds4_ckpt" = 1 ] || { [ -n "$_gg" ] && LC_ALL=C grep -qa deepseek41 < <(head -c 65536 "$_gg"); }; then
+  _ds4=1
   _def_nc="$_avail"
-  [ "$_def_nc" -gt 4 ] && _def_nc=4
-  [ "${#_req[@]}" -ge 2 ] && [ "${#_req[@]}" -le 4 ] && _def_nc="${#_req[@]}"
+  [ "$_def_nc" -gt 12 ] && _def_nc=12
+  [ "${#_req[@]}" -ge 1 ] && [ "${#_req[@]}" -le 12 ] && _def_nc="${#_req[@]}"
   _nc="${DSV4_NC:-$_def_nc}"
   [ "$_nc" = "auto" ] && _nc="$_def_nc"
-  [ "$_nc" = 4 ] && _ds4=1
   case "$_nc" in
-    2|3|4) ;;
-    *) echo "QEngine: DSV4_NC=$_nc: DeepSeek-V4.1-Flash runs on 2, 3, or 4 cards" >&2; exit 1 ;;
+    1|2|3|4|5|6|7|8|9|10|11|12) ;;
+    *) echo "QEngine: DSV4_NC=$_nc: DeepSeek-V4.1-Flash runs on 1..12 cards (or unset / auto)" >&2; exit 1 ;;
   esac
-  if [ "$_nc" = 2 ] && [ "$_avail" -lt 2 ]; then
-    echo "QEngine: DSV4_NC=2 needs 2 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)." >&2
-    exit 1
-  fi
-  if [ "$_nc" = 4 ] && [ "$_avail" -lt 4 ]; then
-    echo "QEngine: DSV4_NC=4 needs 4 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Unset DSV4_NC for fewer cards" >&2
-    exit 1
-  fi
-  if [ "$_nc" = 3 ] && [ "$_avail" -lt 3 ]; then
-    echo "QEngine: DeepSeek-V4.1-Flash needs 3 GPUs (24 GB each) for DSV4_NC=3, but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Set DSV4_NC=2 or select three cards with QE_DEVICES" >&2
+  if [ "$_avail" -lt "$_nc" ]; then
+    echo "QEngine: DSV4_NC=$_nc needs $_nc GPU(s), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Unset DSV4_NC to auto-detect." >&2
     exit 1
   fi
 fi

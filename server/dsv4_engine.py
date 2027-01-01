@@ -349,17 +349,17 @@ def _detect_visible_cards(a):
     dev_arg = getattr(a, "devices", "") or ""
     if dev_arg.strip():
         n = len([x for x in dev_arg.split(",") if x.strip()])
-        if n in (2, 3, 4):
+        if 1 <= n <= 12:
             return n
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if cvd:
         n = len([x for x in cvd.split(",") if x.strip()])
-        if n in (2, 3, 4):
+        if 1 <= n <= 12:
             return n
     try:
         import torch
         n = torch.cuda.device_count()
-        if n in (2, 3, 4):
+        if 1 <= n <= 12:
             return n
     except Exception:
         pass
@@ -371,9 +371,9 @@ def engine_args(a):
     is_gguf = _is_dsv4_gguf(a.model)
     if not is_gguf and not os.environ.get("DSV4_NC", "").strip():
         nc = _detect_visible_cards(a)
-        if nc in (2, 3, 4):
+        if nc is not None and 1 <= nc <= 12:
             os.environ["DSV4_NC"] = str(nc)
-        # If None (e.g., runtime image without torch), leave DSV4_NC unset so C++ cudaGetDeviceCount auto-detects 2..4 GPUs!
+        # If None (e.g., runtime image without torch), leave DSV4_NC unset so C++ cudaGetDeviceCount auto-detects 1..12 GPUs!
     flag = "--gguf" if is_gguf else "--ckpt"
     args = f"{flag} {a.model} --ctx {a.max_ctx} --dspark {0 if a.no_dspark else 1}"
     if getattr(a, "ctx_static", 0):   # [dsv4-rel8-ctxdef] the default context with the static reservation (equal to the lazy one since 11-19)

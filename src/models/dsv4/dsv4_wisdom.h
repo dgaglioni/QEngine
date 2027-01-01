@@ -301,31 +301,38 @@ inline WisdomPlan derive_dsv4_wisdom_plan(const qe_pt::HwProfile& hw, const Wisd
         p.cpu_pf_bw_gbs = std::clamp(dram_peak * scale, 20.0, 350.0);
     }
     // Disable CPU prefill assist on pre-AVX2 scalar or tiny-CPU rigs; scale max rows with CPU/PCIe ratio
+    const bool multi_nop2p = (key.nc >= 2 && !key.p2p_active);
     if (!has_avx2 || hw.fp.cpu_physical < 6) {
         p.cpu_pf_max_rows = 0;
         p.cpu_minn = 1 << 20;
     } else {
         const double cpu_vs_gpu_io = p.cpu_pf_bw_gbs / std::max(8.0, est_link_gbs * (double)std::max(1, key.nc));
         p.cpu_pf_max_rows = (cpu_vs_gpu_io >= 1.8) ? 10 : (cpu_vs_gpu_io >= 0.7 ? 8 : 4);
-        p.cpu_minn = key.ckpt_native ? (key.p2p_active ? 128 : 96) : 512;
+        p.cpu_minn = key.ckpt_native ? (multi_nop2p ? 96 : 128) : 512;
     }
-    // Small interactive prefill cutoff: larger when PCIe is slow (bigger borrow+PCIe cliff) or non-P2P, smaller when huge VRAM/fast PCIe
+    // Small interactive prefill cutoff: larger when PCIe is slow (bigger borrow+PCIe cliff) or multi-GPU non-P2P, smaller when huge VRAM/fast PCIe
     if (vram_min_mib >= 48000 && est_link_gbs >= 24.0) p.small_prefill = 64;
-    else if (!key.p2p_active || est_link_gbs < 14.0)    p.small_prefill = 128;
+    else if (multi_nop2p || est_link_gbs < 14.0)        p.small_prefill = 128;
     else                                                p.small_prefill = 96;
 
     p.pfx_min = (est_link_gbs >= 28.0) ? 24 : 32;
     p.pfx_nmax = (vram_min_mib < 20000) ? 4096 : 6144;
     p.pfx_max = (vram_min_mib >= 40000) ? 96 : 64;
-    p.pfas_min = key.p2p_active ? 512 : 1024;
-    p.pfwob_min = key.p2p_active ? 2048 : 4096;
-    p.xqh_push_min = key.p2p_active ? 4096 : 2048;
+    p.pfas_min = multi_nop2p ? 1024 : 512;
+    p.pfwob_min = multi_nop2p ? 4096 : 2048;
+    p.xqh_push_min = multi_nop2p ? 2048 : 4096;
     p.idxsr_mint = (min_sm >= 120) ? 4096 : 3072;
     // Scale 2D prefill indexer key-split target CTAs directly with SM count (4.5x sm_count -> ~384 on 82-SM 3090, ~768 on 170-SM 5090)
     p.idx_ksplit_target_ctas = std::clamp((int)std::llround((double)min_sm * 4.68), 192, 1024);
 
-    // ---- 3. Multi-GPU Collectives & Link Balance (Dramatically P2P-Aware!) ----
-    if (!key.p2p_active) {
+    // ---- 3. Multi-GPU Collectives & Link Balance (Dramatically P2P-Aware; zero-overhead local no-ops on NC == 1!) ----
+    if (key.nc <= 1) {
+        p.xring_host = false;
+        p.hsred_push = false;
+        p.hsred_nch = 6;
+        p.hsum_tail = 0.0;
+        p.hsum_tmaxn = 2048;
+    } else if (!key.p2p_active) {
         p.xring_host = true;
         p.hsred_push = false;
         p.hsred_nch = 8;
@@ -381,8 +388,9 @@ inline WisdomPlan derive_dsv4_wisdom_plan(const qe_pt::HwProfile& hw, const Wisd
     p.head_mma_min_r = std::clamp(best_min_r, 2, 7);
     p.use_fast_topk = (b.gpu_topk_fast_us > 0.1 && b.gpu_topk_legacy_us > 0.1)
                           ? (b.gpu_topk_fast_us <= b.gpu_topk_legacy_us * 1.02) : true;
-    p.use_sharded_head = (b.gpu_head_sharded_us > 0.1 && b.gpu_head_gather_us > 0.1)
-                             ? (b.gpu_head_sharded_us <= b.gpu_head_gather_us * 1.02) : true;
+    p.use_sharded_head = (key.nc >= 2) &&
+                         ((b.gpu_head_sharded_us > 0.1 && b.gpu_head_gather_us > 0.1)
+                              ? (b.gpu_head_sharded_us <= b.gpu_head_gather_us * 1.02) : true);
     p.use_f8_mma = (b.gpu_f8_mma_speedup > 0.1) ? (b.gpu_f8_mma_speedup >= 1.00) : true;
 
     if (b.gpu_hc_r6_sp4_us > 0.1 && b.gpu_hc_r6_sp2_us > 0.1 && b.gpu_hc_r4_us > 0.1) {

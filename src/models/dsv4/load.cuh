@@ -2,9 +2,9 @@
 // Holds: create() head (options, pack meta, peer setup); its body continues in load_cards.cuh, load_layers.cuh, load_slots.cuh, load_host.cuh.
 // A piece of engine.cu, included there inside namespace dsv4 after load_util.cuh; not a standalone header.
 // DSV4_NC (engine_plan.h card_count): the CUDA device of every rank, checked before anything is loaded; unset/auto
-// selects clamp(visible, 2, 4) automatically across dsv4_run, libqdsv4, and server. Throws with reason on failure.
+// selects clamp(visible, 1, MAXCARDS) automatically across dsv4_run, libqdsv4, and server. Throws with reason on failure.
 static std::vector<int> pick_cards(const Options& o) {
-    const char* v = getenv("DSV4_NC");   // cards: auto (2..4 visible), or explicit 2 / 3 / 4
+    const char* v = getenv("DSV4_NC");   // cards: auto (1..MAXCARDS visible), or explicit 1..12
     int nvis = 0;
     if (cudaGetDeviceCount(&nvis) != cudaSuccess) nvis = 0;
     cudaGetLastError();
@@ -32,11 +32,11 @@ static std::vector<int> pick_cards(const Options& o) {
         std::fill(g_xg_ranks, g_xg_ranks + MAXCARDS, 0);
         if (getenv("DSV4_NOASTAGE")) throw CardsRefused("DSV4_TEST_DEVS does not work with DSV4_NOASTAGE");
         for (int d : dev) {
-            if (d >= MAXCARDS) throw CardsRefused("DSV4_TEST_DEVS: device numbers below 8 only");
+            if (d >= MAXCARDS) throw CardsRefused("DSV4_TEST_DEVS: device numbers below " + std::to_string(MAXCARDS) + " only");
             g_xgate |= ++g_xg_ranks[d] > 1;
         }
     }
-    if (nc == 3) return dev;
+    if (nc == 1 || nc == 3) return dev;
     const std::string w = "DSV4_NC=" + std::to_string(nc);
     if (!o.asplit) throw CardsRefused(w + " needs the attention split (no --asplit 0)");
     return dev;
@@ -48,9 +48,10 @@ static std::vector<int> pick_cards(const Options& o) {
 // sums do). With `host` the same stores go to pinned host memory, from where every other card pulls them (k_xpull_n). Then
 // every card copies from each other one. The bytes are compared on the host. "" = fine, else the reason. A step that does not finish within 20 s is a reason too.
 static std::string xcheck_cards(const std::vector<int>& dev, bool peer, bool host) {
+    const int nc = (int)dev.size();
+    if (nc <= 1) return "";
     constexpr int W = 1 << 14, WT = 3 * W;          // words per pair, payload u32
     const size_t wb = (size_t)W * 16, cb = (size_t)4 << 20;
-    const int nc = (int)dev.size();
     const std::string hint = peer ? ". Peer access between the cards does not work reliably on this machine (check IOMMU / ACS and the "
                                     "driver); DSV4_NOP2P=1 exchanges through host memory instead"
                                   : ". The exchange between the cards through host memory does not work reliably on this machine";
@@ -568,7 +569,7 @@ Engine* create(const Options& opt) {
         }
         p2p_fail = true;
     };
-    bool all_can_peer = !nop2p;
+    bool all_can_peer = !nop2p && NC >= 2;
     for (int k = 0; k < NC; k++)
         for (int j = 0; j < NC; j++)
             if (E->cards[j].dev != E->cards[k].dev && !can_peer(k, j)) all_can_peer = false;
@@ -593,8 +594,8 @@ Engine* create(const Options& opt) {
     } else if (!nop2p && NC >= 2) {
         logf_("auto P2P probe: partial or unavailable peer mesh across %d cards -> using host-memory collectives\n", NC);
     }
-    const char* xr = getenv("DSV4_XRING");   // 4 cards with peer access: the decode rings in card (vram, default) or host memory
-    if (xr && *xr && NC <= 3) logf_("warning: DSV4_XRING ignored (it acts with DSV4_NC=4)\n");
+    const char* xr = getenv("DSV4_XRING");   // 4+ cards with peer access: the decode rings in card (vram, default) or host memory
+    if (xr && *xr && NC <= 3) logf_("warning: DSV4_XRING ignored (it acts with DSV4_NC >= 4)\n");
     if (NC == 3 && (getenv("DSV4_TEST_XCHECK") || (all_can_peer && !p2p_fail))) {   // Wave 6b: verify 3-card P2P integrity + auto-rollback to hostx on corruption
         bool peer = all_can_peer && !p2p_fail;
         const bool test_host = getenv("DSV4_TEST_XCHECK") != nullptr || !peer;
@@ -650,6 +651,7 @@ Engine* create(const Options& opt) {
             hopt.storage_probe_dir = o.cache_dir.empty() ? hopt.cache_dir : o.cache_dir;
             hopt.gpu_ids = devs;
             hopt.force_recalibrate = pt_recal_hw;
+            hopt.disable_p2p = !peer;
             E->hw_profile = qe_pt::load_or_probe_hw_profile_cuda(hopt);
             E->wisdom = load_or_tune_dsv4_wisdom(E, E->hw_profile, devs, peer, hopt.cache_dir, pt_recal_mw, false);
             apply_dsv4_wisdom(E, E->hw_profile, E->wisdom);
@@ -665,8 +667,8 @@ Engine* create(const Options& opt) {
             }
         }
         if (E->xring_host) logf_("decode exchange rings in pinned host memory (DSV4_XRING=%s)\n", auto_xring ? "auto" : "host");
-    } else if (NC >= 2) {
-        const bool peer2 = all_can_peer && !p2p_fail;
+    } else if (NC >= 1) {
+        const bool peer2 = (NC >= 2) && all_can_peer && !p2p_fail;
         const bool pt_off = o.perf_tuner_off || (getenv("QE_PERF_TUNER") && atoi(getenv("QE_PERF_TUNER")) == 0);
         const bool pt_recal_hw = o.recalibrate_hw || (getenv("QE_RECALIBRATE") && atoi(getenv("QE_RECALIBRATE")) != 0) ||
                                  (getenv("QE_RECALIBRATE_HW") && atoi(getenv("QE_RECALIBRATE_HW")) != 0);
@@ -678,6 +680,7 @@ Engine* create(const Options& opt) {
             hopt.storage_probe_dir = o.cache_dir.empty() ? hopt.cache_dir : o.cache_dir;
             hopt.gpu_ids = devs;
             hopt.force_recalibrate = pt_recal_hw;
+            hopt.disable_p2p = !peer2;
             E->hw_profile = qe_pt::load_or_probe_hw_profile_cuda(hopt);
             E->wisdom = load_or_tune_dsv4_wisdom(E, E->hw_profile, devs, peer2, hopt.cache_dir, pt_recal_mw, false);
             apply_dsv4_wisdom(E, E->hw_profile, E->wisdom);
@@ -685,10 +688,14 @@ Engine* create(const Options& opt) {
             probe_pcie_and_xring(E, devs, peer2, false);
         }
     }
-    if (o.asplit) {   // R8: the attention split needs direct stores between every pair of cards
+    if (NC == 1) {
+        E->asplit = false;
+        E->hostx = false;
+        logf_("single GPU (DSV4_NC=1): attention, MoE, and output head run locally (zero cross-GPU collectives)\n");
+    } else if (o.asplit) {   // R8: the attention split needs direct stores between every pair of cards (or hostx)
         E->asplit = all_can_peer && !p2p_fail;
         // (GGUF pool or native lossless --ckpt mode: splits exchange through LL12 receive words and staged copies)
-        E->hostx = !E->asplit && NC >= 3 && (!o.gguf_dir.empty() || E->ckpt_native) && !getenv("DSV4_NOHOSTX");
+        E->hostx = !E->asplit && NC >= 2 && (!o.gguf_dir.empty() || E->ckpt_native) && !getenv("DSV4_NOHOSTX");
         if (E->hostx) E->asplit = true;
         if (E->hostx && !getenv("DSV4_NOLLGATE")) {   // [dsv4-rel-pollbo]: one poller per block on host words
             const int one = 1;
@@ -701,21 +708,21 @@ Engine* create(const Options& opt) {
             if (!E->asplit) throw CardsRefused("DSV4_NC=" + std::to_string(NC) + " without peer access needs the exchange through host memory (DSV4_NOHOSTX turns it off)");
             logf_(E->hostx ? "%d cards (DSV4_NC), no P2P between every pair of cards: attention split over the cards through host memory\n"
                            : "%d cards (DSV4_NC): attention split over the cards (P2P)\n", NC);
-            if (!E->hostx) logf_("%d cards: 3-helper prefill partial sums use parallel disjoint-thirds hsred combine\n", NC);
+            if (!E->hostx) logf_("%d cards: %d-helper prefill partial sums use parallel disjoint hsred combine\n", NC, NC - 1);
         } else
         logf_(all_can_peer && !p2p_fail ? "attention split over the %d cards (P2P)\n"
               : E->hostx ? "no P2P between every pair of cards: attention split over the %d cards through host memory\n"
                          : "warning: no P2P between every pair of cards: attention split off\n", NC);
     }
     E->xring_shared = NC > 3 && x_in_host(E);
-    // R9 expert split: needs the P2P stores of the attention split; the cb3 tiers (dynamic cb3 pool, static band) stay
+    // R9 expert split: needs the P2P/hostx stores of the attention split; the cb3 tiers (dynamic cb3 pool, static band) stay
     // on the owner card, so it is off with them
-    E->xsplit = o.xsplit && E->asplit && !o.band_cb3 && (E->dyn_fp4 || !o.dyn);
-    if (o.xsplit && !E->xsplit) logf_("expert split off (needs P2P, FP4 dynamic tier or --dyn 0, no --band-cb3)\n");
+    E->xsplit = (NC >= 2) && o.xsplit && E->asplit && !o.band_cb3 && (E->dyn_fp4 || !o.dyn);
+    if (NC >= 2 && o.xsplit && !E->xsplit) logf_("expert split off (needs P2P/hostx, FP4 dynamic tier or --dyn 0, no --band-cb3)\n");
     if (E->xsplit) logf_("hot experts of every layer split over the %d cards%s\n", NC, E->hostx ? " (host memory)" : " (P2P)");
     // R16: the non-FP4 pool (M23 / GGUF packs: every expert has a host copy) spread over the cards, each card running its
     // own pool experts of every layer on a copy of x / ids / w (the R9 X4 / X5 exchanges); results added in routing order
-    E->psplit = !E->xsplit && E->asplit && o.dyn && !E->dyn_fp4 && E->pfmt != XF_CB3 && !o.band_cb3 && !getenv("DSV4_NOPSPLIT");
+    E->psplit = (NC >= 2) && !E->xsplit && E->asplit && o.dyn && !E->dyn_fp4 && E->pfmt != XF_CB3 && !o.band_cb3 && !getenv("DSV4_NOPSPLIT");
     if (E->psplit) logf_("pool experts of every layer split over the %d cards%s\n", NC, E->hostx ? " (host memory)" : " (P2P)");
     E->borrow = o.borrow && E->xsplit && E->dyn_fp4;
     // R19 [dsv4-r19-pool]: the split M23 / GGUF pool lends its tail to long prefills (every expert has a host copy)
@@ -734,16 +741,16 @@ Engine* create(const Options& opt) {
               E_pfxb_n, g_pfxa_bytes / 1e9, E_pfxb_min);
     } else if (E->borrow && E->ckpt_native && E_pfxb_n > 0 && pfx_can) {
         // Wave 5: unlock [dsv4-pf12-pfxb] host-expert prefetch arena for native FP4 long prefills (n >= 6145)!
-        // 24 FP4 slots/card (451 MB) x 4 cards = 96 cold experts (1.80 GB/layer) overlapped over PCIe during attention.
+        // 24 FP4 slots/card (451 MB) x NC cards cold experts overlapped over PCIe during attention.
         const int nslots = std::min(E_pfxb_n, 24);
         g_pfxa_bytes = (size_t)nslots * expert_bytes(XF_FP4);
         logf_("prefill prefetch arena planned (native FP4): %d slots (%.2f GB per card) in the borrowed tail for chunks of >= %d rows\n",
               nslots, g_pfxa_bytes / 1e9, E_pfxb_min);
     }
     // Head split works both with P2P and through host memory (Q8_0 or BF16 staged copies)
-    E->hsplit = o.hsplit && E->asplit;
-    if (o.borrow && !E->borrow && !E->gborrow) logf_("workspace borrowing off (needs the expert split and the FP4 dynamic tier)\n");   // r9 L5
-    if (o.hsplit && !E->hsplit) logf_("output head split off (needs P2P between every pair)\n");
+    E->hsplit = (NC >= 2) && o.hsplit && E->asplit;
+    if (NC >= 2 && o.borrow && !E->borrow && !E->gborrow) logf_("workspace borrowing off (needs the expert split and the FP4 dynamic tier)\n");   // r9 L5
+    if (NC >= 2 && o.hsplit && !E->hsplit) logf_("output head split off (needs P2P or hostx between every pair)\n");
     ldtl("peer setup");   // R24 [dsv4-r24-load] load timeline
     g_mtag = 1;
     if (const char* f = getenv("DSV4_IMAGES"); f && *f) {   // [dsv4-images] step_vision.cuh

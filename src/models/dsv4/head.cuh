@@ -239,21 +239,22 @@ static void head_rows(Engine* E, int row0, int n, int* argmax_out, const int* tg
     Card& c = E->cards.back();
     DCK(cudaSetDevice(c.dev));
     const int NC = (int)E->cards.size();
-    const bool can_shard = allow_shard && E->hsplit && NC >= 2 && NC <= 8 && shard_topk_enabled() && !nll &&
-                           !E->xray.beh_on && !E_hprof && argmax_out && c.d_hpairs;
+    const bool can_shard_greedy = allow_shard && E->hsplit && NC >= 2 && NC <= MAXCARDS && shard_topk_enabled() && !nll &&
+                                  !E->xray.beh_on && !E_hprof && argmax_out && c.d_hpairs;
+    const bool can_shard_samp = can_shard_greedy && NC <= 8;   // shared common/kernels/sample.cu row_probs uses int head[8]
     for (int i0 = 0; i0 < n; i0 += MAXR) {
         int m = std::min(MAXR, n - i0);
         float* xx = c.f32tmp2;
         k_hc_pre_rms<<<m, 1024, 0, c.st>>>(c.h + (size_t)(row0 + i0) * HC * D,
                                            c.pre + (size_t)(row0 + i0) * HC, E->fnorm, m, xx);
-        if (can_shard && E->samp_on && E->samp) {
+        if (can_shard_samp && E->samp_on && E->samp) {
             head_gemv_sharded(E, xx, m, true, samp_pairs_ptr(E->samp));
             samp_rows_sharded(E->samp, NC, m, c.d_tok, c.st);
             DCK(cudaMemcpyAsync(argmax_out + i0, c.d_tok, m * 4, cudaMemcpyDeviceToHost, c.st));
             DCK(cudaStreamSynchronize(c.st));
             continue;
         }
-        if (can_shard && !E->samp_on) {
+        if (can_shard_greedy && !E->samp_on) {
             head_gemv_sharded(E, xx, m, false, c.d_hpairs);
             k_argmax_merge<<<m, 32, 0, c.st>>>(c.d_hpairs, NC, m, c.d_tok);
             DCK(cudaMemcpyAsync(argmax_out + i0, c.d_tok, m * 4, cudaMemcpyDeviceToHost, c.st));

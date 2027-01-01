@@ -1306,7 +1306,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
             // computed on the other cards are not checked: DSV4_PDCHK=1 moves all of them to the owner); logs rel L2 > 1e-3
             static const bool fxchk = getenv("DSV4_FXCHK") != nullptr;
             if (fxchk && m <= 512) {
-                static float* Yc[8] = {};   // (debug only: kept for the process, 512 x D floats per card)
+                static float* Yc[MAXCARDS] = {};   // (debug only: kept for the process, 512 x D floats per card)
                 if (!Yc[c.dev]) DCK(cudaMalloc(&Yc[c.dev], (size_t)512 * D * 4));
                 for (int j = 0; j < 3; j++) gg_deq_launch(mat_fmt(f, j), mv[j].q, mv[j].s, Nm[j], Km[j], c.d_gg, dsts[j], es);
                 k_gather_bf16<<<cdiv((size_t)m * D / 8, 256), 256, 0, es>>>(xq, D, rws, m, Xe);

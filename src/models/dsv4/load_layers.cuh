@@ -226,12 +226,17 @@
                 A.ng = sh.ng[i];
                 A.n0 = sh.n0[i];
                 A.nn = sh.nn[i];
-                DCHECK(A.ng > 0 && A.ng <= woa_max(NC) && A.nn > 0 && A.nn <= wob_max(NC), "attention share of card %d", k);
+                DCHECK(A.ng >= 0 && A.ng <= woa_max(NC) && A.nn > 0 && A.nn <= wob_max(NC), "attention share of card %d", k);
                 std::string a = "layers." + std::to_string(l) + ".attn.";
                 DCK(cudaSetDevice(E->cards[k].dev));
                 (void)view;
-                A.wq_b = rows(a + "wq_b", A.g0 * AT_HG * HD, A.ng * AT_HG * HD);   // each matrix stored once over the cards
-                A.wo_a = rows(a + "wo_a", A.g0 * OLR, A.ng * OLR);
+                if (A.ng > 0) {
+                    A.wq_b = rows(a + "wq_b", A.g0 * AT_HG * HD, A.ng * AT_HG * HD);   // each matrix stored once over the cards
+                    A.wo_a = rows(a + "wo_a", A.g0 * OLR, A.ng * OLR);
+                } else {
+                    A.wq_b = F8{}; A.wq_b.K = QLR;
+                    A.wo_a = F8{}; A.wo_a.K = AT_HG * HD;
+                }
                 A.wo_b = rows(a + "wo_b", A.n0, A.nn);
                 if (i == 0) A.sink = W.sink;
                 else {

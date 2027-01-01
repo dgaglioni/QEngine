@@ -162,7 +162,8 @@ inline std::string fmt_uuid(const cudaUUID_t& u) {
 }
 
 // Fast (< 50 ms) GPU + P2P + Active Power/Clock Cap Fingerprinting (read-only on caps!)
-inline void collect_gpu_fingerprint_cuda(HwFingerprint& fp, const std::vector<int>& req_devs, bool verify_p2p_data = true) {
+inline void collect_gpu_fingerprint_cuda(HwFingerprint& fp, const std::vector<int>& req_devs,
+                                         bool verify_p2p_data = true, bool disable_p2p = false) {
     int drv = 0, rt = 0, ndev = 0;
     (void)cudaDriverGetVersion(&drv);
     (void)cudaRuntimeGetVersion(&rt);
@@ -228,8 +229,9 @@ inline void collect_gpu_fingerprint_cuda(HwFingerprint& fp, const std::vector<in
     fp.p2p_matrix.assign((size_t)n * (size_t)n, '0');
     for (int i = 0; i < n; i++) fp.p2p_matrix[(size_t)i * (size_t)n + (size_t)i] = 'X';
 
-    // Check DSV4_NOP2P / QE_NOP2P override awareness
-    const bool force_nop2p = (getenv("DSV4_NOP2P") && atoi(getenv("DSV4_NOP2P")) != 0) ||
+    // Check DSV4_NOP2P / QE_NOP2P override awareness (plus caller rollback disable_p2p, e.g. 10-12 GPU 8-peer cap)
+    const bool force_nop2p = disable_p2p ||
+                             (getenv("DSV4_NOP2P") && atoi(getenv("DSV4_NOP2P")) != 0) ||
                              (getenv("QE_NOP2P") && atoi(getenv("QE_NOP2P")) != 0);
     if (!force_nop2p && n >= 2) {
         std::vector<uint32_t*> dtest(n, nullptr);
@@ -249,7 +251,7 @@ inline void collect_gpu_fingerprint_cuda(HwFingerprint& fp, const std::vector<in
                     cudaSetDevice(devs[i]);
                     cudaError_t er = cudaDeviceEnablePeerAccess(devs[j], 0);
                     bool enabled = (er == cudaSuccess || er == cudaErrorPeerAccessAlreadyEnabled);
-                    if (er == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                    if (er != cudaSuccess) cudaGetLastError();
                     if (enabled && verify_p2p_data && dtest[i] && dtest[j]) {
                         // Quick 4 KB integrity check via cudaMemcpyPeer
                         uint32_t h_exp[1024], h_got[1024];
@@ -641,7 +643,7 @@ inline HwProfile load_or_probe_hw_profile_cuda(const HwProfileOptions& opt) {
 
     HwFingerprint live_fp;
     collect_host_fingerprint(live_fp, sdir);
-    collect_gpu_fingerprint_cuda(live_fp, opt.gpu_ids, true);
+    collect_gpu_fingerprint_cuda(live_fp, opt.gpu_ids, true, opt.disable_p2p);
     const std::string live_sha = live_fp.sha256();
     const std::string exact = cdir + "/hw_profile_" + live_sha.substr(0, 16) + ".json";
 

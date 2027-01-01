@@ -45,9 +45,9 @@
         // P0-1.3 Native FP4 VMM lazy context: packed 4-bit KV uses only ~320 MB/card at 262K so static cudaMalloc is
         // virtually free at <=262K; auto-enable FP4 VMM above 262K (e.g. 512K/1M+) or explicitly via DSV4_FP4_VMM=1.
         const bool fp4_vmm_want = (o.maxctx > 262144) || (getenv("DSV4_FP4_VMM") && atoi(getenv("DSV4_FP4_VMM")) != 0);
-        const bool lz_fp4_elig = E->ckpt_native && E->dyn_fp4 && E->xsplit && fp4_vmm_want;
+        const bool lz_fp4_elig = E->ckpt_native && E->dyn_fp4 && (E->xsplit || NC == 1) && fp4_vmm_want;
         E->lz = ((E->gg && E->psplit) || lz_fp4_elig) && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok;
-        E->vg_nopeer = !allp;   // no full-mesh P2P: local-only VMM access + cudaMemcpyPeerAsync for cross-card VMM copies (+ vg_zones if !E->lz)
+        E->vg_nopeer = (NC >= 2) && !allp;   // no full-mesh P2P: local-only VMM access + cudaMemcpyPeerAsync for cross-card VMM copies (+ vg_zones if !E->lz)
         // [dsv4-rel8-ctxdef] the server's default context (no --max-ctx): 1M default on both P2P and non-P2P rigs via
         // lazy CUDA VMM; if VMM is unavailable (DSV4_NOCTXLAZY=1, non-VMM driver, or unsplit pool), falls back to
         // ctx_static and auto-caps gracefully below if tight VRAM cannot fit static K/V + 8 GiB expert headroom.
@@ -315,12 +315,12 @@
         DCK(cudaHostAlloc(&c.h_w, (size_t)MAXR * TOPK * 4, cudaHostAllocPortable));
         DCK(cudaHostAlloc(&c.h_y, (size_t)MAXR * D * 4, cudaHostAllocPortable | cudaHostAllocMapped));
         DCK(cudaHostGetDevicePointer((void**)&c.d_hy_map, c.h_y, 0));
+        c.d_cpflag = (int*)dmalloc((size_t)NL * 16 * 4);
+        DCK(cudaMemset(c.d_cpflag, 0, (size_t)NL * 16 * 4));
         if (E->asplit) {
             g_mtag = 9;
             c.rx1 = xalloc_shared(E, Engine::XB_X1, (size_t)MAXR * X1W * 16);
             c.rx1a = xalloc_shared(E, Engine::XB_X1A, (size_t)MAXR * X1AW * 16);
-            c.d_cpflag = (int*)dmalloc((size_t)NL * 16 * 4);
-            DCK(cudaMemset(c.d_cpflag, 0, (size_t)NL * 16 * 4));
             c.rx2 = xalloc_shared(E, Engine::XB_X2, (size_t)NC * MAXR * x2w_of(NC) * 16);
             c.rx3 = (uint4*)xalloc(E, (size_t)NC * MAXR * x3w_of(NC) * 16);
             xzero(E, c.rx1, (size_t)MAXR * X1W * 16);

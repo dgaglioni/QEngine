@@ -102,6 +102,7 @@ int main(int argc, char** argv) try {
     std::string ids_file, cold_file = "default";
     std::string model = "models/Qwen3.8-Flash-Next-QE-INT4", ids_s, logits_path, devs_s, w_s;
     int gen = 16, ctx = 262144, kdraft = 0;
+    QfnPerfTunerCli pt_cli;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto nxt = [&]() { return std::string(argv[++i]); };
@@ -180,6 +181,16 @@ int main(int argc, char** argv) try {
         else if (a == "--idx-lend-sub") set_cli_idx_lend_sub(std::stoi(nxt()));
         else if (a == "--cpu-m1-first") set_cli_cpu_m1_first(std::stoi(nxt()));
         else if (a == "--cpu-btouch") set_cli_cpu_btouch(std::stoi(nxt()));
+        else if (a == "--ar-p2p-fast") set_cli_ar_p2p_fast(std::stoi(nxt()));
+        else if (a == "--df-opt") set_cli_df_opt(std::stoi(nxt()));
+        else if (a == "--dual-ema") set_cli_dual_ema(std::stoi(nxt()));
+        else if (a == "--defer-ver") set_cli_defer_ver(std::stoi(nxt()));
+        else if (a == "--ik-int8") set_cli_ik_int8(std::stoi(nxt()));
+        else if (a == "--recalibrate") pt_cli.recalibrate = true;
+        else if (a == "--recalibrate-hw") pt_cli.recalibrate_hw = true;
+        else if (a == "--recalibrate-model") pt_cli.recalibrate_model = true;
+        else if (a == "--no-perf-tuner") pt_cli.perf_tuner = 0;
+        else if (a == "--perf-cache-dir") pt_cli.cache_dir = nxt();
     }
     std::vector<int> devs, prompt;
     if (devs_s.empty()) {  // default: every visible GPU (CUDA_VISIBLE_DEVICES), at most 3
@@ -498,8 +509,13 @@ int main(int argc, char** argv) try {
             set_host_link_gbps(g);
             fprintf(stderr, "[flash] host -> card link: %.1f GB/s (slowest card%s)\n", g, env_int("FLASH_TEST_LINK_HOST", 0) ? ", emulated" : "");
         }
+        std::vector<double> l1_pcie_bw;
+        flash::run_perf_tuner_init(devs, model, checkpoint.format, ctx,
+                                   p2p, kv_ram_mode(), ngram_pin_on(), ik_int8_on(),
+                                   &l1_pcie_bw, &pt_cli);
         if (w_s.empty() && ng >= 2 && pcie_bal_on()) {
-            const auto bw_conc = probe_host_links_concurrent(devs);
+            const auto bw_conc = (l1_pcie_bw.size() == devs.size()) ? l1_pcie_bw : probe_host_links_concurrent(devs);
+            if (l1_pcie_bw.size() == devs.size()) set_pcie_bw_conc(bw_conc);
             wts = pcie_balanced_weights(devs, bw_conc, ctx, checkpoint.format);
         }
         plans = make_plan(ng, wts);
@@ -566,7 +582,7 @@ int main(int argc, char** argv) try {
         const std::vector<Worker*>& workers;
         const std::vector<Worker*>& stages;
         ~WorkerLifetime() {
-            for (auto* worker : workers) if (worker) { worker->ngram_stop(); worker->cpu_lane_stop(); worker->fast_ar_stop(); }
+            for (auto* worker : workers) if (worker) { worker->ngram_stop(); worker->cpu_lane_stop(); worker->fast_ar_stop(); worker->p2p_ar_stop(); }
             for (auto* stage : stages) if (stage) { stage->ngram_stop(); }
         }
     } worker_lifetime{W, pps.S};
@@ -660,7 +676,9 @@ int main(int argc, char** argv) try {
         for (const auto& error : errors) if (error) std::rethrow_exception(error);
         Worker::dfl_agree(W.data(), ng);  // [q35-dflash-build] / [q35-dfl-rev H1] (as qe_create)
         Worker::fast_ar_init(W.data(), ng);
+        Worker::p2p_ar_init(W.data(), ng);
         Worker::cpu_lane_init(W.data(), ng);
+        Worker::set_xray_peers(W.data(), ng);
     }
     for (size_t r = 0; r < holds.size(); r++)
         if (holds[r]) { CUDA_CHECK(cudaSetDevice(devs[r])); CUDA_CHECK(cudaFree(holds[r])); }

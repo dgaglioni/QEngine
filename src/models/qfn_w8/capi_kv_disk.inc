@@ -413,6 +413,7 @@
         // 4-bit files never match (the FP8 string is unchanged)
         if (kv4_mode()) fp << "|kvfmt kv4.1 h2654435761 g32 l16h c1-.9-.8-.7 nlo";
         else if (W[0]->kv_int8()) fp << "|kvfmt kv8i.1";
+        if (W[0]->ik_int8()) fp << "|ik8.1";
         char y[48];
         snprintf(y, sizeof y, "|yarn %.17g", yarn_factor());
         fp << y;

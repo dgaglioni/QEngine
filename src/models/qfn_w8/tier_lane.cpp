@@ -380,34 +380,129 @@ static inline float hsum_ps_avx2(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
-// Zero-shuffle 100% sequential 64B cache-line sweep AVX2 INT8 x INT16 vpmaddwd kernel (Hy4-Flash layout trick):
-// 12 YMM registers live (a0..a7 + x0..x3) -> zero register spills, 100% sequential 512B chunk reads!
+// Zero-shuffle 100% sequential 64B cache-line sweep AVX2 INT8 x INT16 vpmaddwd kernel (Hy4-style zero-spill
+// T-outer loop + 100% vectorized 8-accumulator reduction + register-resident nr==1 fast path + 2-tier T0/T1 prefetch).
 __attribute__((target("avx2,fma,f16c")))
 static void tile16_i16_avx2_rows(const uint8_t* __restrict__ q_tile, const uint16_t* __restrict__ s_tile, int K,
                                  const int16_t* const* __restrict__ xq, const float* const* __restrict__ xsc, int nr,
-                                 float out_lo[][8], float out_hi[][8]) {
+                                 float out_lo[][8], float out_hi[][8], bool prefetch_next_tile = false) {
+#define QFN_DO_T_ALL8(t_off, xv_expr) do { \
+    const uint8_t* pt = p + (t_off); \
+    const __m256i xv = (xv_expr); \
+    a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pt + 0))), xv)); \
+    a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pt + 64))), xv)); \
+    a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pt + 128))), xv)); \
+    a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pt + 192))), xv)); \
+    a4 = _mm256_add_epi32(a4, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pt + 256))), xv)); \
+    a5 = _mm256_add_epi32(a5, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pt + 320))), xv)); \
+    a6 = _mm256_add_epi32(a6, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pt + 384))), xv)); \
+    a7 = _mm256_add_epi32(a7, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pt + 448))), xv)); \
+    asm volatile("" : "+x"(a0), "+x"(a1), "+x"(a2), "+x"(a3), "+x"(a4), "+x"(a5), "+x"(a6), "+x"(a7)); \
+} while (0)
+
+// QFN3.8 accumulator lanes are [lo0, hi0, lo1, hi1 | lo2, hi2, lo3, hi3]; fold 256->128->64 to [lo_tot, hi_tot],
+// pack 8 accumulators into 2 YMM float vectors, then deinterleave into flo=[lo0..7], fhi=[hi0..7] with 0 scalar extracts.
+#define QFN_REDUCE8_I32_TO_F32(flo, fhi) \
+    const __m128i r0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1)); \
+    const __m128i r1 = _mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1)); \
+    const __m128i r2 = _mm_add_epi32(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1)); \
+    const __m128i r3 = _mm_add_epi32(_mm256_castsi256_si128(a3), _mm256_extracti128_si256(a3, 1)); \
+    const __m128i r4 = _mm_add_epi32(_mm256_castsi256_si128(a4), _mm256_extracti128_si256(a4, 1)); \
+    const __m128i r5 = _mm_add_epi32(_mm256_castsi256_si128(a5), _mm256_extracti128_si256(a5, 1)); \
+    const __m128i r6 = _mm_add_epi32(_mm256_castsi256_si128(a6), _mm256_extracti128_si256(a6, 1)); \
+    const __m128i r7 = _mm_add_epi32(_mm256_castsi256_si128(a7), _mm256_extracti128_si256(a7, 1)); \
+    const __m128i s0 = _mm_add_epi32(r0, _mm_srli_si128(r0, 8)); \
+    const __m128i s1 = _mm_add_epi32(r1, _mm_srli_si128(r1, 8)); \
+    const __m128i s2 = _mm_add_epi32(r2, _mm_srli_si128(r2, 8)); \
+    const __m128i s3 = _mm_add_epi32(r3, _mm_srli_si128(r3, 8)); \
+    const __m128i s4 = _mm_add_epi32(r4, _mm_srli_si128(r4, 8)); \
+    const __m128i s5 = _mm_add_epi32(r5, _mm_srli_si128(r5, 8)); \
+    const __m128i s6 = _mm_add_epi32(r6, _mm_srli_si128(r6, 8)); \
+    const __m128i s7 = _mm_add_epi32(r7, _mm_srli_si128(r7, 8)); \
+    const __m128i p01 = _mm_unpacklo_epi64(s0, s1); \
+    const __m128i p23 = _mm_unpacklo_epi64(s2, s3); \
+    const __m128i p45 = _mm_unpacklo_epi64(s4, s5); \
+    const __m128i p67 = _mm_unpacklo_epi64(s6, s7); \
+    const __m256 f0145 = _mm256_cvtepi32_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(p01), p45, 1)); \
+    const __m256 f2367 = _mm256_cvtepi32_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(p23), p67, 1)); \
+    const __m256 flo = _mm256_shuffle_ps(f0145, f2367, 0x88); \
+    const __m256 fhi = _mm256_shuffle_ps(f0145, f2367, 0xDD)
+
     const int ng = K >> 7;
-    for (int u = 0; u < nr; u++) {
-        for (int g = 0; g < 8; g++) {
-            out_lo[u][g] = 0.0f;
-            out_hi[u][g] = 0.0f;
+    if (nr == 1) {
+        const int16_t* const xq0 = xq[0];
+        const float* const xsc0 = xsc[0];
+        __m256 v_out_lo = _mm256_setzero_ps();
+        __m256 v_out_hi = _mm256_setzero_ps();
+        for (int gi = 0; gi < ng; gi++) {
+            const uint8_t* blk = q_tile + (size_t)gi * 2048;
+            if (gi + 1 < ng || prefetch_next_tile) {
+                const char* nxt = reinterpret_cast<const char*>(blk + 2048);
+                _mm_prefetch(nxt + 0, _MM_HINT_T0);
+                _mm_prefetch(nxt + 512, _MM_HINT_T0);
+                _mm_prefetch(nxt + 1024, _MM_HINT_T0);
+                _mm_prefetch(nxt + 1536, _MM_HINT_T0);
+            }
+            if (gi + 2 < ng) {
+                const char* nxt2 = reinterpret_cast<const char*>(blk + 4096);
+                _mm_prefetch(nxt2 + 0, _MM_HINT_T1);
+                _mm_prefetch(nxt2 + 512, _MM_HINT_T1);
+                _mm_prefetch(nxt2 + 1024, _MM_HINT_T1);
+                _mm_prefetch(nxt2 + 1536, _MM_HINT_T1);
+            }
+            __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+            __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+            __m256i a4 = _mm256_setzero_si256(), a5 = _mm256_setzero_si256();
+            __m256i a6 = _mm256_setzero_si256(), a7 = _mm256_setzero_si256();
+            const int16_t* xg = xq0 + (size_t)gi * 256;
+            for (int c = 0; c < 4; c++) {
+                const uint8_t* p = blk + (size_t)c * 512;
+                const int16_t* xp = xg + (size_t)c * 64;
+                QFN_DO_T_ALL8(0,  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 0)));
+                QFN_DO_T_ALL8(16, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 16)));
+                QFN_DO_T_ALL8(32, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 32)));
+                QFN_DO_T_ALL8(48, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 48)));
+            }
+            QFN_REDUCE8_I32_TO_F32(flo, fhi);
+            const uint16_t* sp = s_tile + (size_t)gi * 16;
+            const __m256 v_xs = _mm256_set1_ps(xsc0[gi]);
+            const __m256 v_slo = _mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0))), 16));
+            const __m256 v_shi = _mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 8))), 16));
+            v_out_lo = _mm256_fmadd_ps(flo, _mm256_mul_ps(v_xs, v_slo), v_out_lo);
+            v_out_hi = _mm256_fmadd_ps(fhi, _mm256_mul_ps(v_xs, v_shi), v_out_hi);
         }
+        _mm256_storeu_ps(out_lo[0], v_out_lo);
+        _mm256_storeu_ps(out_hi[0], v_out_hi);
+        return;
+    }
+
+    for (int u = 0; u < nr; u++) {
+        _mm256_storeu_ps(out_lo[u], _mm256_setzero_ps());
+        _mm256_storeu_ps(out_hi[u], _mm256_setzero_ps());
     }
     for (int gi = 0; gi < ng; gi++) {
         const uint8_t* blk = q_tile + (size_t)gi * 2048;
-        if (gi + 1 < ng) {
+        if (gi + 1 < ng || prefetch_next_tile) {
             const char* nxt = reinterpret_cast<const char*>(blk + 2048);
             _mm_prefetch(nxt + 0, _MM_HINT_T0);
             _mm_prefetch(nxt + 512, _MM_HINT_T0);
             _mm_prefetch(nxt + 1024, _MM_HINT_T0);
             _mm_prefetch(nxt + 1536, _MM_HINT_T0);
         }
-        const uint16_t* sp = s_tile + gi * 16;
-        float slo[8], shi[8];
-        for (int g = 0; g < 8; g++) {
-            slo[g] = bf16_to_f32(sp[g]);
-            shi[g] = bf16_to_f32(sp[g + 8]);
+        if (gi + 2 < ng) {
+            const char* nxt2 = reinterpret_cast<const char*>(blk + 4096);
+            _mm_prefetch(nxt2 + 0, _MM_HINT_T1);
+            _mm_prefetch(nxt2 + 512, _MM_HINT_T1);
+            _mm_prefetch(nxt2 + 1024, _MM_HINT_T1);
+            _mm_prefetch(nxt2 + 1536, _MM_HINT_T1);
         }
+        const uint16_t* sp = s_tile + (size_t)gi * 16;
+        const __m256 v_slo = _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0))), 16));
+        const __m256 v_shi = _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 8))), 16));
         for (int u = 0; u < nr; u++) {
             __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
             __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
@@ -417,38 +512,19 @@ static void tile16_i16_avx2_rows(const uint8_t* __restrict__ q_tile, const uint1
             for (int c = 0; c < 4; c++) {
                 const uint8_t* p = blk + (size_t)c * 512;
                 const int16_t* xp = xg + (size_t)c * 64;
-                const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 0));
-                const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 16));
-                const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 32));
-                const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 48));
-#define QFN_DO_G_I16(acc, off) do { \
-    const uint8_t* gp = p + (off); \
-    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + 0))), x0)); \
-    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + 16))), x1)); \
-    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + 32))), x2)); \
-    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + 48))), x3)); \
-} while (0)
-                QFN_DO_G_I16(a0, 0);
-                QFN_DO_G_I16(a1, 64);
-                QFN_DO_G_I16(a2, 128);
-                QFN_DO_G_I16(a3, 192);
-                QFN_DO_G_I16(a4, 256);
-                QFN_DO_G_I16(a5, 320);
-                QFN_DO_G_I16(a6, 384);
-                QFN_DO_G_I16(a7, 448);
-#undef QFN_DO_G_I16
+                QFN_DO_T_ALL8(0,  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 0)));
+                QFN_DO_T_ALL8(16, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 16)));
+                QFN_DO_T_ALL8(32, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 32)));
+                QFN_DO_T_ALL8(48, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 48)));
             }
-            const float xs = xsc[u][gi];
-            const __m256i accs[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
-            for (int g = 0; g < 8; g++) {
-                // Lanes: [lo0, hi0, lo1, hi1 | lo2, hi2, lo3, hi3] -> sum hi+lo halves, then add upper 64b -> [lo_tot, hi_tot]
-                __m128i s = _mm_add_epi32(_mm256_castsi256_si128(accs[g]), _mm256_extracti128_si256(accs[g], 1));
-                s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
-                out_lo[u][g] += (float)_mm_cvtsi128_si32(s) * (xs * slo[g]);
-                out_hi[u][g] += (float)_mm_extract_epi32(s, 1) * (xs * shi[g]);
-            }
+            QFN_REDUCE8_I32_TO_F32(flo, fhi);
+            const __m256 v_xs = _mm256_set1_ps(xsc[u][gi]);
+            _mm256_storeu_ps(out_lo[u], _mm256_fmadd_ps(flo, _mm256_mul_ps(v_xs, v_slo), _mm256_loadu_ps(out_lo[u])));
+            _mm256_storeu_ps(out_hi[u], _mm256_fmadd_ps(fhi, _mm256_mul_ps(v_xs, v_shi), _mm256_loadu_ps(out_hi[u])));
         }
     }
+#undef QFN_REDUCE8_I32_TO_F32
+#undef QFN_DO_T_ALL8
 }
 
 // Exact FP32 FMA AVX2 path (FLASH_CPU_FP32=1)
@@ -518,7 +594,7 @@ static void eval_gu_tile_i16_avx2(const uint8_t* base, int rt,
         xsp[u] = x_sc[row];
     }
     float glo[kCpuLaneMaxRows][8], uhi[kCpuLaneMaxRows][8];
-    tile16_i16_avx2_rows(q_tile, s_tile, kCpuLaneH, xqp, xsp, job.nr, glo, uhi);
+    tile16_i16_avx2_rows(q_tile, s_tile, kCpuLaneH, xqp, xsp, job.nr, glo, uhi, (rt + 1 < kGuTiles));
     for (int u = 0; u < job.nr; u++) {
         const float w = job.w[u];
         float* dst = act_out + (size_t)u * kCpuLaneGrp + rt * 8;
@@ -574,8 +650,15 @@ static void eval_dn_tiles_i16_avx2(const uint8_t* base, int rt0, int rt1,
             _mm_prefetch(nxt + 1024, _MM_HINT_T0);
             _mm_prefetch(nxt + 1536, _MM_HINT_T0);
         }
+        if (rt + 2 < rt1) {
+            const char* nxt2 = reinterpret_cast<const char*>(dq + (size_t)(rt + 2) * kDnChunks * 512);
+            _mm_prefetch(nxt2 + 0, _MM_HINT_T1);
+            _mm_prefetch(nxt2 + 512, _MM_HINT_T1);
+            _mm_prefetch(nxt2 + 1024, _MM_HINT_T1);
+            _mm_prefetch(nxt2 + 1536, _MM_HINT_T1);
+        }
         float olo[kCpuLaneMaxRows][8], ohi[kCpuLaneMaxRows][8];
-        tile16_i16_avx2_rows(q_tile, s_tile, kCpuLaneGrp, aqp, asp, job.nr, olo, ohi);
+        tile16_i16_avx2_rows(q_tile, s_tile, kCpuLaneGrp, aqp, asp, job.nr, olo, ohi, false);
         const int col0 = rt * 16;
         for (int u = 0; u < job.nr; u++) {
             float* yr = yp[u] + col0;
@@ -964,6 +1047,7 @@ QfnCpuLane::QfnCpuLane(QfnCpuMailbox* mb_host, QfnCpuMailbox* mb_dev, FreeFn fre
     act_q16_.resize((size_t)kCpuLaneMaxJobsTot * kCpuLaneMaxRows * (kCpuLaneGrp * 2));
     act_sc_.resize((size_t)kCpuLaneMaxJobsTot * kCpuLaneMaxRows);
     worker_done_ = std::make_unique<WorkerDone[]>((size_t)nthreads_);
+    worker_prof_ = std::make_unique<WorkerProfAcc[]>((size_t)nthreads_);
 
     // Note: OS / CUDA driver / Python / HTTP / watchdog / background threads stay unpinned (never forced via
     // /proc/self/task/) so Linux naturally schedules them on the free reserved os_cores, matching Hy4 & Mistral5.
@@ -1022,13 +1106,52 @@ void QfnCpuLane::print_stats() const {
             ns ? (double)jobs * 998400.0 / (double)ns : 0.0);
 }
 
+void QfnCpuLane::reset_worker_prof() {
+    for (int t = 0; t < nthreads_; t++) {
+        worker_prof_[t].gu_ns.store(0, std::memory_order_relaxed);
+        worker_prof_[t].dn_ns.store(0, std::memory_order_relaxed);
+        worker_prof_[t].wait_ns.store(0, std::memory_order_relaxed);
+        worker_prof_[t].runs.store(0, std::memory_order_relaxed);
+    }
+}
+
+void QfnCpuLane::copy_worker_prof(std::vector<QfnCpuWorkerProf>& out) const {
+    out.resize((size_t)nthreads_);
+    for (int t = 0; t < nthreads_; t++) {
+        out[t].gu_ms = (double)worker_prof_[t].gu_ns.load(std::memory_order_relaxed) / 1e6;
+        out[t].dn_ms = (double)worker_prof_[t].dn_ns.load(std::memory_order_relaxed) / 1e6;
+        out[t].wait_ms = (double)worker_prof_[t].wait_ns.load(std::memory_order_relaxed) / 1e6;
+        out[t].runs = worker_prof_[t].runs.load(std::memory_order_relaxed);
+    }
+}
+
 void QfnCpuLane::run_phase1(int tid) {
+    const bool prof = prof_enabled_.load(std::memory_order_relaxed);
+    const auto tp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const int tot = cur_njobs_;
     const int ntiles = tot * kGuTiles;
-    // Contiguous range of (job, tile) per thread: sequential 655 KB weight streams for full hardware prefetcher + TLB locality
-    const int idx0 = (tid * ntiles) / nthreads_;
-    const int idx1 = ((tid + 1) * ntiles) / nthreads_;
-    for (int idx = idx0; idx < idx1; idx++) {
+    const bool need_q16 = cur_need_q16_;
+
+    auto quantize_job = [&](int j) {
+        if (!need_q16) return;
+        const int nr = flat_jobs_[j]->nr;
+        const float* af = act_f32_.data() + (size_t)j * kCpuLaneMaxRows * kCpuLaneGrp;
+        int16_t* aq = act_q16_.data() + (size_t)j * kCpuLaneMaxRows * (kCpuLaneGrp * 2);
+        float* as = act_sc_.data() + (size_t)j * kCpuLaneMaxRows;
+        for (int u = 0; u < nr; u++) {
+#if defined(__x86_64__) || defined(_M_X64)
+            if (use_avx2_) {
+                quantize_f32_g128_dup_avx2(af + (size_t)u * kCpuLaneGrp, kCpuLaneGrp,
+                                           aq + (size_t)u * (kCpuLaneGrp * 2), &as[u]);
+                continue;
+            }
+#endif
+            quantize_f32_g128_dup(af + (size_t)u * kCpuLaneGrp, kCpuLaneGrp,
+                                  aq + (size_t)u * (kCpuLaneGrp * 2), &as[u]);
+        }
+    };
+
+    auto eval_one = [&](int idx) {
         const int j = idx / kGuTiles;
         const int rt = idx % kGuTiles;
         const CpuGroupJob& job = *flat_jobs_[j];
@@ -1037,67 +1160,138 @@ void QfnCpuLane::run_phase1(int tid) {
         if (use_avx2_) {
             if (cfg_.fp32_math) eval_gu_tile_f32_avx2(job.base, rt, x_f32_, job, act_dst);
             else eval_gu_tile_i16_avx2(job.base, rt, x_q16_, x_sc_, job, act_dst);
-            continue;
+            return;
         }
 #endif
         eval_gu_tile_scalar(job.base, rt, x_f32_, job, act_dst);
+    };
+
+    if (tot <= 1 || nthreads_ <= 1) {
+        const int idx0 = (tid * ntiles) / nthreads_;
+        const int idx1 = ((tid + 1) * ntiles) / nthreads_;
+        for (int idx = idx0; idx < idx1; idx++) eval_one(idx);
+        const int done = idx1 - idx0;
+        if (done > 0 && p1_job_done_[0].fetch_add(done, std::memory_order_acq_rel) + done == kGuTiles) {
+            quantize_job(0);
+        }
+    } else {
+        // Read-before-RMW dynamic tile stealing (kChunk=2 divides kGuTiles=16 exactly -> each chunk lies within 1 job).
+        // Finishing worker immediately quantizes act_f32_[j] -> act_q16_[j] in parallel while L1-hot!
+        constexpr int kChunk = 2;
+        for (;;) {
+            if (phase1_next_.load(std::memory_order_relaxed) >= ntiles) break;
+            const int start = phase1_next_.fetch_add(kChunk, std::memory_order_relaxed);
+            if (start >= ntiles) break;
+            const int end = std::min(start + kChunk, ntiles);
+            for (int idx = start; idx < end; idx++) eval_one(idx);
+            const int j = start / kGuTiles;
+            const int cnt = end - start;
+            if (p1_job_done_[j].fetch_add(cnt, std::memory_order_acq_rel) + cnt == kGuTiles) {
+                quantize_job(j);
+            }
+        }
+    }
+    if (prof) {
+        const uint64_t dt = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tp0).count();
+        worker_prof_[tid].gu_ns.fetch_add(dt, std::memory_order_relaxed);
+        worker_prof_[tid].runs.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
 void QfnCpuLane::run_phase2(int tid) {
+    const bool prof = prof_enabled_.load(std::memory_order_relaxed);
+    const auto tp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const int tot = cur_njobs_;
     const int m = cur_m_;
+    float* y_slot = cur_slot_->y;
+
+    // Static contiguous [rt0..rt1) tile partition per thread (12-14 KB contiguous per job):
+    // preserves EPYC L2 hardware stream prefetcher + rt+1/rt+2 software prefetch + exact bar_touch alignment
+    // with zero atomic contention and zero false sharing (each tile = 16 floats = exact 64B cache line).
     const int rt0 = (tid * kDnTiles) / nthreads_;
     const int rt1 = ((tid + 1) * kDnTiles) / nthreads_;
-    if (rt0 >= rt1) return;
-
-    float* y_slot = cur_slot_->y;
-    // Zero only this thread's disjoint 64B-aligned output columns [rt0*16 .. rt1*16)
-    const size_t nfloats = (size_t)(rt1 - rt0) * 16;
-    for (int r = 0; r < m; r++) {
-        std::memset(y_slot + (size_t)r * kCpuLaneH + rt0 * 16, 0, nfloats * sizeof(float));
-    }
-    // Loop over jobs in fixed deterministic order 0..tot-1: sequential weight reads + L1-hot output slice
-    for (int j = 0; j < tot; j++) {
-        const CpuGroupJob& job = *flat_jobs_[j];
-#if defined(__x86_64__) || defined(_M_X64)
-        if (use_avx2_) {
-            if (cfg_.fp32_math) {
-                const float* act_src = act_f32_.data() + (size_t)j * kCpuLaneMaxRows * kCpuLaneGrp;
-                eval_dn_tiles_f32_avx2(job.base, rt0, rt1, act_src, job, y_slot);
-            } else {
-                const int16_t* aq = act_q16_.data() + (size_t)j * kCpuLaneMaxRows * (kCpuLaneGrp * 2);
-                const float* as = act_sc_.data() + (size_t)j * kCpuLaneMaxRows;
-                eval_dn_tiles_i16_avx2(job.base, rt0, rt1, aq, as, job, y_slot);
-            }
-            continue;
+    if (rt0 < rt1) {
+        const size_t nfloats = (size_t)(rt1 - rt0) * 16;
+        for (int r = 0; r < m; r++) {
+            std::memset(y_slot + (size_t)r * kCpuLaneH + rt0 * 16, 0, nfloats * sizeof(float));
         }
+        for (int j = 0; j < tot; j++) {
+            const CpuGroupJob& job = *flat_jobs_[j];
+#if defined(__x86_64__) || defined(_M_X64)
+            if (use_avx2_) {
+                if (cfg_.fp32_math) {
+                    const float* act_src = act_f32_.data() + (size_t)j * kCpuLaneMaxRows * kCpuLaneGrp;
+                    eval_dn_tiles_f32_avx2(job.base, rt0, rt1, act_src, job, y_slot);
+                } else {
+                    const int16_t* aq = act_q16_.data() + (size_t)j * kCpuLaneMaxRows * (kCpuLaneGrp * 2);
+                    const float* as = act_sc_.data() + (size_t)j * kCpuLaneMaxRows;
+                    eval_dn_tiles_i16_avx2(job.base, rt0, rt1, aq, as, job, y_slot);
+                }
+                continue;
+            }
 #endif
-        const float* act_src = act_f32_.data() + (size_t)j * kCpuLaneMaxRows * kCpuLaneGrp;
-        eval_dn_tiles_scalar(job.base, rt0, rt1, act_src, job, y_slot);
+            const float* act_src = act_f32_.data() + (size_t)j * kCpuLaneMaxRows * kCpuLaneGrp;
+            eval_dn_tiles_scalar(job.base, rt0, rt1, act_src, job, y_slot);
+        }
+    }
+    if (prof) {
+        const uint64_t dt = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tp0).count();
+        worker_prof_[tid].dn_ns.fetch_add(dt, std::memory_order_relaxed);
     }
 }
 
-void QfnCpuLane::bar_touch_phase2(int tid, uint64_t seen) {
-    const int tot = cur_njobs_;
-    const int rt0 = (tid * kDnTiles) / nthreads_;
-    const int rt1 = ((tid + 1) * kDnTiles) / nthreads_;
-    if (rt0 >= rt1 || tot <= 0) return;
-    // Warm this worker's own disjoint Phase-2 down_proj tiles into private L2 while waiting for Phase 2 dispatch.
-    // Zero extra DRAM bytes (exact tiles consumed moments later) and aborts immediately when phase_gen_ advances.
-    for (int j = 0; j < tot; j++) {
-        const uint8_t* base = flat_jobs_[j]->base;
-        const char* dq = reinterpret_cast<const char*>(base + kOffDQ);
-        const char* ds = reinterpret_cast<const char*>(base + kOffDS);
-        for (int rt = rt0; rt < rt1; rt++) {
-            if (phase_gen_.load(std::memory_order_acquire) != seen || stop_.load(std::memory_order_acquire)) return;
-            const char* qt = dq + (size_t)rt * kDnChunks * 512;
-            __builtin_prefetch(ds + (size_t)rt * 32, 0, 3);
-            for (size_t off = 0; off < (size_t)kDnChunks * 512; off += 128) {
-                __builtin_prefetch(qt + off, 0, 3);
+void QfnCpuLane::run_layer_work(int tid, uint64_t gen) {
+    run_phase1(tid);
+    if (nthreads_ > 1) {
+        worker_done_[tid].p1_gen.store(gen, std::memory_order_release);
+        const bool prof = prof_enabled_.load(std::memory_order_relaxed);
+        const auto tw0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool ymode = yield_mode_;
+        const bool btouch = cfg_.bar_touch;
+        const int tot = cur_njobs_;
+        const int dn_rt0 = (tid * kDnTiles) / nthreads_;
+        const int dn_rt1 = ((tid + 1) * kDnTiles) / nthreads_;
+        int pf_j = 0, pf_rt = dn_rt0;
+        uint32_t bsp = 0;
+        for (;;) {
+            bool all_p1 = true;
+            for (int t = 0; t < nthreads_; t++) {
+                if (worker_done_[t].p1_gen.load(std::memory_order_acquire) < gen) {
+                    all_p1 = false;
+                    break;
+                }
+            }
+            if (all_p1 || stop_.load(std::memory_order_acquire)) break;
+            if (btouch && pf_j < tot && dn_rt0 < dn_rt1) {
+                if (pf_rt < dn_rt1) {
+                    const uint8_t* base = flat_jobs_[pf_j]->base;
+                    const char* dq = reinterpret_cast<const char*>(base + kOffDQ);
+                    const char* ds = reinterpret_cast<const char*>(base + kOffDS);
+                    const char* qt = dq + (size_t)pf_rt * kDnChunks * 512;
+                    __builtin_prefetch(ds + (size_t)pf_rt * 32, 0, 3);
+                    for (size_t off = 0; off < (size_t)kDnChunks * 512; off += 128) __builtin_prefetch(qt + off, 0, 3);
+                    pf_rt++;
+                } else {
+                    pf_j++;
+                    pf_rt = dn_rt0;
+                }
+            } else if (ymode && (++bsp & 63u) == 0) {
+#if defined(__linux__)
+                sched_yield();
+#else
+                std::this_thread::yield();
+#endif
+            } else {
+                cpu_pause();
             }
         }
+        if (prof && tid == 0) {
+            const uint64_t dt = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tw0).count();
+            worker_prof_[0].wait_ns.fetch_add(dt, std::memory_order_relaxed);
+        }
+        if (stop_.load(std::memory_order_acquire)) return;
     }
+    run_phase2(tid);
 }
 
 void QfnCpuLane::pin_gpu_rank(int rank) const {
@@ -1111,6 +1305,12 @@ void QfnCpuLane::pin_gpu_rank(int rank) const {
 
 void QfnCpuLane::worker_loop(int tid) {
     if (cfg_.pin_threads && tid < (int)topo_.lane_cores.size()) pin_current_thread(topo_.lane_cores[tid]);
+#if defined(__SSE__)
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+#endif
+#if defined(__SSE3__)
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#endif
     const int spin_us = eff_spin_us_;
     uint64_t seen = 0;
 
@@ -1135,43 +1335,43 @@ void QfnCpuLane::worker_loop(int tid) {
         seen = g;
         if (stop_.load(std::memory_order_acquire)) break;
 
-        const int kind = phase_kind_.load(std::memory_order_relaxed);
-        if (kind == 1) {
-            run_phase1(tid);
-        } else if (kind == 2) {
-            run_phase2(tid);
-        }
-        worker_done_[tid].gen.store(g, std::memory_order_release);
-        if (cfg_.bar_touch && kind == 1) {
-            bar_touch_phase2(tid, seen);
-        }
+        run_layer_work(tid, g);
+        worker_done_[tid].p2_gen.store(g, std::memory_order_release);
     }
 }
 
 void QfnCpuLane::leader_loop() {
     if (cfg_.pin_threads && !topo_.lane_cores.empty()) pin_current_thread(topo_.lane_cores[0]);
+#if defined(__SSE__)
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+#endif
+#if defined(__SSE3__)
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#endif
     const int ng = cfg_.ngpu;
     const int spin_us = eff_spin_us_;
     const bool ymode = yield_mode_;
     uint64_t last_done[kCpuLaneSlots] = {};
     auto last_work = std::chrono::steady_clock::now();
     uint32_t spins = 0;
+    bool idle_sleeping = false;  // Pitfall #11 (shared_core_spin_zero): stay latched in sleep mode until real work arrives!
 
-    auto dispatch_phase = [&](int kind) {
+    auto dispatch_fused = [&]() {
+        phase1_next_.store(0, std::memory_order_relaxed);
+        for (int j = 0; j < cur_njobs_; j++) p1_job_done_[j].store(0, std::memory_order_relaxed);
         if (nthreads_ == 1) {
-            if (kind == 1) run_phase1(0);
-            else run_phase2(0);
+            run_layer_work(0, 0);
             return;
         }
         const uint64_t next_gen = phase_gen_.load(std::memory_order_relaxed) + 1;
-        phase_kind_.store(kind, std::memory_order_relaxed);
         phase_gen_.store(next_gen, std::memory_order_seq_cst);
         if (phase_sleepers_.load(std::memory_order_seq_cst) > 0) phase_gen_.notify_all();
-        if (kind == 1) run_phase1(0);
-        else run_phase2(0);
+        run_layer_work(0, next_gen);
+        const bool prof = prof_enabled_.load(std::memory_order_relaxed);
+        const auto tw0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (int t = 1; t < nthreads_; t++) {
             uint32_t bsp = 0;
-            while (worker_done_[t].gen.load(std::memory_order_acquire) < next_gen) {
+            while (worker_done_[t].p2_gen.load(std::memory_order_acquire) < next_gen) {
                 if (stop_.load(std::memory_order_acquire)) return;
                 if (ymode && (++bsp & 63u) == 0) {
 #if defined(__linux__)
@@ -1183,6 +1383,10 @@ void QfnCpuLane::leader_loop() {
                     cpu_pause();
                 }
             }
+        }
+        if (prof) {
+            const uint64_t dt = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tw0).count();
+            worker_prof_[0].wait_ns.fetch_add(dt, std::memory_order_relaxed);
         }
     };
 
@@ -1258,31 +1462,10 @@ void QfnCpuLane::leader_loop() {
             cur_slot_ = &sl;
             cur_m_ = m;
             cur_njobs_ = nj;
+            cur_need_q16_ = need_q16;
 
-            // Phase 1: gate_up + SiLU*up*weight -> act_f32_
-            dispatch_phase(1);
-
-            // Quantize intermediate 128-wide activations for Phase 2 INT16 down projection
-            if (need_q16) {
-                for (int j = 0; j < nj; j++) {
-                    const int nr = flat_jobs_[j]->nr;
-                    const float* af = act_f32_.data() + (size_t)j * kCpuLaneMaxRows * kCpuLaneGrp;
-                    int16_t* aq = act_q16_.data() + (size_t)j * kCpuLaneMaxRows * (kCpuLaneGrp * 2);
-                    float* as = act_sc_.data() + (size_t)j * kCpuLaneMaxRows;
-                    for (int u = 0; u < nr; u++) {
-#if defined(__x86_64__) || defined(_M_X64)
-                        quantize_f32_g128_dup_avx2(af + (size_t)u * kCpuLaneGrp, kCpuLaneGrp,
-                                                   aq + (size_t)u * (kCpuLaneGrp * 2), &as[u]);
-#else
-                        quantize_f32_g128_dup(af + (size_t)u * kCpuLaneGrp, kCpuLaneGrp,
-                                              aq + (size_t)u * (kCpuLaneGrp * 2), &as[u]);
-#endif
-                    }
-                }
-            }
-
-            // Phase 2: down projection directly into sl.y[0..m*H-1]
-            dispatch_phase(2);
+            // Single-wakeup fused Phase 1 (gate_up + parallel act quantize) -> Phase 2 (down directly into sl.y)
+            dispatch_fused();
 
             // Opt-in runtime parity check (FLASH_CPU_VERIFY=1; 0 cost in production)
             if (__builtin_expect(cfg_.cpu_verify, 0)) {
@@ -1319,6 +1502,10 @@ void QfnCpuLane::leader_loop() {
         }
 
         if (!did_any) {
+            if (idle_sleeping) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                continue;
+            }
             if (spin_us > 0) {
                 if ((++spins & 255u) != 0) {
                     cpu_pause();
@@ -1337,8 +1524,10 @@ void QfnCpuLane::leader_loop() {
 #endif
                 continue;
             }
+            idle_sleeping = true;
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         } else {
+            idle_sleeping = false;
             spins = 0;
         }
     }

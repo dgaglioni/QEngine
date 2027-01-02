@@ -27,9 +27,11 @@ void Worker::trunk(int m, const int* toks) {
         nfs_li_ = LAYERS + 1; nfs(R_, (size_t)m * RW, 0, 40);  // [i73-sm120]
     }
     ledp("step_input");  // [r3-ledger] (no-op unless a ledger step body is open)
+    if (!pf_) xray_stamp(0, 0);
     for (int li = p_.l0; li < p_.l1; li++) {
         Layer& L = L_[li];
         nfs_li_ = li;  // [i73-sm120] FLASH_NF_SITES
+        if (!pf_) xray_stamp(1, (uint16_t)li);
         if (li == PLE_LAYER) { ple(L, 0, m, nullptr); if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 3); } }
         tail_pf(L.full ? L.qkv : L.dn_in8, m);  // [qfn-tailpf] the mixer's first dense weights, from k_hcu's tail
         hc_read(L.hca, m, true);
@@ -43,6 +45,7 @@ void Worker::trunk(int m, const int* toks) {
         nfs(part_, (size_t)m * H, 0, 5);
         next_hc_ = &L.hcm;
         hc_write(m);
+        if (!pf_) xray_stamp(2, (uint16_t)li);
         if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 6); }
         bdump(li, 0, m, m);  // debug FLASH_BDUMP (as trunk_b: [qfn-boot-det] single vs batched check)
         tail_pf(L.router8, m);  // the router's weights
@@ -55,6 +58,7 @@ void Worker::trunk(int m, const int* toks) {
         nfs(part_, (size_t)m * H, 0, 9);
         next_hc_ = li + 1 < p_.l1 ? &L_[li + 1].hca : p_.last() ? &mixer_ : nullptr;
         hc_write(m);
+        if (!pf_) { xray_stamp(3, (uint16_t)li); xray_beh_hstate(li, m); }
         if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 10); }
         steer_mark(li, nullptr);  // the layer output: steered by the next HC read (fused) or flush_y
         if (nfl_d_) { flush_y(m); nf_layer(li, m); }
@@ -88,7 +92,181 @@ void Worker::trunk(int m, const int* toks) {
     hc_read(mixer_, m, false);
     if (sampling_) head_sample(m, otok_);
     else head(m, otok_);
+    xray_stamp(4, LAYERS);
     ledp("head");  // [r3-ledger]
+}
+
+// ---- X-Ray v2.1 Worker hook implementations (100% compile-stripped when QFN_W8_XRAY_BUILD == 0) ----
+void Worker::xray_init() {
+#if QFN_W8_XRAY_BUILD
+    xray_.configure_from_env(p_.rank, p_.ngpu);
+    if (QFN_W8_XRAY_BEH_ACTIVE(xray_) && !xray_.beh_h) {
+        CUDA_CHECK(cudaSetDevice(dev_));
+        CUDA_CHECK(cudaHostAlloc((void**)&xray_.beh_h, sizeof(XrayBehBuf), cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(xray_.beh_h, 0, sizeof(XrayBehBuf));
+        CUDA_CHECK(cudaHostGetDevicePointer((void**)&xray_.beh_d, xray_.beh_h, 0));
+    }
+    if (QFN_W8_XRAY_STAMP_ACTIVE(xray_) && !xray_.stamps_h) {
+        CUDA_CHECK(cudaSetDevice(dev_));
+        xray_.stamp_cap = 262144u;
+        CUDA_CHECK(cudaHostAlloc((void**)&xray_.stamps_h, (size_t)xray_.stamp_cap * sizeof(XrayStampRec),
+                                 cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(xray_.stamps_h, 0, (size_t)xray_.stamp_cap * sizeof(XrayStampRec));
+        CUDA_CHECK(cudaHostGetDevicePointer((void**)&xray_.stamps_d, xray_.stamps_h, 0));
+        CUDA_CHECK(cudaMalloc(&xray_.stamp_idx_d, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(xray_.stamp_idx_d, 0, sizeof(uint32_t)));
+    }
+#endif
+}
+
+void Worker::xray_reset() {
+    xray_.reset();
+    if (cpu_lane_) {
+        cpu_lane_->reset_worker_prof();
+        cpu_lane_->reset_stats();
+    }
+#if QFN_W8_XRAY_BUILD
+    if (xray_.stamp_idx_d) {
+        CUDA_CHECK(cudaSetDevice(dev_));
+        CUDA_CHECK(cudaMemsetAsync(xray_.stamp_idx_d, 0, sizeof(uint32_t), st_));
+    }
+#endif
+}
+
+void Worker::set_xray_peers(Worker* const* W, int ng) {
+#if QFN_W8_XRAY_BUILD
+    if (!W || ng <= 0 || ng > kMaxTp) return;
+    for (int r = 0; r < ng; r++) {
+        if (!W[r]) continue;
+        W[r]->xray_beh_npeers_ = ng;
+        for (int j = 0; j < ng; j++) W[r]->xray_beh_peers_[j] = W[j] ? W[j]->xray_.beh_h : nullptr;
+    }
+#else
+    (void)W; (void)ng;
+#endif
+}
+
+std::string Worker::xray_dump_json() const { return xray_.format_summary_json(&df_opt_); }
+
+void Worker::xray_set_trace(const char* jsonl_path, int layer_trace) {
+#if QFN_W8_XRAY_BUILD
+    std::lock_guard<std::mutex> lk(xray_.mu);
+    if (xray_.jsonl_fp) { fclose(xray_.jsonl_fp); xray_.jsonl_fp = nullptr; }
+    xray_.jsonl_path = (jsonl_path && *jsonl_path) ? jsonl_path : "";
+    xray_.layer_trace = (layer_trace != 0);
+    if (p_.rank == 0 && !xray_.jsonl_path.empty()) {
+        xray_.jsonl_fp = fopen(xray_.jsonl_path.c_str(), "a");
+        xray_.on = true;
+        g_qfn_xray_any = true;
+    }
+#else
+    (void)jsonl_path; (void)layer_trace;
+#endif
+}
+
+int Worker::xray_flush_stamps(const char* path) {
+#if QFN_W8_XRAY_BUILD
+    if (!xray_.stamps_h || !xray_.stamp_idx_d || !path || !*path) return 0;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    uint32_t total = 0;
+    CUDA_CHECK(cudaMemcpy(&total, xray_.stamp_idx_d, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    const uint32_t n = std::min(total, xray_.stamp_cap);
+    std::string fn = std::string(path) + ".r" + std::to_string(p_.rank) + ".bin";
+    FILE* f = fopen(fn.c_str(), "wb");
+    if (!f) return -1;
+    const uint32_t hdr[4] = {kQfnStampMagic, (uint32_t)p_.rank, (uint32_t)p_.ngpu, n};
+    fwrite(hdr, sizeof(uint32_t), 4, f);
+    if (n > 0) fwrite(xray_.stamps_h, sizeof(XrayStampRec), n, f);
+    fclose(f);
+    return (int)n;
+#else
+    (void)path;
+    return 0;
+#endif
+}
+
+void Worker::xray_reload_knobs() {
+    bool graph_dirty = false;
+    const auto reload_int = [](const char* k, int def) {
+        const char* v = getenv(k);
+        return (v && *v) ? atoi(v) : def;
+    };
+    const int prev_dfo = df_opt_.mode;
+    df_opt_.mode = df_opt_mode_opt();
+    if (active_qfn_wisdom().active) {
+        df_opt_.a0 = active_qfn_wisdom().p.df_fixed_ms;
+        df_opt_.b0 = active_qfn_wisdom().p.df_row_ms;
+    }
+    if (df_opt_.mode != prev_dfo) df_opt_.reset();
+    ec_dual_ema_ = dual_ema_on();
+    ec_defer_ver_ = defer_ver_on();
+    if (ec_dual_ema_ && (int)ec_ls_fast_.size() != ec_n_) ec_ls_fast_.assign(ec_n_, -1e300);
+
+    // Reload live CPU lane offload knobs (restore L2/startup defaults when env vars are unset)
+    const int new_pct_s = cpu_pct_opt();
+    const int new_min_c = cpu_min_cold_opt();
+    const int new_max_s = cpu_max_single_opt();
+    if (new_pct_s != cpu_pct_single_ || new_min_c != cpu_min_cold_ || new_max_s != cpu_max_single_) {
+        cpu_pct_single_ = new_pct_s;
+        cpu_min_cold_ = new_min_c;
+        cpu_max_single_ = new_max_s;
+        graph_dirty = true;
+    }
+    if (cpu_lane_) {
+        const bool new_bt = cpu_btouch_on();
+        if (new_bt != cpu_lane_->config().bar_touch) cpu_lane_->set_bar_touch(new_bt);
+    }
+    // Reload live fast AR toggle (if both buffers were allocated at startup)
+    if (p2p_ar_d_) {
+        const bool want_p2p = ar_p2p_fast_on() && comm_.p2p && p_.ngpu >= 2 && p_.ngpu <= kFastArMaxRanks;
+        if (want_p2p != p2p_ar_ready_) { p2p_ar_ready_ = want_p2p; graph_dirty = true; }
+    }
+    // Reload live EC admission caps
+    if (env_set("FLASH_EC_COPIES")) ec_maxcopy_ = std::max(0, reload_int("FLASH_EC_COPIES", ec_maxcopy_));
+    if (env_set("FLASH_EC_COPIES_B")) ec_maxcopy_b_ = std::max(0, reload_int("FLASH_EC_COPIES_B", ec_maxcopy_b_));
+
+#if QFN_W8_XRAY_BUILD
+    const bool prev_any = g_qfn_xray_any;
+    const bool prev_beh = xray_.beh_on;
+    const int prev_stamp = xray_.stamp_mode;
+    xray_init();
+    if (cpu_lane_) cpu_lane_->set_profiling(xray_.on);
+    if (g_qfn_xray_any != prev_any || xray_.beh_on != prev_beh || xray_.stamp_mode != prev_stamp) graph_dirty = true;
+#endif
+    if (graph_dirty) drop_all_graphs(nullptr);
+}
+
+void Worker::xray_stamp(uint16_t site, uint16_t layer) {
+#if QFN_W8_XRAY_BUILD
+    if (QFN_W8_XRAY_STAMP_ACTIVE(xray_) && xray_.stamps_d && xray_.stamp_idx_d) {
+        k_qfn_stamp_gt<<<1, 1, 0, st_>>>(xray_.stamps_d, xray_.stamp_idx_d, xray_.stamp_cap, xray_step_id_, site, layer);
+    }
+#else
+    (void)site; (void)layer;
+#endif
+}
+
+void Worker::xray_beh_hstate(int li, int m) {
+#if QFN_W8_XRAY_BUILD
+    if (QFN_W8_XRAY_BEH_ACTIVE(xray_) && xray_.beh_d && li >= 0 && li < kQfnXrayMaxLayers && m > 0) {
+        flush_y(m);
+        k_qfn_xray_hstate_rms<<<1, 256, 0, st_>>>(R_, m * RW, &xray_.beh_d->layers[li]);
+    }
+#else
+    (void)li; (void)m;
+#endif
+}
+
+void Worker::xray_beh_logits(int m, int nv) {
+#if QFN_W8_XRAY_BUILD
+    if (QFN_W8_XRAY_BEH_ACTIVE(xray_) && xray_.beh_d && m > 0 && nv > 0) {
+        const int mr = std::min(m, kQfnXrayMaxRows);
+        k_qfn_xray_logit_stats<<<mr, 256, 0, st_>>>(logits_, nv, xray_.beh_d->logits);
+    }
+#else
+    (void)m; (void)nv;
+#endif
 }
 
 __global__ void k_remap_cand(float* __restrict__ pairs, int n, const int* __restrict__ map) { QE_IDLE_PROBE_SITE;
@@ -340,6 +518,7 @@ void Worker::head_sample(int m, int* dst) {  // full lm_head, local top-64 -> ga
         return;
     }
     gemv_w8(lm_, x_, H, logits_, nv, m, st_);
+    if (!pf_) xray_beh_logits(m, nv);
     if (con_) lp_copy(m);
     if (con_) k_mask_perm<<<dim3(32, m), 256, 0, st_>>>(logits_, nv, lmap_, mask_d_, MASK_WORDS);
     ban_apply(m, nv, nullptr);  // (single sequence: the bound slot)
@@ -759,6 +938,7 @@ void Worker::head(int m, int* dst, bool draft) {  // lm_head (vocab slice) + dis
         return;
     }
     gemv_w8(w, x_, H, logits_, w.n, m, st_);
+    if (!draft && !pf_) xray_beh_logits(m, w.n);
     if (lpb_ && !draft) lp_reduce(m, w.n), lp_done(m, w.n, map, nullptr, 0);  // [q4-logprobs-batch]
     if (con_ && !draft) lp_copy(m);  // (the target head only: a draft head's logits are never read)
     if (con_ && !draft) k_mask_perm<<<dim3(32, m), 256, 0, st_>>>(logits_, w.n, map, mask_d_, MASK_WORDS);

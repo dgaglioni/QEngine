@@ -61,6 +61,9 @@
 #include <sys/syscall.h>
 #include "balance_plan.h"
 #include "../../common/kernels/comm_rule.h"
+#include "../../common/perf_tuner/hw_probe_cuda.cuh"
+
+extern "C" const char* qe_internal_build_id();
 
 // CUDA module loading EAGER, set when the library / flash_run is loaded (before the first CUDA call). With lazy loading
 // the first launch of a kernel loads its module, and in the eager first batch of a graph key that load can wait while
@@ -92,6 +95,8 @@ namespace flash {
 // order, so every translation unit sees the same code as before the R5 split.
 #include "load.cuh"
 #include "format.cuh"   // [r5-qtypes] expert-format branches (kf_levels16, nf4_layer_format), sizes vs qtypes
+#include "xray_qfn_w8_gpu.cuh"
+#include "qfn_w8_wisdom_tune.cuh"
 #include "load_weights.cuh"
 #include "load_alloc.cuh"
 #include "memory.cuh"

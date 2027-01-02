@@ -628,3 +628,143 @@ k_ar_host_fast(float* __restrict__ resid, const float* __restrict__ partial,
     __syncthreads();
     if (tid == 0) *seq_d = seq;
 }
+
+// ------------------------------------------------------------------ 1-Block BF16x8 P2P Decode Allreduce (+ Fused CPU Lane)
+// Direct P2P VRAM push counterpart to k_ar_host_fast<NGPU>: 1 block x 512 threads, coalesced st.global.wt.v4.u32
+// BF16x8 push directly into each peer GPU's VRAM slot, parallel per-rank cache-line separated VRAM flag release,
+// local VRAM flag polling (0 PCIe poll traffic!) overlapped with cpu_slot->rank_word fetch, local VRAM __ldcg reads
+// summed in fixed rank order 0..NGPU-1 (bit-identical to k_ar_host_fast and LL16 MODE 1), plus fused CPU lane epilogue.
+template <int NGPU>
+__global__ void __launch_bounds__(512)
+k_ar_p2p_fast(float* __restrict__ resid, const float* __restrict__ partial,
+              P2pFastArPeers peers, uint32_t* __restrict__ seq_d,
+              int m, int rank,
+              const QfnCpuSlot* __restrict__ cpu_slot = nullptr,
+              const unsigned long long* __restrict__ cpu_seq_d = nullptr) { QE_IDLE_PROBE_SITE;
+    __shared__ int s_rn[kFastArMaxRanks];
+    const int tid = threadIdx.x;
+    const uint32_t seq = (*seq_d) + 1u;
+    const int slot = (int)(seq & (uint32_t)(kFastArSlots - 1));
+    const int n8 = (m * H) >> 3;
+    constexpr size_t kStrideU4 = kFastArStrideU32 / 4;
+    const float4* __restrict__ p4 = reinterpret_cast<const float4*>(partial);
+
+    // Pack local partial -> BF16x8 and push directly to every peer's VRAM receive slot (write-through, zero L2 pollution)
+    uint4* peer_dst[NGPU];
+#pragma unroll
+    for (int g = 0; g < NGPU; g++) {
+        peer_dst[g] = reinterpret_cast<uint4*>(&peers.peer[g]->data[0][0][0]) +
+                      ((size_t)slot * kFastArMaxRanks + rank) * kStrideU4;
+    }
+
+    uint4 my_cache[4];
+    int k = 0;
+    for (int i = tid; i < n8; i += 512) {
+        const uint4 pk = far_pack_bf16x8(p4[2 * i], p4[2 * i + 1]);
+        if (k < 4) my_cache[k] = pk;
+        k++;
+#pragma unroll
+        for (int g = 0; g < NGPU; g++) {
+            if (g != rank) far_st_wt_u4(peer_dst[g] + i, pk);
+        }
+    }
+    __syncthreads();
+
+    // Release per-rank cache-line flag directly in each peer's VRAM (in parallel across NGPU-1 threads)
+    if (tid < NGPU && tid != rank) {
+        __threadfence_system();
+        qe_st_release_sys(peers.peer[tid]->flags[slot] + rank * 16, seq);
+    }
+
+    // Poll LOCAL VRAM flags (0 PCIe traffic!) while fetching cpu_slot->rank_word[tid] in parallel
+    uint32_t* const my_flags = peers.peer[rank]->flags[slot];
+    if (tid < NGPU) {
+        if (tid != rank) {
+            unsigned ws_ = 0;
+            uint32_t v;
+            while ((int)((v = qe_ld_acquire_sys(my_flags + tid * 16)) - seq) < 0) {
+                qe_wsleep(20);
+                QE_WD_POLL(ws_, kWdLL16, tid, seq, v);
+            }
+        }
+        if (cpu_slot) {
+            unsigned long long w = 0;
+            const unsigned long long addr = (unsigned long long)(uintptr_t)&cpu_slot->rank_word[tid];
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(w) : "l"(addr) : "memory");
+            s_rn[tid] = (int)(w & 0xFFFFull);
+        }
+    }
+    __syncthreads();
+
+    // Read all peer payloads from LOCAL VRAM (__ldcg) and sum in exact rank order 0..NGPU-1 (bit-identical to LL16 MODE 1)
+    float4* __restrict__ r4 = reinterpret_cast<float4*>(resid);
+    const uint4* local_rx[NGPU];
+#pragma unroll
+    for (int g = 0; g < NGPU; g++) {
+        local_rx[g] = reinterpret_cast<const uint4*>(&peers.peer[rank]->data[0][0][0]) +
+                      ((size_t)slot * kFastArMaxRanks + g) * kStrideU4;
+    }
+
+    k = 0;
+    for (int i = tid; i < n8; i += 512) {
+        const uint4 mine = (k < 4) ? my_cache[k] : far_pack_bf16x8(p4[2 * i], p4[2 * i + 1]);
+        uint4 u[NGPU];
+#pragma unroll
+        for (int g = 0; g < NGPU; g++) {
+            u[g] = (g == rank) ? mine : __ldcg(local_rx[g] + i);
+        }
+        float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int g = 0; g < NGPU; g++) {
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u[g].x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u[g].y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u[g].z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u[g].w));
+            a0.x += f0.x; a0.y += f0.y; a0.z += f1.x; a0.w += f1.y;
+            a1.x += f2.x; a1.y += f2.y; a1.z += f3.x; a1.w += f3.y;
+        }
+        k++;
+        const uint4 ru = far_pack_bf16x8(a0, a1);
+        const float2 o0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
+        const float2 o1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
+        const float2 o2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.z));
+        const float2 o3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.w));
+        float4 r0 = r4[2 * i], r1 = r4[2 * i + 1];
+        r0.x += o0.x; r0.y += o0.y; r0.z += o1.x; r0.w += o1.y;
+        r1.x += o2.x; r1.y += o2.y; r1.z += o3.x; r1.w += o3.y;
+        r4[2 * i] = r0;
+        r4[2 * i + 1] = r1;
+    }
+
+    // Fused CPU cold-expert lane epilogue (exact mirror of k_ar_host_fast)
+    if (cpu_slot) {
+        int tot = 0;
+#pragma unroll
+        for (int g = 0; g < NGPU; g++) tot += s_rn[g];
+        if (tot > 0) {
+            if (tid == 0) {
+                const unsigned long long cseq = *cpu_seq_d;
+                const unsigned long long daddr = (unsigned long long)(uintptr_t)&cpu_slot->done_seq;
+                for (unsigned ws_ = 0;;) {
+                    unsigned long long d = 0;
+                    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(d) : "l"(daddr) : "memory");
+                    if (d >= cseq) break;
+                    qe_wsleep(20);
+                    QE_WD_POLL(ws_, kWdLL16, rank, (unsigned)cseq, (unsigned)d);
+                }
+            }
+            __syncthreads();
+            const int n4 = (m * H) >> 2;
+            const float4* __restrict__ csrc = reinterpret_cast<const float4*>(cpu_slot->y);
+            for (int i = tid; i < n4; i += 512) {
+                const float4 a = __ldcv(csrc + i);
+                float4 b = r4[i];
+                b.x += a.x; b.y += a.y; b.z += a.z; b.w += a.w;
+                r4[i] = b;
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) *seq_d = seq;
+}

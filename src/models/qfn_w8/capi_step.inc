@@ -9,7 +9,12 @@ static bool next_step(FE* e, int& ks, bool& lk, bool ahead = false) {
     const Worker* wd = e->W[0];
     // [q35-dflash-build] DFlash2: the drafts the worker holds (block or MTP chain), capped below like the MTP count
     const int kd = wd->dfl_on() ? std::max(1, wd->dfl_kv()) : e->S().ck > 0 ? e->S().ck : e->k;
-    ks = lk ? e->lk_next : kd;
+    if (wd->fixed_r_k() >= 0) {
+        lk = false;
+        ks = wd->fixed_r_k();
+    } else {
+        ks = lk ? e->lk_next : kd;
+    }
     const int hn = e->S().hist.size();
     if (lk && hn + ks + 2 > e->ctx) { lk = false; ks = kd; }
     // the reply's limit (qe_set_limit): a step emits at most its drafts + 1 tokens, so it verifies at most remain - 1

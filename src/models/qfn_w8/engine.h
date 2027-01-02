@@ -40,6 +40,8 @@
 #include "tier_seed.h"  // [q4-ec-adapt] ec_seed::Adapt (Worker member)
 #include "tier_lane.h"  // Portable hybrid AVX2 CPU cold-expert decode lane
 #include "checkpoint.h"
+#include "qfn_w8_wisdom.h"
+#include "xray_qfn_w8.h"
 #include <sys/stat.h>
 
 // [q35-mtpft] tuned MTP weights over the checkpoint's (same tensor names, BF16; tools/q35_mtp_train.py): opened last
@@ -342,7 +344,12 @@ void set_cli_cpu_pcie_aware(int v);   // FLASH_CPU_PCIE_AWARE: PCIe-aware per-ra
 void set_cli_kv_pf_mid_blocks(int v); // FLASH_KV_PF_MID_BLOCKS: mid-turn streaming-KV prefill block cap (default 4096)
 void set_cli_idx_lend_sub(int v);     // FLASH_IDX_LEND_SUB: MAXM-row QSA sub-chunking to avoid bt evictions on <=base turns
 void set_cli_cpu_m1_first(int v);     // FLASH_CPU_M1_FIRST: offload single-row (m=1) cold experts to CPU first
-void set_cli_cpu_btouch(int v);       // FLASH_CPU_BTOUCH: Phase-1 barrier pre-touch of Phase-2 down_proj tiles (default 0)
+void set_cli_cpu_btouch(int v);       // FLASH_CPU_BTOUCH: Phase-1 barrier pre-touch of Phase-2 down_proj tiles (default 1)
+void set_cli_ar_p2p_fast(int v);      // FLASH_AR_P2P_FAST: 1-block BF16x8 P2P decode allreduce (default 1 when P2P active)
+void set_cli_df_opt(int v);           // FLASH_DF_OPT: 0=off, 1=Huber WLS, 2=Huber RLS marginal-cost pruning (default 0)
+void set_cli_dual_ema(int v);         // FLASH_DUAL_EMA: opt-in fast+slow DualEMA expert cache scoring (default 0)
+void set_cli_defer_ver(int v);        // FLASH_DEFER_VER: opt-in accepted-ratio weighted EC decode verify counting (default 0)
+void set_cli_ik_int8(int v);          // FLASH_IK_INT8: opt-in 4-group per-32-dim symmetric INT8 indexer (144 B/block, default 0)
 bool ngram_pin_on();
 bool pf_warm_on();
 int pf_warm_cap();
@@ -382,6 +389,36 @@ int kv_pf_mid_blocks();
 bool idx_lend_sub_on();
 bool cpu_m1_first_on();
 bool cpu_btouch_on();
+bool ar_p2p_fast_on();
+int df_opt_mode_opt();
+bool dual_ema_on();
+bool defer_ver_on();
+bool ik_int8_on();
+
+// CLI overrides for Perf-Tuner L1/L2 (zero setenv(); thread-safe before Worker creation)
+struct QfnPerfTunerCli {
+    int perf_tuner = -1;            // -1 = env QE_PERF_TUNER (default 1), 0 = disabled, 1 = enabled
+    bool recalibrate = false;
+    bool recalibrate_hw = false;
+    bool recalibrate_model = false;
+    std::string cache_dir;
+};
+
+// Unified Level 1 (Hardware Profiler) + Level 2 (qfn_w8 Model Wisdom) startup calibrator (defined in engine.cu)
+void run_perf_tuner_init(const std::vector<int>& devs, const std::string& model_dir,
+                         WeightFormat fmt, int max_ctx, bool p2p_active, bool kv_ram,
+                         bool ngram_pin, bool ik_int8,
+                         std::vector<double>* out_pcie_bw_conc = nullptr,
+                         const QfnPerfTunerCli* cli = nullptr,
+                         std::function<void()> before_cold_bench = nullptr);
+
+// 4-group per-32-dim symmetric INT8 pooled indexer key block (144 B = 128 int8_t + 4 float scales, 16-byte aligned)
+struct alignas(16) IkbInt8 {
+    int8_t q[IDX_HD];
+    float sc[4];
+};
+static_assert(sizeof(IkbInt8) == 144, "IkbInt8 must be 144 bytes");
+inline size_t ikb_blk_bytes(bool ik8) { return ik8 ? sizeof(IkbInt8) : (size_t)IDX_HD * 2; }
 
 // Dedicated no-P2P / host-collective single-flag BF16 allreduce ring (zero thread-storm, cache-line separated flags)
 static constexpr int kFastArSlots = 4;
@@ -390,6 +427,14 @@ static constexpr size_t kFastArStrideU32 = (size_t)DECM * (H / 2);  // DECM * H 
 struct alignas(64) HostFastAr {
     alignas(64) uint32_t data[kFastArSlots][kFastArMaxRanks][kFastArStrideU32];
     alignas(64) uint32_t flags[kFastArSlots][kFastArMaxRanks * 16];  // separate 64B cache line per rank
+};
+// Direct P2P VRAM counterpart to HostFastAr (one per rank in local VRAM, peer pointers exchanged at startup)
+struct alignas(64) P2pFastAr {
+    alignas(64) uint32_t data[kFastArSlots][kFastArMaxRanks][kFastArStrideU32];
+    alignas(64) uint32_t flags[kFastArSlots][kFastArMaxRanks * 16];  // separate 64B cache line per rank
+};
+struct P2pFastArPeers {
+    P2pFastAr* peer[kFastArMaxRanks] = {};
 };
 // KV cache format (FLASH_KV_BITS / FLASH_KV_FMT, resolved once, load.cuh): FP8 (default for INT4 checkpoints),
 // symmetric per-(row, head) INT8 (default for W8A16 checkpoints, or FLASH_KV_FMT=int8; 256 signed int8 bytes +
@@ -1241,8 +1286,13 @@ public:
     int conf_kmin() const { return conf_kmin_; }
     float conf_tau() const { return conf_tau_; }
     // drafts the last single-sequence step made for the next one (its verify rows - 1); kdef when it was not a
-    // confidence step (lookup step, constrained, confidence off)
-    int conf_next(int kdef) const { return conf_last_ ? em_h_[MAXM + 1] : kdef; }
+    // confidence step (lookup step, constrained, confidence off). Online Huber RLS (FLASH_DF_OPT=1|2) or fixed-R probe overrides.
+    int conf_next(int kdef) {
+        if (fixed_r_k_ >= 0) return fixed_r_k_;
+        if (df_opt_.mode >= 1 && !conf_last_) return df_opt_.choose_k(conf_kmin_, conf_kmax_);
+        if (df_opt_.mode >= 1 && conf_last_) return std::min(em_h_[MAXM + 1], df_opt_.choose_k(conf_kmin_, conf_kmax_));
+        return conf_last_ ? em_h_[MAXM + 1] : kdef;
+    }
     int lookup_drafts() const { return lk_on_ ? em_h_[MAXM + 2] : 0; } void lookup_draft_rows(int n, int* out) const { for (int i = 0; i < n && i < 31; i++) out[i] = em_h_[MAXM + 3 + i]; } void lk_adapt_reset() { if (lk_dfl_) lkad_[cur_slot_] = {0, 0}; }  // [q4-lk-dfl] (review M1) the next lookup step's drafts; [q4-lk-dfl-adapt] lk_adapt_reset at a reply start only (review M1)
     int lookup_match() const { return lk_on_ ? em_h_[MAXM + 2 + 31] : 0; }
     bool lookup_on() const { return lk_on_; }
@@ -1399,6 +1449,23 @@ public:
     // Dedicated no-P2P / host-collective single-flag BF16 allreduce (shared across TP ranks W[0..ng-1])
     static void fast_ar_init(Worker* const* W, int ng);
     void fast_ar_stop();
+    static void p2p_ar_init(Worker* const* W, int ng);
+    void p2p_ar_stop();
+    void xray_init();
+    void xray_reset();
+    std::string xray_dump_json() const;
+    void xray_set_trace(const char* jsonl_path, int layer_trace);
+    int xray_flush_stamps(const char* path);
+    void xray_reload_knobs();
+    static void set_xray_peers(Worker* const* W, int ng);
+    void set_fixed_r_k(int k) { fixed_r_k_ = k; }
+    int fixed_r_k() const { return fixed_r_k_; }
+    const XrayQfnState& xray_state() const { return xray_; }
+    const QfnCpuLane* cpu_lane_ptr() const { return cpu_lane_.get(); }
+    void xray_copy_cpu_prof(std::vector<QfnCpuWorkerProf>& out) const {
+        if (cpu_lane_) cpu_lane_->copy_worker_prof(out);
+        else out.clear();
+    }
     void pin_gpu_thread() const {
         if (cpu_lane_) cpu_lane_->pin_gpu_rank(p_.rank);
     }
@@ -1588,6 +1655,7 @@ public:
     void kvs_report();  // KV streaming: block cache hits / misses / host fallbacks (stderr)
     bool kv_stream() const { return kvs_; }
     bool kv_int8() const { return kv_i8_; }
+    bool ik_int8() const { return ik_i8_; }
     static bool prefill_borrow_tails(WeightFormat format, int n, int base, bool staged, bool extension_lent) {
         return n > base || (format == WeightFormat::Int8 && staged && extension_lent);
     }
@@ -2120,6 +2188,18 @@ private:
     std::vector<int> ec_cand_;         // copy candidates (missed groups of the last launch)
     std::vector<char> ec_pend_;        // copy in flight
     std::vector<double> ec_ls_;        // decayed access count, log domain: log(score) - t * log(decay)
+    std::vector<double> ec_ls_fast_;   // FLASH_DUAL_EMA=1: fast-decay (0.90) log-domain EMA
+    double ec_logd_fast_ = -0.10536051565782628;  // log(0.90)
+    bool ec_dual_ema_ = false;         // FLASH_DUAL_EMA=1 opt-in
+    bool ec_defer_ver_ = false;        // FLASH_DEFER_VER=1 opt-in: weight verify touches by accepted fraction
+    double ec_last_acc_frac_ = 1.0;    // accepted / verified rows of last decode step
+    double ec_score_cmp(int ci) const {
+        if (!ec_dual_ema_ || ec_ls_fast_.empty()) return ec_ls_[ci];
+        const double slow = ec_ls_[ci] > -1e299 ? std::exp(ec_ls_[ci] + ec_now_ * ec_logd_) : 0.0;
+        const double fast = ec_ls_fast_[ci] > -1e299 ? std::exp(ec_ls_fast_[ci] + ec_now_ * ec_logd_fast_) : 0.0;
+        const double comb = 0.55 * slow + 0.45 * fast;
+        return comb > 0.0 ? (std::log(comb) - ec_now_ * ec_logd_) : -1e300;
+    }
     std::vector<uintptr_t> ec_host_;   // device-visible host address of every cold group
     std::vector<const char*> ec_src_;  // host address (copy source)
     std::vector<unsigned long long> ec_hsum_;  // FLASH_EC_VERIFY: host checksum per cold group (0: not computed yet)
@@ -2474,6 +2554,7 @@ private:
     bool kvs_ = false;
     bool kv4_ = false;  // 4-bit K / V rows (kv4_mode(), fixed for the process)
     bool kv_i8_ = false;  // symmetric per-head INT8 K / V rows (kv_int8_for(format_), zero FP8)
+    bool ik_i8_ = false;  // opt-in 4-group per-32-dim symmetric INT8 pooled indexer keys (144 B/block, FLASH_IK_INT8=1)
     WeightFormat format_ = WeightFormat::Int4;
     // 4-bit: k_qsa_pfsel's fp16 Q.K chains hold raw partial logits; allowed only where the q / k
     // norm weights bound them below fp16's range (alloc_state, kv4_qkh_bound)
@@ -2694,7 +2775,23 @@ private:
     int cpu_max_single_ = 2;
     std::shared_ptr<HostFastAr> fast_ar_owner_;
     HostFastAr* fast_ar_d_ = nullptr;
+    P2pFastAr* p2p_ar_d_ = nullptr;
+    P2pFastArPeers p2p_ar_peers_{};
+    bool p2p_ar_ready_ = false;
     uint32_t* arf_seq_d_ = nullptr;
+    // Online Huber RLS speculative pruning (FLASH_DF_OPT=0|1|2) + X-Ray v2.1 state (compile-stripped when QFN_W8_XRAY_BUILD=0)
+    QfnDfOpt df_opt_;
+    int df_opt_last_k_ = 0;
+    double df_opt_t0_ms_ = 0.0;
+    int fixed_r_k_ = -1;
+    XrayQfnState xray_;
+    XrayBehBuf* xray_beh_peers_[kMaxTp] = {};
+    int xray_beh_npeers_ = 0;
+    uint32_t xray_step_id_ = 0;
+    long long xray_ec_miss_prev_ = 0;
+    void xray_stamp(uint16_t site, uint16_t layer);
+    void xray_beh_hstate(int li, int m);
+    void xray_beh_logits(int m, int nv);
     float* yd_ = nullptr;     // scratch [MAXM][10240] (PLE)
     int* toks_ = nullptr;     // device tokens [MAXM]
     int* posd_ = nullptr;     // device position

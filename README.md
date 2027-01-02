@@ -24,7 +24,7 @@
 
 ## Quick Start — DeepSeek-V4.1-Flash (Native Lossless `--ckpt`, up to `4M` Context)
 
-> *Quick Start currently covers **DeepSeek-V4.1-Flash-1214**, **Mistral 5 Flash (422B MXFP4)**, and **Tencent Hy4 / Hy4.1-Flash (Full-W8A16)**; other model ports are being promoted sequentially onto this fork.*
+> *Quick Start currently covers **DeepSeek-V4.1-Flash-1214**, **Mistral 5 Flash (422B MXFP4)**, **Tencent Hy4 / Hy4.1-Flash (Full-W8A16)**, and **Qwen3.8-Flash-Next (W8A16 + INT8 KV)**; other model ports are being promoted sequentially onto this fork.*
 
 ### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`)
 
@@ -211,6 +211,68 @@ docker run -d --name qengine-hy4 --restart unless-stopped \
 ```
 
 - **First boot:** Runs Level 1 Hardware Profile (`~3.5 s`) + Level 2 Model Wisdom (`MW_Hy4.1_W8A16`, `~0.8 s`) automatically (calibrating CPU Q8 bandwidth, DDR4-contended decode collectives, topology-optimal SM-posted Hamiltonian prefill ring, `q8_h16` `R=1`/`R=6` crossover, prefill IMMA crossover, and dynamic L3 prefetch cap) and caches both under `/cache/perf_tuner/`; every subsequent boot reloads in **`< 1 ms`**. Pass `--recalibrate` (`--recalibrate-hw` / `--recalibrate-model`) to force re-tuning at any time. See [docs/models/hy4-flash.md](docs/models/hy4-flash.md) for full tuning flags.
+- **Endpoints:** OpenAI API at `http://localhost:8080/v1` (`/health`), live metrics & web dashboard at `http://localhost:9393/` (`/metrics`, `/api/stats`).
+
+## Quick Start — Qwen3.8-Flash-Next (W8A16 + INT8 KV, up to `4M` Context)
+
+### Hardware & Minimum Host RAM Requirements (`4× 24 GB / 96 GB VRAM+`)
+
+Official `dgaglioni/Qwen3.8-Flash-Next-W8A16-NGramINT8` is **173 GiB** on disk (native offset-binary `qfn-int8-v2` W8A16 weights + self-contained per-row INT8 PLE n-gram table + 1-layer W8A16 MTP drafter + BF16 27-layer Qwen ViT; zero FP8 and zero FP4 anywhere): `~121.3 GiB` W8A16 routed experts and dense/attention/vision weights + `2.5 GiB` W8A16 MTP drafter + `48.3 GiB` (`51.84 GB`) per-row INT8 PLE n-gram table + pinned host-RAM symmetric per-head **INT8** QSA KV cache (`~14.2 GiB` per `1M` tokens, `~56.7 GiB` at `4M`).
+
+| Engram Mode | Flag | Minimum Host RAM | Recommended Host RAM (Zero-Swap) | Storage & Behavior |
+| :--- | :--- | :---: | :---: | :--- |
+| **N-Gram on NVMe / Page Cache (Default)** | `--engram-ram 0` | **`128 GiB`** *(192 GiB at `4M` KV)* | **`192–256 GiB`** | Fast NVMe recommended; keeps host-backed W8A16 experts + `1M–4M` pinned INT8 QSA KV in RAM (`0 B` swap). |
+| **N-Gram in Host RAM (Opt-In)** | `--engram-ram 1` | **`192 GiB`** *(256 GiB at `4M` KV)* | **`256–320 GiB`** | Preloads the full **`48.3 GiB`** (`51.84 GB`) per-row INT8 PLE n-gram table into pinned host RAM (`0` NVMe IOPS during inference, `0 B` swap). |
+
+- **GPUs:** `1..4` TP NVIDIA GPUs plus `PP` / `PP×TP` scaling up to `16` GPUs (Ampere `sm_80/86`, Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_120` + forward PTX). PCIe P2P enables copy-engine prefill exchanges and optional 1-block BF16x8 P2P decode collectives automatically; non-P2P rigs fall back cleanly to single-flag write-through host-RAM collectives (`FLASH_AR_HOST_FAST=1`) with auto-TP4 under `--kv-ram ram`.
+- **Measured Performance (4× RTX 3090 P2P, `320 W` unlocked, EPYC 16C/32T DDR4):**
+  - **Decode:** **`227.4 tok/s`** narrative (peak `234.4`), **`309.3 tok/s`** code (peak `319.5`), **`198.9 tok/s`** @ 90K depth (`0 B` swap; at `290 W @ 1590 MHz`: `213.6` narrative, `291.9` code, `228.7` @ 90K).
+  - **Prefill:** **`5,017 tok/s`** @ 10K (`TTFT 2.04 s`), **`6,084 tok/s`** @ 90K (`TTFT 14.79 s`), **`4,060 tok/s`** @ `1.00M`, **`3,402 tok/s`** @ `2.00M`, **`2,670 tok/s`** @ `4.10M` (`0 B` swap).
+
+### 1. Download Weights
+
+```bash
+hf download dgaglioni/Qwen3.8-Flash-Next-W8A16-NGramINT8 \
+  --local-dir /path/to/models/Qwen3.8-Flash-Next-W8A16
+```
+
+### 2. Build from Source (or Docker Image)
+
+```bash
+# Multi-arch build (default: Ampere sm_80/86, Ada sm_89, Hopper sm_90, Blackwell sm_120 + forward PTX)
+cmake -S . -B build_qfn_w8 -DCMAKE_BUILD_TYPE=Release
+cmake --build build_qfn_w8 --target qflash_w8 flash_w8_run qe_hwprobe -j"$(nproc)"
+```
+
+Or build the Docker image directly:
+
+```bash
+docker build -t qengine-hpc .                       # full multi-arch (80;86;89;90;120 + PTX)
+docker build -t qengine-hpc --build-arg CUDA_ARCHS=86 .  # faster RTX 3090-only build
+```
+
+### 3. Run the OpenAI + Metrics Server
+
+```bash
+# Example: 4x 24 GB GPUs, 1M default context (pass --max-ctx 2M or 4M for dynamic YaRN up to 4M), INT8 streaming RAM KV, lazy 0-VRAM vision
+# Pass --engram-ram 1 on >= 256 GiB RAM hosts to pin the 51.84 GB INT8 n-gram table in RAM (0 NVMe IOPS).
+docker run -d --name qengine-qfn-w8 --restart unless-stopped \
+  --gpus all --ipc=host --security-opt seccomp=unconfined --ulimit memlock=-1 --init \
+  -p 8080:8080 -p 9393:9393 \
+  -v /path/to/models:/models:ro \
+  -v /path/to/qengine-cache:/cache \
+  qengine-hpc \
+  python3 server/app.py \
+    --host 0.0.0.0 --port 8080 --metrics-host 0.0.0.0 --metrics-port 9393 \
+    --devices 0,1,2,3 \
+    --model /models/Qwen3.8-Flash-Next-W8A16 \
+    --cache-dir /cache \
+    --max-ctx 1048576 --kv-ram ram \
+    --disk-cache /cache/qfn_kv --disk-cache-gb 200 --disk-replies-mb 64 \
+    --engram-ram 0 --vision 1
+```
+
+- **First boot:** Runs Level 1 Hardware Profile (`~3–12 s`) + Level 2 Model Wisdom (`MW_QFN3.8_W8A16`, `~0.2 s`) automatically (calibrating zero-spill AVX2 INT16 CPU lane bandwidth, DDR4-contended decode collectives, simultaneous PCIe/VRAM expert balancing, prefill batch/checkpoint cadence, and sparse-indexer crossover) and caches both under `/cache/perf_tuner/`; every subsequent boot reloads in **`< 1 ms`**. Pass `--recalibrate` (`--recalibrate-hw` / `--recalibrate-model`) to force re-tuning at any time. See [docs/models/qwen3.8-flash-next.md](docs/models/qwen3.8-flash-next.md) for full tuning flags.
 - **Endpoints:** OpenAI API at `http://localhost:8080/v1` (`/health`), live metrics & web dashboard at `http://localhost:9393/` (`/metrics`, `/api/stats`).
 
 ---

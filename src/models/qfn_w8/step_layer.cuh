@@ -200,6 +200,14 @@ void Worker::hc_write(int m) {
         // Two hc_write per layer (and per MTP block): the pointers are back in place at the end of every forward, also
         // for captured graphs.
         std::swap(y_, part_);
+    } else if (p2p_ar_ready_ && arf_seq_d_ && ar_p2p_fast_on() && ll && m <= DECM && p_.ngpu >= 2 && p_.ngpu <= 4 &&
+               comm_.p2p && comm_.dxfer == kXferP2P) {
+        const QfnCpuSlot* csl = (cpu_lane_pend_ && cpu_lane_m_ == m) ? &cpu_lane_->mailbox_dev()->slots[cpu_lane_par_] : nullptr;
+        const unsigned long long* csq = csl ? cpu_seq_d_ : nullptr;
+        if (csl) cpu_lane_pend_ = false;
+        if (p_.ngpu == 4) k_ar_p2p_fast<4><<<1, 512, 0, st_>>>(y_, part_, p2p_ar_peers_, arf_seq_d_, m, p_.rank, csl, csq);
+        else if (p_.ngpu == 2) k_ar_p2p_fast<2><<<1, 512, 0, st_>>>(y_, part_, p2p_ar_peers_, arf_seq_d_, m, p_.rank, csl, csq);
+        else k_ar_p2p_fast<3><<<1, 512, 0, st_>>>(y_, part_, p2p_ar_peers_, arf_seq_d_, m, p_.rank, csl, csq);
     } else if (fast_ar_d_ && arf_seq_d_ && ll && m <= DECM && p_.ngpu >= 2 && p_.ngpu <= 4 &&
                (!comm_.p2p || comm_.dxfer == kXferHost)) {
         const QfnCpuSlot* csl = (cpu_lane_pend_ && cpu_lane_m_ == m) ? &cpu_lane_->mailbox_dev()->slots[cpu_lane_par_] : nullptr;
@@ -569,7 +577,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
         CUDA_CHECK(cudaEventRecord(pfe0_, st_));
         CUDA_CHECK(cudaStreamWaitEvent(pfs_, pfe0_, 0));
         gemv_w16_rows(L.idx, x_, H, proj2_, (IDX_NH + 1) * IDX_HD, m, ist);
-        k_idx_prep<<<1, IDX_HD, 0, ist>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
+        if (ik_i8_) k_idx_prep<true><<<1, IDX_HD, 0, ist>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
+        else k_idx_prep<false><<<1, IDX_HD, 0, ist>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
         CUDA_CHECK(cudaEventRecord(pfe1_, pfs_));
     }
     bool ijoined = !ip;
@@ -603,10 +612,13 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
     }
     if (ip || mwin_blk > 0) {
     } else if (m > 8) {
-        k_idx_prep_rows<<<m, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, mm_, rbcur_);
+        if (ik_i8_) k_idx_prep_rows<true><<<m, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, mm_, rbcur_);
+        else k_idx_prep_rows<false><<<m, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, mm_, rbcur_);
         k_idx_tail<<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, curpos_, L.ik_tail, m);
+    } else if (ik_i8_) {
+        k_idx_prep<true><<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
     } else
-        k_idx_prep<<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
+        k_idx_prep<false><<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
     KCHK("k_idx_prep");
     if (m > DECM) k_possub<<<1, 32, 0, st_>>>(possub_, curpos_, (m + DECM - 1) / DECM);
     // [xp2p-ignore] FLASH_XP2P=0 (an old internal A/B switch, never supported) took an unmaintained exchange path that
@@ -738,7 +750,17 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 // M2). FLASH_IDX_TC=0: master's fp32 path; FLASH_IDX_TILE=0 turns off both the tile and the tensor-core
                 // kernels (FLASH_IDX_TC / FLASH_IDX_TC_DEC then no-op)
                 static const bool itc = env_int("FLASH_IDX_TC", 1);
-                if (ist && !pf_ && mr <= 8 && idx_tc_dec())  // [q4-idx-tc-dec] decode rows: the live keys over the resident blocks
+                if (ik_i8_) {
+                    const IkbInt8* ik8 = reinterpret_cast<const IkbInt8*>(L.ikb);
+                    if (ist && !pf_ && mr <= 8 && idx_tc_dec())
+                        (mr <= 4 ? k_idx_score_i8_tcb<1> : k_idx_score_i8_tcb<2>)<<<idx_tcb_g_[mr > 4], IT_DNW * 32, k_idx_i8_tcb_smem(mr <= 4 ? 1 : 2), st_>>>(
+                            ik8, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
+                    else if (ist && (pf_ ? itc : idx_tc_dec()))
+                        k_idx_score_i8_mma<<<dim3((lbmax + IT_BLK - 1) / IT_BLK, (mr + IT_ROWS - 1) / IT_ROWS), 256, IT_I8_SMEM, st_>>>(
+                            ik8, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
+                    else
+                        k_idx_score_i8<<<dim3((lbmax + 255) / 256, mr), 256, 0, st_>>>(ik8, iq, pp, p_, lbmax, iscore_, nullptr, rbcur_);
+                } else if (ist && !pf_ && mr <= 8 && idx_tc_dec())  // [q4-idx-tc-dec] decode rows: the live keys over the resident blocks
                     (mr <= 4 ? k_idx_score_tcb<1> : k_idx_score_tcb<2>)<<<idx_tcb_g_[mr > 4], IT_DNW * 32, k_idx_tcb_smem(mr <= 4 ? 1 : 2), st_>>>(
                         L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
                 else if (ist && (pf_ ? itc : idx_tc_dec()))  // (and more than 8 decode rows under FLASH_IDX_TC_DEC)

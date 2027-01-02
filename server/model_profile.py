@@ -202,7 +202,8 @@ Q35_DEFAULTS = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash_q3
 
 # Standalone Qwen3.8-Flash-Next W8A16 + zero-FP8 INT8 KV engine (src/models/qfn_w8 -> build/libqflash_w8.so):
 # activated automatically when a qwen4_exp checkpoint carries qfn-int8-manifest.json, leaving W4A16 on libqflash.so untouched.
-QFN_W8_DEFAULTS = dict(served_name="qwen3.8-flash-next-w8a16", lib="build/libqflash_w8.so", split="")
+QFN_W8_DEFAULTS = dict(served_name="qwen3.8-flash-next-w8a16", lib="build/libqflash_w8.so", split="",
+                       prefill_chunk_idle=16384)
 
 
 class Profile:
@@ -635,6 +636,11 @@ FLAGS = {
     "idx_lend_sub": Knob({QFN}, when=lambda v, a: v is not None, note="MAXM QSA sub-chunking is a Flash-Next W8A16 option"),
     "cpu_m1_first": Knob({QFN}, when=lambda v, a: v is not None, note="m=1-first CPU offload is a Flash-Next W8A16 option"),
     "cpu_btouch": Knob({QFN}, when=lambda v, a: v is not None, note="Phase-1 barrier pre-touch is a Flash-Next W8A16 option"),
+    "ar_p2p_fast": Knob({QFN}, when=lambda v, a: v is not None, note="1-block BF16x8 P2P decode AllReduce is a Flash-Next W8A16 option"),
+    "df_opt": Knob({QFN}, when=lambda v, a: v is not None, note="online Huber-RLS speculative pruning is a Flash-Next W8A16 option"),
+    "dual_ema": Knob({QFN}, when=lambda v, a: v is not None, note="DualEMA tier-cache admission is a Flash-Next W8A16 option"),
+    "defer_ver": Knob({QFN}, when=lambda v, a: v is not None, note="deferred accepted-only verify counting is a Flash-Next W8A16 option"),
+    "ik_int8": Knob({QFN}, when=lambda v, a: v is not None, note="INT8 IMMA sparse-attention indexer is a Flash-Next W8A16 option"),
 }
 
 # environment variables of an engine's own namespace: set for another model, they have no effect

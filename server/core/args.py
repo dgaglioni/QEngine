@@ -646,7 +646,17 @@ def parse_args(argv=None):
     ap.add_argument("--cpu-m1-first", choices=["0", "1"], default=None,
                     help="Flash-Next W8A16: offload single-row (m=1) cold experts to CPU before multi-row (overrides FLASH_CPU_M1_FIRST, default 1)")
     ap.add_argument("--cpu-btouch", choices=["0", "1"], default=None,
-                    help="Flash-Next W8A16: Phase-1 barrier pre-touch of Phase-2 down_proj tiles (overrides FLASH_CPU_BTOUCH, default 0)")
+                    help="Flash-Next W8A16: Phase-1 barrier pre-touch of Phase-2 down_proj tiles (overrides FLASH_CPU_BTOUCH, default 1)")
+    ap.add_argument("--ar-p2p-fast", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: 1-block BF16x8 P2P decode allreduce (overrides FLASH_AR_P2P_FAST, default 1 when P2P active)")
+    ap.add_argument("--df-opt", choices=["0", "1", "2"], default=None,
+                    help="Flash-Next W8A16: online Huber-clamped (+-30 ms) 2-param RLS speculative draft pruning (overrides FLASH_DF_OPT, default 0)")
+    ap.add_argument("--dual-ema", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: opt-in DualEMA (fast+slow) expert cache scoring (overrides FLASH_DUAL_EMA, default 0)")
+    ap.add_argument("--defer-ver", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: opt-in accepted-ratio weighted decode verify EC counting (overrides FLASH_DEFER_VER, default 0)")
+    ap.add_argument("--ik-int8", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: opt-in 4-group per-32-dim symmetric INT8 sparse-attention indexer (144 B/block, overrides FLASH_IK_INT8, default 0)")
     env0 = dict(os.environ)  # [feature-matrix] the environment as started (before the server sets its own variables)
     args = ap.parse_args(argv)
     args.given = given_flags(ap, argv)
@@ -834,6 +844,16 @@ def parse_args(argv=None):
             os.environ["FLASH_CPU_M1_FIRST"] = args.cpu_m1_first
         if args.cpu_btouch is not None:
             os.environ["FLASH_CPU_BTOUCH"] = args.cpu_btouch
+        if args.ar_p2p_fast is not None:
+            os.environ["FLASH_AR_P2P_FAST"] = args.ar_p2p_fast
+        if args.df_opt is not None:
+            os.environ["FLASH_DF_OPT"] = args.df_opt
+        if args.dual_ema is not None:
+            os.environ["FLASH_DUAL_EMA"] = args.dual_ema
+        if args.defer_ver is not None:
+            os.environ["FLASH_DEFER_VER"] = args.defer_ver
+        if args.ik_int8 is not None:
+            os.environ["FLASH_IK_INT8"] = args.ik_int8
     return args
 
 

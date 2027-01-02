@@ -948,8 +948,15 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
             fprintf(stderr, "[qflash] FLASH_PAR=pp: lookup drafts off (not supported by the pipeline stages)\n");
         }
     }
+    std::vector<double> l1_pcie_bw;
+    if (e->ng >= 1 && par != flash_pp::Par::PP) {
+        flash::run_perf_tuner_init(e->devs, model, e->checkpoint.format, e->ctx,
+                                   e->comm.p2p, kv_ram_mode(), ngram_pin_on(), ik_int8_on(),
+                                   &l1_pcie_bw, nullptr, [&] { ng_done.wait(); });
+    }
     if (!user_split && small_wts.empty() && e->ng >= 2 && e->ng <= kMaxTp && par != flash_pp::Par::PP && pcie_bal_on()) {
-        const auto bw_conc = probe_host_links_concurrent(e->devs);
+        const auto bw_conc = (l1_pcie_bw.size() == e->devs.size()) ? l1_pcie_bw : probe_host_links_concurrent(e->devs);
+        if (l1_pcie_bw.size() == e->devs.size()) set_pcie_bw_conc(bw_conc);
         wts = pcie_balanced_weights(e->devs, bw_conc, e->ctx, e->checkpoint.format);
     }
     if (e->ng <= kMaxTp && par != flash_pp::Par::PP) e->plans = make_plan(e->ng, wts);
@@ -1588,7 +1595,8 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
         }
         const double gb = e->arch_gb();  // (host-RAM plan; default: a third of what the host has left, at least 48 where that fits; FLASH_KV_ARCHIVE_GB wins)
         e->budget = gb > 0 ? (size_t)(gb * 1e9) : 0;
-        e->ckpt_every = std::max(0, env_int("FLASH_CKPT", e->ckpt_every));  // 0 (or below): no periodic checkpoints
+        const int def_ckpt = active_qfn_wisdom().active ? active_qfn_wisdom().p.ckpt_every : e->ckpt_every;
+        e->ckpt_every = std::max(0, env_int("FLASH_CKPT", def_ckpt));  // 0 (or below): no periodic checkpoints
         e->ckpt_min = env_int("FLASH_CKPT_MIN", e->ckpt_min);
         e->end_cut = env_int("FLASH_END_CUT", e->end_cut);
         e->reserve = env_int("FLASH_SLOT_RESERVE", e->reserve);
@@ -1814,7 +1822,10 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
         comm_free_decode_host(e->comm);
         e->comm.dcal = false;
     }
-    if (!e->ppb) Worker::fast_ar_init(e->W.data(), e->ng);
+    if (!e->ppb) {
+        Worker::fast_ar_init(e->W.data(), e->ng);
+        Worker::p2p_ar_init(e->W.data(), e->ng);
+    }
     if (e->comm.dcal)  // (expert split, context and slots in the cache key: they change the decode step)
         decode_calibrate(e, model_dir, std::string("split ") + (split_s ? split_s : "") + " ctx " + std::to_string(e->ctx) +
                                            " slots " + std::to_string(e->sl.size()) +
@@ -1839,9 +1850,13 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
     // Dedicated TP worker threads (ranks 1..ng-1) and CPU lane workers apply portable core placement; rank 0 runs
     // on the caller/Python thread and stays unpinned alongside OS/HTTP/CUDA/background threads (generalizations.md §2).
     Worker::cpu_lane_init(e->W.data(), e->ng);
+    Worker::set_xray_peers(e->W.data(), e->ng);
     if (!e->ppb && e->W[0]->cpu_lane_on()) {
         e->job = [&](int r) { if (r > 0) e->W[r]->pin_gpu_thread(); };
         e->run("cpu_pin");
+        if (e->W[0]->xray_state().on) {
+            for (Worker* w : e->W) w->xray_reload_knobs();
+        }
     }
     // (issue #90: the seats and the KV placement too, as /v1/models max_num_seqs / kv_cache (qe_num_slots, qe_kv_in_ram); with
     // dynamic slots the seat count is the most that run at once. Scripts match the "ready, context N" prefix: keep it first)
@@ -1875,7 +1890,7 @@ void qe_destroy(void* p) {
     FE* e = (FE*)p;
     if (!e) return;
     if (e->bin) e->bdrop();  // [qfn-bdec4-ahead] (a batched step launched ahead: waited for, kept nothing)
-    for (Worker* w : e->W) if (w) { w->epf_report(); w->epf_free(); w->cpu_lane_stop(); w->fast_ar_stop(); }  // [qfn2-pf-p1]
+    for (Worker* w : e->W) if (w) { w->epf_report(); w->epf_free(); w->cpu_lane_stop(); w->fast_ar_stop(); w->p2p_ar_stop(); }  // [qfn2-pf-p1]
     if (env_str("FLASH_RTRACE") && env_int("FLASH_RTRACE_CAPI", 0))  // [qfn2-pf-p1]
         for (Worker* w : e->W) if (w) w->rtrace_dump(env_str("FLASH_RTRACE"));
     e->hpool.stop();  // [q35-exit-race] the archive pool's pinning thread ends before anything is torn down

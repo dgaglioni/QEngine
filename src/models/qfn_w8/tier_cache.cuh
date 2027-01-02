@@ -455,9 +455,16 @@ void Worker::ec_init() {
     ec_slot_of_.assign(n, -1);
     ec_pend_.assign(n, 0);
     ec_ls_.assign(n, -1e300);
+    ec_dual_ema_ = dual_ema_on();
+    ec_defer_ver_ = defer_ver_on();
+    ec_logd_fast_ = std::log(env_double("FLASH_EC_DECAY_FAST", 0.90));
+    if (ec_dual_ema_) ec_ls_fast_.assign(n, -1e300);
     // prior: steady-state count of a group routed with probability p per token, ~3 tokens per launch
     for (int ci = 0; ci < n; ci++)
-        if (prior[ci] > 0) ec_ls_[ci] = ec_seed::seed(prior[ci], decay);  // (tier_seed.h)
+        if (prior[ci] > 0) {
+            ec_ls_[ci] = ec_seed::seed(prior[ci], decay);  // (tier_seed.h)
+            if (ec_dual_ema_) ec_ls_fast_[ci] = ec_seed::seed(prior[ci], std::exp(ec_logd_fast_));
+        }
     for (int ci = 0; ci < n; ci++) ec_revert(ci);  // ([disk-tier-r3] disk tier: its RAM slot or absent)
     for (const Layer& L : L_)  // [q4pp-res] resident view copies: device memory, read in place
         for (int j = 0; j < (int)L.cdev.size() && j < L.ncold; j++)
@@ -483,7 +490,7 @@ void Worker::ec_init() {
         }
         // KV streaming: the indexer keys cover the whole (host-sized) pool; the tail above the contexts' blocks holds
         // expert-cache slots too (taken back as the contexts grow, like the K / V tails)
-        const size_t iasz = (size_t)(rows_ / IDX_R) * IDX_HD * 2;
+        const size_t iasz = (size_t)(rows_ / IDX_R) * ikb_blk_bytes(ik_i8_);
         if (kvs_)
             for (Layer* L : kvl) {
                 if (!L->full || !L->ikb) continue;
@@ -984,6 +991,16 @@ void Worker::ec_collect() {
     if (dtk) dt_tk_.clear();
     long long t = 0, ms = 0;
     const bool use_mult = ec_mult_on(format_ == WeightFormat::Int8);
+#if QFN_W8_XRAY_BUILD
+    const bool xray_ec = (ec_kind_ == 0) && QFN_W8_XRAY_ACTIVE(xray_);
+    const bool xray_fut = xray_ec && (xray_.futrec_fp != nullptr);
+    long x_lt[LAYERS] = {}, x_lm[LAYERS] = {};
+    std::vector<uint32_t> x_fut[LAYERS];
+    if (xray_ec && ec_lof_.empty()) {
+        ec_lof_.reserve(LAYERS);
+        for (int li = 0; li < LAYERS; li++) ec_lof_.push_back(L_[li].coff);
+    }
+#endif
     for (int ci = 0; ci < ec_n_; ci++) {
         if ((ci & 7) == 0 && ci + 8 <= ec_n_) {
             uint64_t w8;
@@ -998,20 +1015,53 @@ void Worker::ec_collect() {
             const int key = dt_key(ci);
             if (dt_tk_.empty() || dt_tk_.back() != key) dt_tk_.push_back(key);
         }
-        if (ec_tab_h_[ci] & 1) ms++;
-        if (g_ec_lstat && (ec_tab_h_[ci] & 1) && ec_kind_ == 0) {  // debug FLASH_JOBSTAT: misses per layer
+        const bool is_miss = (ec_tab_h_[ci] & 1) != 0;
+        if (is_miss) ms++;
+#if QFN_W8_XRAY_BUILD
+        if (xray_ec) {
+            const int li = (int)(std::upper_bound(ec_lof_.begin(), ec_lof_.end(), ci) - ec_lof_.begin()) - 1;
+            if (li >= 0 && li < LAYERS) {
+                x_lt[li]++;
+                if (is_miss) x_lm[li]++;
+                if (xray_fut) {
+                    const uint32_t lgid = (uint32_t)(ci - L_[li].coff);
+                    x_fut[li].push_back((lgid & 0xffffu) | (is_miss ? 0u : (1u << 16)));
+                }
+            }
+        }
+#endif
+        if (g_ec_lstat && is_miss && ec_kind_ == 0) {  // debug FLASH_JOBSTAT: misses per layer
             if (ec_lmiss_.empty()) { ec_lmiss_.assign(LAYERS, 0); for (int li = 0; li < LAYERS; li++) ec_lof_.push_back(L_[li].coff); }
             const int li = (int)(std::upper_bound(ec_lof_.begin(), ec_lof_.end(), ci) - ec_lof_.begin()) - 1;
             if (li >= 0 && li < LAYERS) ec_lmiss_[li]++;
         }
-        // decayed count += inc at the launch's time; decode launches only (FLASH_EC_MULT=1 weights by row hit count)
+        // decayed count += inc at the launch's time; decode launches only (FLASH_EC_MULT=1 weights by row hit count;
+        // FLASH_DEFER_VER=1 weights verify touches by accepted fraction; FLASH_DUAL_EMA=1 maintains fast+slow EMAs)
         if (ec_kind_ == 0) {
             const double cur = ec_ls_[ci] > -1e299 ? std::exp(ec_ls_[ci] + ec_now_ * ec_logd_) : 0.0;
-            const double inc = use_mult ? (double)cnt : 1.0;
+            const double base_inc = use_mult ? (double)cnt : 1.0;
+            const double inc = ec_defer_ver_ ? (base_inc * ec_last_acc_frac_) : base_inc;
             ec_ls_[ci] = std::log(cur + inc) - ec_now_ * ec_logd_;
+            if (ec_dual_ema_ && !ec_ls_fast_.empty()) {
+                const double curf = ec_ls_fast_[ci] > -1e299 ? std::exp(ec_ls_fast_[ci] + ec_now_ * ec_logd_fast_) : 0.0;
+                ec_ls_fast_[ci] = std::log(curf + inc) - ec_now_ * ec_logd_fast_;
+            }
         }
-        if ((ec_tab_h_[ci] & 1) && ec_on_ && !ec_pend_[ci] && ec_slot_of_[ci] < 0) ec_cand_.push_back(ci);
+        if (is_miss && ec_on_ && !ec_pend_[ci] && ec_slot_of_[ci] < 0) ec_cand_.push_back(ci);
     }
+#if QFN_W8_XRAY_BUILD
+    if (xray_ec) {
+        for (int li = 0; li < LAYERS; li++) {
+            if (x_lt[li] > 0) xray_.record_layer_ec(li, x_lt[li], x_lm[li]);
+            if (xray_fut && !x_fut[li].empty()) {
+                uint16_t nres = 0;
+                for (int j = 0; j < L_[li].ncold; j++)
+                    if (!(ec_tab_h_[L_[li].coff + j] & 1)) nres++;
+                xray_.write_futrec(xray_step_id_, (uint16_t)li, (uint16_t)L_[li].ncold, nres, x_fut[li]);
+            }
+        }
+    }
+#endif
     if (ec_kind_ == 0) {
         if (dtk) dt_touch(dt_tk_);
         ec_st_.dec_steps++;
@@ -1102,7 +1152,7 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
         // KV in RAM: the block cache in use for these rows, as the tick below sets it, so the calibration times the
         // decode step serving runs (before, Pe stayed 0: every KV read from host rows; ec_freeze review 1)
         if (kvs_) kvs_set_pe((int)(std::min<long long>((long long)kvs_dec_P_ * IDX_R, (r + IDX_R - 1) / IDX_R * IDX_R) / IDX_R));
-        const size_t kb = (size_t)r * NKV * kv_hb(), ib = (size_t)((r + IDX_R - 1) / IDX_R) * IDX_HD * 2;
+        const size_t kb = (size_t)r * NKV * kv_hb(), ib = (size_t)((r + IDX_R - 1) / IDX_R) * ikb_blk_bytes(ik_i8_);
         bool ch = false;
         for (auto& sl : ec_slots_)
             if (!sl.bt && sl.ss < 0 && !sl.fz && sl.ci >= 0 && sl.off < (sl.ik ? ib : kb)) {
@@ -1177,7 +1227,7 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
     long long rws = std::min<long long>(kvs_ ? rows_ : srows_, (c + p_.period - 1) / p_.period * p_.own + margin);
     size_t ibound = 0;
     if (kvs_) {  // streaming: the block cache grows with the contexts up to its P blocks, the expert cache keeps the rest
-        ibound = (size_t)((rws + IDX_R - 1) / IDX_R) * IDX_HD * 2;  // indexer keys of every row in use (by pool row: all regions)
+        ibound = (size_t)((rws + IDX_R - 1) / IDX_R) * ikb_blk_bytes(ik_i8_);  // indexer keys of every row in use (by pool row: all regions)
         // the block cache (fully associative) only needs entries for the active contexts (kv_act_): an idle region's
         // blocks need none. During decode and short prefills (< 256 rows), cap at kvs_dec_P_ (scaling with active seqs)
         // so the remaining ~775 MB/card stay live as dynamic expert-cache slots; big prefills use full kvs_P_.
@@ -1322,7 +1372,7 @@ void Worker::ec_admissions(std::vector<std::pair<int, int>>& copies, size_t nres
     const int maxcopy = cap >= 0 ? cap : ec_maxcopy_;
     // admissions: candidates by decayed count (desc), into free live slots, then over the coldest residents
     if (!ec_cand_.empty() && maxcopy > 0) {
-        std::sort(ec_cand_.begin(), ec_cand_.end(), [&](int a, int b) { return ec_ls_[a] > ec_ls_[b]; });
+        std::sort(ec_cand_.begin(), ec_cand_.end(), [&](int a, int b) { return ec_score_cmp(a) > ec_score_cmp(b); });
         std::vector<int>& fr = ec_fr_;
         std::vector<int>& vic = ec_vic_;
         fr.clear();
@@ -1354,7 +1404,7 @@ void Worker::ec_admissions(std::vector<std::pair<int, int>>& copies, size_t nres
                     if (fr.size() < need) fr.push_back(s2);
                     if (fr.size() >= need) break;  // every candidate gets a free slot: no victim is read (review L1)
                 } else if (!ec_pend_[sl.ci]) {
-                    const double ls = ec_ls_[sl.ci];
+                    const double ls = ec_score_cmp(sl.ci);
                     if (vh.size() < need) {
                         vh.push_back({ls, s2});
                         std::push_heap(vh.begin(), vh.end());
@@ -1380,13 +1430,14 @@ void Worker::ec_admissions(std::vector<std::pair<int, int>>& copies, size_t nres
                 if (!vsorted) {
                     const size_t k = std::min<size_t>(vic.size(), maxcopy);
                     std::partial_sort(vic.begin(), vic.begin() + k, vic.end(),
-                                      [&](int a, int b) { return ec_ls_[ec_slots_[a].ci] < ec_ls_[ec_slots_[b].ci]; });
+                                      [&](int a, int b) { return ec_score_cmp(ec_slots_[a].ci) < ec_score_cmp(ec_slots_[b].ci); });
                     vsorted = true;
                 }
                 if (vi >= vic.size()) break;
                 const int v = ec_slots_[vic[vi]].ci;
-                const double sv = ec_ls_[v] > -1e299 ? std::exp(ec_ls_[v] + ec_now_ * ec_logd_) : 0.0;
-                const double sc = std::exp(ec_ls_[ci] + ec_now_ * ec_logd_);
+                const double lsv = ec_score_cmp(v), lsc = ec_score_cmp(ci);
+                const double sv = lsv > -1e299 ? std::exp(lsv + ec_now_ * ec_logd_) : 0.0;
+                const double sc = std::exp(lsc + ec_now_ * ec_logd_);
                 if (sc <= sv + ec_hyst_) break;  // candidates only get colder, victims only hotter
                 s2 = vic[vi++];
                 ec_revert(v);
@@ -1595,7 +1646,8 @@ int Worker::ec_pf_warm(int n_active) {
     if (kvic > 0)
         std::partial_sort(vic.begin(), vic.begin() + kvic, vic.end(),
                           [&](int a, int b) { return ec_ls_[ec_slots_[a].ci] < ec_ls_[ec_slots_[b].ci]; });
-    static const double vic_max = env_double("FLASH_PF_WARM_VIC_MAX", 6.0);
+    const double def_vic_max = active_qfn_wisdom().active ? active_qfn_wisdom().p.pf_warm_vic_max : 16.0;
+    const double vic_max = env_double("FLASH_PF_WARM_VIC_MAX", def_vic_max);
     std::vector<std::pair<int, int>> copies;
     copies.reserve(eff_cap);
     size_t fi = 0, vi = 0;

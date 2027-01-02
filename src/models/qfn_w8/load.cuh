@@ -1500,8 +1500,16 @@ Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx, WeightF
     qsa_a_ = env_int("FLASH_QSA_A", 0);
     kv4_ = kv4_mode();
     kv_i8_ = kv_int8_for(format_);
+    ik_i8_ = ik_int8_on();
+    df_opt_.mode = df_opt_mode_opt();
     if (kv_i8_ && p_.rank == 0)
         fprintf(stderr, "[flash] KV cache: symmetric per-head INT8 (256 int8 bytes + float scale, 1,040 B/tok/QSA-layer; zero FP8/FP4; FLASH_KV_FMT=fp8 overrides)\n");
+    if (ik_i8_ && p_.rank == 0)
+        fprintf(stderr, "[flash] Sparse-attention indexer: 4-group per-32-dim symmetric INT8 (144 B/block, IMMA m16n8k32; FLASH_IK_INT8=0: BF16 256 B/block)\n");
+    if (df_opt_.mode > 0 && p_.rank == 0)
+        fprintf(stderr, "[flash] Speculative pruning: online Huber-clamped (+-30 ms) 2-param %s (FLASH_DF_OPT=%d)\n",
+                df_opt_.mode == 2 ? "RLS" : "WLS", df_opt_.mode);
+    xray_init();
     // FLASH_QX_LOCAL (slow-link prefill): every card also holds the q rows of the other cards' heads (2 cards ~8 MB,
     // 3 cards ~10.5 MB per QSA layer) and computes their prefill q from its x rows (gathered anyway) instead of
     // receiving them: the q exchange (6 / 8 KB per token and QSA layer) is gone. Same W8 rows, same row GEMM, same fp16

@@ -1239,6 +1239,11 @@ static std::atomic<int> g_cli_kv_pf_mid_blocks{-1};
 static std::atomic<int> g_cli_idx_lend_sub{-1};
 static std::atomic<int> g_cli_cpu_m1_first{-1};
 static std::atomic<int> g_cli_cpu_btouch{-1};
+static std::atomic<int> g_cli_ar_p2p_fast{-1};
+static std::atomic<int> g_cli_df_opt{-1};
+static std::atomic<int> g_cli_dual_ema{-1};
+static std::atomic<int> g_cli_defer_ver{-1};
+static std::atomic<int> g_cli_ik_int8{-1};
 
 void set_cli_kv_ram(int v) { g_cli_kv_ram.store(v, std::memory_order_relaxed); }
 void set_cli_kv_ram_tokens(long long t) { g_cli_kv_ram_tokens.store(t, std::memory_order_relaxed); }
@@ -1282,18 +1287,32 @@ void set_cli_kv_pf_mid_blocks(int v) { g_cli_kv_pf_mid_blocks.store(v, std::memo
 void set_cli_idx_lend_sub(int v) { g_cli_idx_lend_sub.store(v, std::memory_order_relaxed); }
 void set_cli_cpu_m1_first(int v) { g_cli_cpu_m1_first.store(v, std::memory_order_relaxed); }
 void set_cli_cpu_btouch(int v) { g_cli_cpu_btouch.store(v, std::memory_order_relaxed); }
+void set_cli_ar_p2p_fast(int v) { g_cli_ar_p2p_fast.store(v, std::memory_order_relaxed); }
+void set_cli_df_opt(int v) { g_cli_df_opt.store(v, std::memory_order_relaxed); }
+void set_cli_dual_ema(int v) { g_cli_dual_ema.store(v, std::memory_order_relaxed); }
+void set_cli_defer_ver(int v) { g_cli_defer_ver.store(v, std::memory_order_relaxed); }
+void set_cli_ik_int8(int v) { g_cli_ik_int8.store(v, std::memory_order_relaxed); }
 
 bool ngram_pin_on() {
     const int c = g_cli_ngram_pin.load(std::memory_order_relaxed);
-    return c >= 0 ? (c != 0) : (env_int("FLASH_NGRAM_PIN", 1) != 0);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_NGRAM_PIN")) return env_int("FLASH_NGRAM_PIN", 1) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.ngram_pin;
+    return true;
 }
 bool pf_warm_on() {
     const int c = g_cli_pf_warm.load(std::memory_order_relaxed);
-    return c >= 0 ? (c != 0) : (env_int("FLASH_PF_WARM", 1) != 0);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_PF_WARM")) return env_int("FLASH_PF_WARM", 1) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.pf_warm;
+    return true;
 }
 int pf_warm_cap() {
     const int c = g_cli_pf_warm_cap.load(std::memory_order_relaxed);
-    return std::max(0, c >= 0 ? c : env_int("FLASH_PF_WARM_CAP", 256));
+    if (c >= 0) return std::max(0, c);
+    if (env_set("FLASH_PF_WARM_CAP")) return std::max(0, env_int("FLASH_PF_WARM_CAP", 256));
+    if (active_qfn_wisdom().active) return std::max(0, active_qfn_wisdom().p.pf_warm_cap);
+    return 256;
 }
 int pf_warm_min_hit() {
     const int c = g_cli_pf_warm_min_hit.load(std::memory_order_relaxed);
@@ -1301,15 +1320,24 @@ int pf_warm_min_hit() {
 }
 bool pf_warm_sync() {
     const int c = g_cli_pf_warm_sync.load(std::memory_order_relaxed);
-    return c >= 0 ? (c != 0) : (env_int("FLASH_PF_WARM_SYNC", 1) != 0);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_PF_WARM_SYNC")) return env_int("FLASH_PF_WARM_SYNC", 0) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.pf_warm_sync;
+    return false;
 }
 bool ec_pf_on(bool def) {
     const int c = g_cli_ec_pf.load(std::memory_order_relaxed);
-    return c >= 0 ? (c != 0) : (env_int("FLASH_EC_PF", def ? 1 : 0) != 0);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_EC_PF")) return env_int("FLASH_EC_PF", def ? 1 : 0) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.ec_pf;
+    return def;
 }
 bool ec_mult_on(bool def) {
     const int c = g_cli_ec_mult.load(std::memory_order_relaxed);
-    return c >= 0 ? (c != 0) : (env_int("FLASH_EC_MULT", def ? 1 : 0) != 0);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_EC_MULT")) return env_int("FLASH_EC_MULT", def ? 1 : 0) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.ec_mult;
+    return def;
 }
 int cli_ec_copies() { return g_cli_ec_copies.load(std::memory_order_relaxed); }
 int cli_ec_copies_b() { return g_cli_ec_copies_b.load(std::memory_order_relaxed); }
@@ -1323,14 +1351,18 @@ bool check_pool_on() {
 }
 bool pcie_bal_on() {
     const int c = g_cli_pcie_bal.load(std::memory_order_relaxed);
-    return c >= 0 ? (c != 0) : (env_int("FLASH_PCIE_BAL", 1) != 0);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_PCIE_BAL")) return env_int("FLASH_PCIE_BAL", 1) != 0;
+    return true;
 }
 int kv_cache_dec_blocks(int kvs_P) {
     const int c = g_cli_kv_dec_blocks.load(std::memory_order_relaxed);
     if (c > 0) return std::min(kvs_P, c);
     if (env_set("FLASH_KV_CACHE_DEC_BLOCKS")) return std::min(kvs_P, std::max(64, env_int("FLASH_KV_CACHE_DEC_BLOCKS", 2048)));
-    // If user explicitly capped FLASH_KV_CACHE_BLOCKS, respect their cap; otherwise use 2048 for decode (16384 for big prefill)
+    // If user explicitly capped FLASH_KV_CACHE_BLOCKS, respect their cap; otherwise honor L2 wisdom (or 2048 default)
     if (env_set("FLASH_KV_CACHE_BLOCKS")) return kvs_P;
+    if (active_qfn_wisdom().active && active_qfn_wisdom().p.kv_cache_dec_blocks > 0)
+        return std::min(kvs_P, active_qfn_wisdom().p.kv_cache_dec_blocks);
     return std::min(kvs_P, 2048);
 }
 double kv_cache_idle_s() {
@@ -1373,32 +1405,43 @@ int cpu_lane_mode() {
         if (!strcmp(v, "1") || !strcmp(v, "on") || !strcmp(v, "true")) return 1;
         fprintf(stderr, "[flash] FLASH_CPU_LANE=%s: expected auto, 0 or 1 (using auto)\n", v);
     }
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.cpu_lane_mode;
     return -1;
 }
 int cpu_threads_opt() {
     const int c = g_cli_cpu_threads.load(std::memory_order_relaxed);
     if (c >= 0) return c;
-    return std::max(0, env_int("FLASH_CPU_THREADS", 0));
+    if (env_set("FLASH_CPU_THREADS")) return std::max(0, env_int("FLASH_CPU_THREADS", 0));
+    if (active_qfn_wisdom().active) return std::max(0, active_qfn_wisdom().p.cpu_threads);
+    return 0;
 }
 int cpu_pct_opt() {
     const int c = g_cli_cpu_pct.load(std::memory_order_relaxed);
     if (c >= 0) return std::clamp(c, 0, 100);
-    return std::clamp(env_int("FLASH_CPU_PCT", 50), 0, 100);
+    if (env_set("FLASH_CPU_PCT")) return std::clamp(env_int("FLASH_CPU_PCT", 50), 0, 100);
+    if (active_qfn_wisdom().active) return std::clamp(active_qfn_wisdom().p.cpu_pct_single, 0, 100);
+    return 50;
 }
 int cpu_pct_b_opt() {
     const int c = g_cli_cpu_pct_b.load(std::memory_order_relaxed);
     if (c >= 0) return std::clamp(c, 0, 100);
-    return std::clamp(env_int("FLASH_CPU_PCT_B", 50), 0, 100);
+    if (env_set("FLASH_CPU_PCT_B")) return std::clamp(env_int("FLASH_CPU_PCT_B", 50), 0, 100);
+    if (active_qfn_wisdom().active) return std::clamp(active_qfn_wisdom().p.cpu_pct_batch, 0, 100);
+    return 50;
 }
 int cpu_min_cold_opt() {
     const int c = g_cli_cpu_min_cold.load(std::memory_order_relaxed);
     if (c >= 0) return std::max(1, c);
-    return std::max(1, env_int("FLASH_CPU_MIN_COLD", 2));
+    if (env_set("FLASH_CPU_MIN_COLD")) return std::max(1, env_int("FLASH_CPU_MIN_COLD", 2));
+    if (active_qfn_wisdom().active) return std::max(1, active_qfn_wisdom().p.cpu_min_cold);
+    return 2;
 }
 int cpu_max_single_opt() {
     const int c = g_cli_cpu_max_single.load(std::memory_order_relaxed);
     if (c >= 0) return c;
-    return std::max(0, env_int("FLASH_CPU_MAX_SINGLE", 2));
+    if (env_set("FLASH_CPU_MAX_SINGLE")) return std::max(0, env_int("FLASH_CPU_MAX_SINGLE", 2));
+    if (active_qfn_wisdom().active) return std::max(0, active_qfn_wisdom().p.cpu_max_single);
+    return 2;
 }
 bool cpu_pin_on() {
     const int c = g_cli_cpu_pin.load(std::memory_order_relaxed);
@@ -1448,7 +1491,45 @@ bool cpu_m1_first_on() {
 }
 bool cpu_btouch_on() {
     const int c = g_cli_cpu_btouch.load(std::memory_order_relaxed);
-    return c >= 0 ? (c != 0) : (env_int("FLASH_CPU_BTOUCH", 0) != 0);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_CPU_BTOUCH")) return env_int("FLASH_CPU_BTOUCH", 1) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.cpu_btouch;
+    return true;
+}
+bool ar_p2p_fast_on() {
+    const int c = g_cli_ar_p2p_fast.load(std::memory_order_relaxed);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_AR_P2P_FAST")) return env_int("FLASH_AR_P2P_FAST", 1) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.ar_p2p_fast;
+    return true;
+}
+int df_opt_mode_opt() {
+    const int c = g_cli_df_opt.load(std::memory_order_relaxed);
+    if (c >= 0) return std::clamp(c, 0, 2);
+    if (env_set("FLASH_DF_OPT")) return std::clamp(env_int("FLASH_DF_OPT", 0), 0, 2);
+    if (active_qfn_wisdom().active) return std::clamp(active_qfn_wisdom().p.df_opt_mode, 0, 2);
+    return 0;
+}
+bool dual_ema_on() {
+    const int c = g_cli_dual_ema.load(std::memory_order_relaxed);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_DUAL_EMA")) return env_int("FLASH_DUAL_EMA", 0) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.dual_ema;
+    return false;
+}
+bool defer_ver_on() {
+    const int c = g_cli_defer_ver.load(std::memory_order_relaxed);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_DEFER_VER")) return env_int("FLASH_DEFER_VER", 0) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.defer_ver;
+    return false;
+}
+bool ik_int8_on() {
+    const int c = g_cli_ik_int8.load(std::memory_order_relaxed);
+    if (c >= 0) return c != 0;
+    if (env_set("FLASH_IK_INT8")) return env_int("FLASH_IK_INT8", 0) != 0;
+    if (active_qfn_wisdom().active) return active_qfn_wisdom().p.ik_int8;
+    return false;
 }
 
 void Worker::cpu_lane_init(Worker* const* W, int ng) {
@@ -1489,7 +1570,8 @@ void Worker::cpu_lane_init(Worker* const* W, int ng) {
             fprintf(stderr, "[flash] CPU cold-expert lane: OFF (auto: only %zu lane core available)\n", topo.lane_cores.size());
             return;
         }
-        const double auto_vram_pct = env_double("FLASH_CPU_AUTO_VRAM_PCT", 60.0);
+        const double def_vram_pct = active_qfn_wisdom().active ? active_qfn_wisdom().p.cpu_auto_vram_pct : 60.0;
+        const double auto_vram_pct = env_double("FLASH_CPU_AUTO_VRAM_PCT", def_vram_pct);
         if (vram_pct >= auto_vram_pct) {
             fprintf(stderr, "[flash] CPU cold-expert lane: OFF (auto: %.1f%% VRAM residency >= %.0f%% threshold; FLASH_CPU_LANE=1 to force)\n",
                     vram_pct, auto_vram_pct);
@@ -1528,7 +1610,8 @@ void Worker::cpu_lane_init(Worker* const* W, int ng) {
     cfg.pct_batch = cpu_pct_b_opt();
     cfg.min_cold = cpu_min_cold_opt();
     cfg.max_single = cpu_max_single_opt();
-    cfg.spin_us = env_set("FLASH_CPU_SPIN_US") ? std::max(0, env_int("FLASH_CPU_SPIN_US", 3000)) : -1;
+    cfg.spin_us = env_set("FLASH_CPU_SPIN_US") ? std::max(0, env_int("FLASH_CPU_SPIN_US", 3000))
+                : (active_qfn_wisdom().active ? active_qfn_wisdom().p.cpu_spin_us : -1);
     cfg.isa_mode = isa;
     cfg.fp32_math = env_int("FLASH_CPU_FP32", 0) != 0;
     cfg.cpu_verify = env_int("FLASH_CPU_VERIFY", 0) != 0;
@@ -1647,6 +1730,56 @@ void Worker::fast_ar_stop() {
     fast_ar_owner_.reset();
 }
 
+void Worker::p2p_ar_init(Worker* const* W, int ng) {
+    if (!W || ng < 2 || ng > kFastArMaxRanks) return;
+    if (!ar_p2p_fast_on()) {
+        fprintf(stderr, "[flash] Fast 1-block P2P BF16x8 allreduce: OFF (FLASH_AR_P2P_FAST=0)\n");
+        return;
+    }
+    for (int r = 0; r < ng; r++) {
+        if (!W[r] || W[r]->p_.pp() || !W[r]->comm_.p2p || !W[r]->arf_seq_d_) return;
+    }
+    int prev_dev = 0;
+    (void)cudaGetDevice(&prev_dev);
+    P2pFastArPeers peers{};
+    bool ok = true;
+    for (int r = 0; r < ng && ok; r++) {
+        CUDA_CHECK(cudaSetDevice(W[r]->dev_));
+        if (cudaMalloc(&peers.peer[r], sizeof(P2pFastAr)) != cudaSuccess || !peers.peer[r]) {
+            (void)cudaGetLastError();
+            ok = false;
+        } else {
+            CUDA_CHECK(cudaMemset(peers.peer[r], 0, sizeof(P2pFastAr)));
+        }
+    }
+    if (!ok) {
+        for (int r = 0; r < ng; r++) {
+            if (peers.peer[r]) { CUDA_CHECK(cudaSetDevice(W[r]->dev_)); cudaFree(peers.peer[r]); }
+        }
+        (void)cudaSetDevice(prev_dev);
+        fprintf(stderr, "[flash] Fast 1-block P2P BF16x8 allreduce: OFF (VRAM alloc failed)\n");
+        return;
+    }
+    (void)cudaSetDevice(prev_dev);
+    for (int r = 0; r < ng; r++) {
+        W[r]->p2p_ar_d_ = peers.peer[r];
+        W[r]->p2p_ar_peers_ = peers;
+        W[r]->p2p_ar_ready_ = true;
+    }
+    fprintf(stderr, "[flash] Fast 1-block P2P BF16x8 allreduce: ON (NGPU=%d, %.2f MB/GPU VRAM, FLASH_AR_P2P_FAST=0: legacy LL16)\n",
+            ng, (double)sizeof(P2pFastAr) / 1048576.0);
+}
+
+void Worker::p2p_ar_stop() {
+    if (p2p_ar_d_) {
+        (void)cudaSetDevice(dev_);
+        (void)cudaFree(p2p_ar_d_);
+        p2p_ar_d_ = nullptr;
+    }
+    p2p_ar_ready_ = false;
+    p2p_ar_peers_ = P2pFastArPeers{};
+}
+
 // FLASH_KV=ram (KV of the QSA layers in pinned host RAM, VRAM block cache) | vram (the pool in VRAM, as before);
 // FLASH_KV_STREAM=0/1 is the older spelling
 bool kv_ram_mode() {
@@ -1747,7 +1880,7 @@ void Worker::alloc_full(Layer& L) {
         lend_own_.push_back({(uintptr_t)L.vc, 0});
         L.ks = (float*)dalloc((size_t)kvs_P_ * IDX_R * NKV * 4 * kv_sf());
         L.vs = (float*)dalloc((size_t)kvs_P_ * IDX_R * NKV * 4 * kv_sf());
-        L.ikb = (bf16*)dalloc((size_t)(rows_ / IDX_R) * IDX_HD * 2);
+        L.ikb = (bf16*)dalloc((size_t)(rows_ / IDX_R) * ikb_blk_bytes(ik_i8_));
         lend_own_.push_back({(uintptr_t)L.ikb, 0});
         L.ik_tail = (float*)dalloc(IDX_TAIL * IDX_HD * 4);
         KvPool& k = L.kvp;
@@ -1838,7 +1971,7 @@ void Worker::alloc_full(Layer& L) {
     }
     L.ks = (float*)dalloc((size_t)rows_ * NKV * 4 * kv_sf());
     L.vs = (float*)dalloc((size_t)rows_ * NKV * 4 * kv_sf());
-    L.ikb = (bf16*)dalloc((size_t)(rows_ / IDX_R) * IDX_HD * 2);
+    L.ikb = (bf16*)dalloc((size_t)(rows_ / IDX_R) * ikb_blk_bytes(ik_i8_));
     L.ik_tail = (float*)dalloc(IDX_TAIL * IDX_HD * 4);
 }
 

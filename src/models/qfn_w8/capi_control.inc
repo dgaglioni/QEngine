@@ -1131,3 +1131,127 @@ static void decode_calibrate(FE* e, const char* model_dir, const std::string& ex
         fprintf(stderr, "[comm] decode collectives (QE_DECODE_COMM=auto): calibration could not run a decode step, P2P SM stores "
                         "(%.0f ms)\n", ms);
 }
+
+// ---- X-Ray v2.1 C-API Exports (zero-overhead stubs when -DQE_QFN_W8_XRAY_BUILD=OFF) ----
+void qe_xray_reset(void* p) {
+    FE* e = (FE*)p;
+    if (!e) return;
+    e->drain();
+    e->each([](Worker* w) { w->xray_reset(); }, "qe_xray_reset");
+}
+
+int qe_xray_dump(void* p, char* buf, int cap) {
+    FE* e = (FE*)p;
+    if (!e || e->W.empty()) return 0;
+    e->drain();
+    std::string js = e->W[0]->xray_dump_json();
+    // Append aggregated EC stats, CPU lane throughput/stragglers, and multi-rank layer EC totals
+    if (js.size() > 1 && js.back() == '}') {
+        std::ostringstream extra;
+        long long ec_steps = 0, ec_touch = 0, ec_miss = 0, ec_copies = 0, ec_ev_kv = 0, ec_ev_freq = 0;
+        int ec_res = 0, ec_ncold = 0, ec_live = 0, ec_slots = 0;
+        double seed_gbs = 0.0;
+        long all_lt[LAYERS] = {}, all_lm[LAYERS] = {};
+        for (Worker* w : e->W) {
+            const Worker::EcStats& s = w->ec_stats();
+            ec_steps = std::max(ec_steps, s.dec_steps);
+            ec_touch += s.dec_touch; ec_miss += s.dec_miss; ec_copies += s.copies;
+            ec_ev_kv += s.ev_kv; ec_ev_freq += s.ev_freq;
+            ec_res += s.resident; ec_ncold += s.ncold; ec_live += s.live_slots; ec_slots += s.slots;
+            seed_gbs = std::max(seed_gbs, s.seed_gbs);
+#if QFN_W8_XRAY_BUILD
+            const auto& xs = w->xray_state();
+            for (int li = 0; li < LAYERS; li++) {
+                all_lt[li] += xs.layer[li].ec_touch;
+                all_lm[li] += xs.layer[li].ec_miss;
+            }
+#endif
+        }
+        extra << ",\"ec_totals\":{\"dec_steps\":" << ec_steps << ",\"dec_touch\":" << ec_touch
+              << ",\"dec_miss\":" << ec_miss << ",\"copies\":" << ec_copies
+              << ",\"ev_kv\":" << ec_ev_kv << ",\"ev_freq\":" << ec_ev_freq
+              << ",\"resident\":" << ec_res << ",\"ncold\":" << ec_ncold
+              << ",\"live_slots\":" << ec_live << ",\"slots\":" << ec_slots
+              << ",\"seed_gbs\":" << seed_gbs << "}";
+        extra << ",\"layers_all_ranks\":[";
+        for (int li = 0; li < LAYERS; li++) {
+            if (li) extra << ",";
+            extra << "{\"l\":" << li << ",\"ec_touch\":" << all_lt[li] << ",\"ec_miss\":" << all_lm[li] << "}";
+        }
+        extra << "]";
+        if (const QfnCpuLane* cl = e->W[0]->cpu_lane_ptr()) {
+            const auto& cs = cl->stats();
+            const uint64_t jobs = cs.jobs_offloaded.load(std::memory_order_relaxed);
+            const uint64_t ns = cs.compute_ns.load(std::memory_order_relaxed);
+            const double bytes = (double)jobs * (double)GRP_BYTES8;
+            const double gbs = (ns > 1000) ? (bytes / (double)ns) : 0.0;
+            extra << ",\"cpu_lane\":{\"active\":true,\"threads\":" << cl->num_threads()
+                  << ",\"avx2\":" << (cl->using_avx2() ? "true" : "false")
+                  << ",\"bar_touch\":" << (cl->config().bar_touch ? "true" : "false")
+                  << ",\"layers_seen\":" << cs.layers_seen.load(std::memory_order_relaxed)
+                  << ",\"layers_offloaded\":" << cs.layers_offloaded.load(std::memory_order_relaxed)
+                  << ",\"jobs_offloaded\":" << jobs
+                  << ",\"compute_ms\":" << ((double)ns / 1e6)
+                  << ",\"eff_gbs\":" << gbs << "}";
+        } else {
+            extra << ",\"cpu_lane\":{\"active\":false}";
+        }
+        std::vector<QfnCpuWorkerProf> wp;
+        e->W[0]->xray_copy_cpu_prof(wp);
+        if (!wp.empty()) {
+            extra << ",\"cpu_workers\":[";
+            for (size_t i = 0; i < wp.size(); i++) {
+                if (i) extra << ",";
+                extra << "{\"tid\":" << i << ",\"gu_ms\":" << wp[i].gu_ms
+                      << ",\"dn_ms\":" << wp[i].dn_ms << ",\"wait_ms\":" << wp[i].wait_ms
+                      << ",\"runs\":" << wp[i].runs << "}";
+            }
+            extra << "]";
+        }
+        extra << "}";
+        js = js.substr(0, js.size() - 1) + extra.str();
+    }
+    if (buf && cap > 0) snprintf(buf, (size_t)cap, "%s", js.c_str());
+    return (int)js.size();
+}
+
+void qe_xray_set_trace(void* p, const char* jsonl_path, int layer_trace) {
+    FE* e = (FE*)p;
+    if (!e) return;
+    e->drain();
+    e->each([&](Worker* w) { w->xray_set_trace(jsonl_path, layer_trace); }, "qe_xray_set_trace");
+}
+
+void qe_xray_set_tier_freeze(void* p, int on) {
+    FE* e = (FE*)p;
+    if (!e) return;
+    e->drain();
+    e->each([&](Worker* w) { w->ec_freeze(on != 0); }, "qe_xray_set_tier_freeze");
+}
+
+int qe_xray_flush_stamps(void* p, const char* path) {
+    FE* e = (FE*)p;
+    if (!e || !path || !*path) return 0;
+    e->drain();
+    int tot = 0;
+    for (Worker* w : e->W) {
+        const int n = w->xray_flush_stamps(path);
+        if (n > 0) tot += n;
+    }
+    return tot;
+}
+
+void qe_reload_knobs(void* p) {
+    FE* e = (FE*)p;
+    if (!e) return;
+    e->drain();
+    e->each([](Worker* w) { w->xray_reload_knobs(); }, "qe_reload_knobs");
+    Worker::set_xray_peers(e->W.data(), e->ng);
+}
+
+void qe_verify_fixed_r(void* p, int k) {
+    FE* e = (FE*)p;
+    if (!e) return;
+    e->drain();
+    e->each([&](Worker* w) { w->set_fixed_r_k(k); }, "qe_verify_fixed_r");
+}

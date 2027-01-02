@@ -74,7 +74,14 @@ struct QfnCpuConfig {
     bool cpu_verify = false;  // FLASH_CPU_VERIFY=1: opt-in runtime INT16 vs FP32 parity verifier (0 cost when 0)
     bool log_stats = false;   // FLASH_CPU_STATS=1: log summary on destroy
     bool pin_threads = true;  // FLASH_CPU_PIN=1: pin TP GPU + CPU lane threads 1:1 (OS/CUDA/bg threads stay unpinned)
-    bool bar_touch = false;   // FLASH_CPU_BTOUCH=1: pre-touch own Phase-2 down_proj tiles while waiting at Phase-1 barrier
+    bool bar_touch = true;    // FLASH_CPU_BTOUCH=1: pre-touch own Phase-2 down_proj tiles while waiting at Phase-1 barrier (default 1)
+};
+
+struct QfnCpuWorkerProf {
+    double gu_ms = 0.0;
+    double dn_ms = 0.0;
+    double wait_ms = 0.0;
+    uint64_t runs = 0;
 };
 
 struct QfnCpuStats {
@@ -147,13 +154,23 @@ public:
     const QfnCpuStats& stats() const { return stats_; }
     void pin_gpu_rank(int rank) const;
     void print_stats() const;
+    void set_profiling(bool on) { prof_enabled_.store(on, std::memory_order_relaxed); }
+    void set_bar_touch(bool on) { cfg_.bar_touch = on; }
+    void reset_stats() {
+        stats_.layers_seen.store(0, std::memory_order_relaxed);
+        stats_.layers_offloaded.store(0, std::memory_order_relaxed);
+        stats_.jobs_offloaded.store(0, std::memory_order_relaxed);
+        stats_.compute_ns.store(0, std::memory_order_relaxed);
+    }
+    void reset_worker_prof();
+    void copy_worker_prof(std::vector<QfnCpuWorkerProf>& out) const;
 
 private:
     void leader_loop();
     void worker_loop(int tid);
+    void run_layer_work(int tid, uint64_t gen);
     void run_phase1(int tid);
     void run_phase2(int tid);
-    void bar_touch_phase2(int tid, uint64_t seen);
 
     QfnCpuMailbox* mb_host_ = nullptr;
     QfnCpuMailbox* mb_dev_ = nullptr;
@@ -168,10 +185,11 @@ private:
     std::atomic<bool> stop_{false};
     std::vector<std::thread> workers_;  // worker 0 = leader, workers 1..nthreads_-1 = helpers
 
-    // Current active batch state (immutable while workers execute a phase)
+    // Current active batch state (immutable while workers execute a layer)
     QfnCpuSlot* cur_slot_ = nullptr;
     int cur_m_ = 0;
     int cur_njobs_ = 0;
+    bool cur_need_q16_ = false;
     const CpuGroupJob* flat_jobs_[kCpuLaneMaxJobsTot] = {};
 
     // Quantized / FP32 input scratch for current layer ([m][H]); x_q16_ stores duplicated pairs [lo, hi] (2*H int16)
@@ -180,19 +198,29 @@ private:
     alignas(64) float x_f32_[kCpuLaneMaxRows][kCpuLaneH];
 
     // Intermediate SwiGLU activations between Phase 1 (gate_up) and Phase 2 (down):
-    // act_f32_[j * kCpuLaneMaxRows + r_idx][128] -> quantized into act_q16_ / act_sc_
+    // act_f32_[j * kCpuLaneMaxRows + r_idx][128] -> quantized in parallel into act_q16_ / act_sc_
     std::vector<float> act_f32_;
     std::vector<int16_t> act_q16_;
     std::vector<float> act_sc_;
 
-    // Zero-contention cache-line-padded per-worker generation barriers for Phase 1 / Phase 2 fan-out
+    // Zero-contention cache-line-padded per-worker generation barriers for fused Phase 1 -> Phase 2 fan-out
     struct alignas(64) WorkerDone {
-        std::atomic<uint64_t> gen{0};
+        std::atomic<uint64_t> p1_gen{0};
+        std::atomic<uint64_t> p2_gen{0};
+    };
+    struct alignas(64) WorkerProfAcc {
+        std::atomic<uint64_t> gu_ns{0};
+        std::atomic<uint64_t> dn_ns{0};
+        std::atomic<uint64_t> wait_ns{0};
+        std::atomic<uint64_t> runs{0};
     };
     alignas(64) std::atomic<uint64_t> phase_gen_{0};
-    alignas(64) std::atomic<int> phase_kind_{0};  // 1 = gate_up, 2 = down
     alignas(64) std::atomic<int> phase_sleepers_{0};
+    alignas(64) std::atomic<int> phase1_next_{0}; // read-before-RMW dynamic tile cursor for Phase 1 gate/up
+    std::atomic<int> p1_job_done_[kCpuLaneMaxJobsTot]{};
+    std::atomic<bool> prof_enabled_{false};
     std::unique_ptr<WorkerDone[]> worker_done_;
+    std::unique_ptr<WorkerProfAcc[]> worker_prof_;
 
     QfnCpuStats stats_;
 };

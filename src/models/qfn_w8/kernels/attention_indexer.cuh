@@ -310,6 +310,248 @@ __global__ void __launch_bounds__(NW * 32) k_idx_score_tcb(const bf16* __restric
         __syncthreads();
     }
 }
+
+// ---- Opt-in 4-Group Per-32-Dim Symmetric INT8 Sparse-Attention Indexer (FLASH_IK_INT8=1, 144 B/block, IMMA m16n8k32) ----
+// Each pooled key block is 144 B (IkbInt8: 128 signed int8_t + 4 float scales, 1 per 32-dim group -> 43.75% less VRAM/BW).
+// Every 32-dim quantization group maps 1-to-1 to one mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 instruction (4x fewer MMAs!).
+__device__ __forceinline__ void mma_s8(int32_t d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+                   "r"(d[0]), "r"(d[1]), "r"(d[2]), "r"(d[3]));
+}
+
+__device__ __forceinline__ uint32_t i8x4_pack(float v0, float v1, float v2, float v3, float inv_sc) {
+    const int q0 = max(-127, min(127, __float2int_rn(v0 * inv_sc)));
+    const int q1 = max(-127, min(127, __float2int_rn(v1 * inv_sc)));
+    const int q2 = max(-127, min(127, __float2int_rn(v2 * inv_sc)));
+    const int q3 = max(-127, min(127, __float2int_rn(v3 * inv_sc)));
+    return (uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8) |
+           ((uint32_t)(uint8_t)(int8_t)q2 << 16) | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+}
+
+// Quantize one warp's m16x128 query tile (rows ra, rb; head h; 4 groups of 32 dims) into m16n8k32 s8 A-fragments + scales
+__device__ __forceinline__ void idx_i8_qfrag(const float* __restrict__ iq, int m, int ra, int rb, int h, int t4,
+                                             uint32_t (&aq)[4][4], float (&qsa)[4], float (&qsb)[4]) {
+    const float* qa_p = ra < m ? iq + ((size_t)ra * IDX_NH + h) * IDX_HD : nullptr;
+    const float* qb_p = rb < m ? iq + ((size_t)rb * IDX_NH + h) * IDX_HD : nullptr;
+#pragma unroll
+    for (int grp = 0; grp < 4; grp++) {
+        const int base = grp * 32;
+        float va0 = 0.f, va1 = 0.f, va2 = 0.f, va3 = 0.f, va4 = 0.f, va5 = 0.f, va6 = 0.f, va7 = 0.f;
+        float vb0 = 0.f, vb1 = 0.f, vb2 = 0.f, vb3 = 0.f, vb4 = 0.f, vb5 = 0.f, vb6 = 0.f, vb7 = 0.f;
+        if (qa_p) {
+            const float4 f0 = *reinterpret_cast<const float4*>(qa_p + base + 4 * t4);
+            const float4 f1 = *reinterpret_cast<const float4*>(qa_p + base + 16 + 4 * t4);
+            va0 = f0.x; va1 = f0.y; va2 = f0.z; va3 = f0.w;
+            va4 = f1.x; va5 = f1.y; va6 = f1.z; va7 = f1.w;
+        }
+        if (qb_p) {
+            const float4 f0 = *reinterpret_cast<const float4*>(qb_p + base + 4 * t4);
+            const float4 f1 = *reinterpret_cast<const float4*>(qb_p + base + 16 + 4 * t4);
+            vb0 = f0.x; vb1 = f0.y; vb2 = f0.z; vb3 = f0.w;
+            vb4 = f1.x; vb5 = f1.y; vb6 = f1.z; vb7 = f1.w;
+        }
+        float ama = fmaxf(fmaxf(fmaxf(fabsf(va0), fabsf(va1)), fmaxf(fabsf(va2), fabsf(va3))),
+                          fmaxf(fmaxf(fabsf(va4), fabsf(va5)), fmaxf(fabsf(va6), fabsf(va7))));
+        float amb = fmaxf(fmaxf(fmaxf(fabsf(vb0), fabsf(vb1)), fmaxf(fabsf(vb2), fabsf(vb3))),
+                          fmaxf(fmaxf(fabsf(vb4), fabsf(vb5)), fmaxf(fabsf(vb6), fabsf(vb7))));
+        // Reduce absmax across the 4 lanes sharing the same (row, head) (t4 = 0..3 -> xor 1, 2)
+        ama = fmaxf(ama, __shfl_xor_sync(0xffffffffu, ama, 1));
+        ama = fmaxf(ama, __shfl_xor_sync(0xffffffffu, ama, 2));
+        amb = fmaxf(amb, __shfl_xor_sync(0xffffffffu, amb, 1));
+        amb = fmaxf(amb, __shfl_xor_sync(0xffffffffu, amb, 2));
+        const float sa = ama > 0.f ? (ama / 127.f) : 0.f;
+        const float sb = amb > 0.f ? (amb / 127.f) : 0.f;
+        const float isa = sa > 0.f ? (1.f / sa) : 0.f;
+        const float isb = sb > 0.f ? (1.f / sb) : 0.f;
+        qsa[grp] = sa;
+        qsb[grp] = sb;
+        aq[grp][0] = i8x4_pack(va0, va1, va2, va3, isa);
+        aq[grp][1] = i8x4_pack(vb0, vb1, vb2, vb3, isb);
+        aq[grp][2] = i8x4_pack(va4, va5, va6, va7, isa);
+        aq[grp][3] = i8x4_pack(vb4, vb5, vb6, vb7, isb);
+    }
+}
+
+// Shared-memory slot for one INT8 key block: 128B int8 + 16B float[4] + 16B pad = 160B (bank-conflict free, 16B aligned)
+struct alignas(16) IkbInt8Smem {
+    int8_t q[IDX_HD];
+    float sc[4];
+    uint32_t pad[4];
+};
+static_assert(sizeof(IkbInt8Smem) == 160, "IkbInt8Smem must be 160B");
+
+__device__ __forceinline__ void idx_i8_stage(IkbInt8Smem* Ks, const IkbInt8* __restrict__ ikb, int k0, int n, int khi) {
+    // 9 x 16B copies per key block (144 B = IkbInt8)
+    for (int i = threadIdx.x; i < n * 9; i += blockDim.x) {
+        const int b = i / 9, c = i - b * 9;
+        uint4* dst_p = reinterpret_cast<uint4*>(Ks + b) + c;
+        if (k0 + b < khi) {
+            const unsigned dst = (unsigned)__cvta_generic_to_shared(dst_p);
+            const uint4* src_p = reinterpret_cast<const uint4*>(ikb + (size_t)(k0 + b)) + c;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src_p));
+        } else {
+            *dst_p = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    asm volatile("cp.async.commit_group;");
+}
+
+// One warp scores 16 INT8 key blocks at Kg[0..15] for rows ra / rb using 4x IMMA m16n8k32 per 8 blocks
+__device__ __forceinline__ void idx_i8_group(const IkbInt8Smem* Kg, const uint32_t (&aq)[4][4],
+                                             const float (&qsa)[4], const float (&qsb)[4],
+                                             int lane, int lb0, int ra, int rb,
+                                             int nlba, int nlbb, int lbmax, float* __restrict__ scores) {
+    const int g = lane >> 2, t4 = lane & 3, h = g & 3;
+    float c[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll
+    for (int grp = 0; grp < 4; grp++) {
+        const int kbase = grp * 32;
+        const uint32_t* k0p = reinterpret_cast<const uint32_t*>(Kg[g].q + kbase);
+        const uint32_t* k1p = reinterpret_cast<const uint32_t*>(Kg[8 + g].q + kbase);
+        int32_t d0[4] = {0, 0, 0, 0}, d1[4] = {0, 0, 0, 0};
+        mma_s8(d0, aq[grp], k0p[t4], k0p[4 + t4]);
+        mma_s8(d1, aq[grp], k1p[t4], k1p[4 + t4]);
+        const float ks00 = Kg[2 * t4].sc[grp], ks01 = Kg[2 * t4 + 1].sc[grp];
+        const float ks10 = Kg[8 + 2 * t4].sc[grp], ks11 = Kg[8 + 2 * t4 + 1].sc[grp];
+        c[0][0] += (float)d0[0] * (qsa[grp] * ks00);
+        c[0][1] += (float)d0[1] * (qsa[grp] * ks01);
+        c[0][2] += (float)d0[2] * (qsb[grp] * ks00);
+        c[0][3] += (float)d0[3] * (qsb[grp] * ks01);
+        c[1][0] += (float)d1[0] * (qsa[grp] * ks10);
+        c[1][1] += (float)d1[1] * (qsa[grp] * ks11);
+        c[1][2] += (float)d1[2] * (qsb[grp] * ks10);
+        c[1][3] += (float)d1[3] * (qsb[grp] * ks11);
+    }
+#pragma unroll
+    for (int j = 0; j < 2; j++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            float v = fmaxf(c[j][e], 0.f);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            c[j][e] = v;
+        }
+    if (h == 0) {
+        const float rs = rsqrtf((float)IDX_HD);
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const int lb = lb0 + 8 * j + 2 * t4;
+            if (lb < nlba) scores[(size_t)ra * lbmax + lb] = c[j][0] * rs;
+            if (lb + 1 < nlba) scores[(size_t)ra * lbmax + lb + 1] = c[j][1] * rs;
+            if (lb < nlbb) scores[(size_t)rb * lbmax + lb] = c[j][2] * rs;
+            if (lb + 1 < nlbb) scores[(size_t)rb * lbmax + lb + 1] = c[j][3] * rs;
+        }
+    }
+}
+
+constexpr size_t IT_I8_SMEM = (size_t)IT_BLK * sizeof(IkbInt8Smem);
+__global__ void __launch_bounds__(256) k_idx_score_i8_mma(const IkbInt8* __restrict__ ikb, const float* __restrict__ iq,
+                                                          const int* __restrict__ pos0, Plan p, int lbmax, int m,
+                                                          float* __restrict__ scores, const int* __restrict__ kvb0 = nullptr) { QE_IDLE_PROBE_SITE;
+    extern __shared__ __align__(16) unsigned char it_sm[];
+    IkbInt8Smem* Ks = reinterpret_cast<IkbInt8Smem*>(it_sm);
+    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R);
+    const int r0 = blockIdx.y * IT_ROWS, b0 = blockIdx.x * IT_BLK;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2;
+    const int rl = min(m, r0 + IT_ROWS) - 1;
+    const int posl = *pos0 + rl, nbgl = (posl + 1) / IDX_R;
+    const int nlbl = nbgl > IDX_TOPB ? min(lbmax, owned_upto(p, IDX_R * nbgl - 1) / IDX_R) : 0;
+    if (b0 >= nlbl) return;
+    idx_i8_stage(Ks, ikb, b0, IT_BLK, nlbl);
+    const int rw0 = r0 + 4 * warp;
+    const int ra = rw0 + (g >> 2), rb = rw0 + 2 + (g >> 2);
+    uint32_t aq[4][4];
+    float qsa[4], qsb[4];
+    idx_i8_qfrag(iq, m, ra, rb, g & 3, lane & 3, aq, qsa, qsb);
+    asm volatile("cp.async.wait_group 0;");
+    __syncthreads();
+    const int nbga = (*pos0 + ra + 1) / IDX_R, nbgb = (*pos0 + rb + 1) / IDX_R;
+    const int nlba = ra < m && nbga > IDX_TOPB ? owned_upto(p, IDX_R * nbga - 1) / IDX_R : 0;
+    const int nlbb = rb < m && nbgb > IDX_TOPB ? owned_upto(p, IDX_R * nbgb - 1) / IDX_R : 0;
+#pragma unroll 2
+    for (int kg = 0; kg < IT_BLK / 16; kg++) {
+        idx_i8_group(Ks + kg * 16, aq, qsa, qsb, lane, b0 + kg * 16, ra, rb, nlba, nlbb, lbmax, scores);
+    }
+}
+
+constexpr size_t k_idx_i8_tcb_smem(int nt, int nw = IT_DNW, int st = IT_DST) {
+    return (size_t)st * 16 * (nw / nt) * sizeof(IkbInt8Smem);
+}
+template <int NT, int NW = IT_DNW, int ST = IT_DST>
+__global__ void __launch_bounds__(NW * 32) k_idx_score_i8_tcb(const IkbInt8* __restrict__ ikb, const float* __restrict__ iq,
+                                                              const int* __restrict__ pos0, Plan p, int lbmax, int m,
+                                                              float* __restrict__ scores, const int* __restrict__ kvb0 = nullptr) { QE_IDLE_PROBE_SITE;
+    constexpr int WPT = NW / NT, CH = 16 * WPT;
+    static_assert(WPT >= 1 && ST >= 2, "k_idx_score_i8_tcb shape");
+    extern __shared__ __align__(16) unsigned char it_sm[];
+    IkbInt8Smem* Ks = reinterpret_cast<IkbInt8Smem*>(it_sm);
+    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2;
+    const int posl = *pos0 + m - 1, nbgl = (posl + 1) / IDX_R;
+    const int nlbl = nbgl > IDX_TOPB ? min(lbmax, owned_upto(p, IDX_R * nbgl - 1) / IDX_R) : 0;
+    const int ng = (nlbl + 15) >> 4;
+    const int g0 = (int)((long long)ng * blockIdx.x / gridDim.x), g1 = (int)((long long)ng * (blockIdx.x + 1) / gridDim.x);
+    if (g0 >= g1) return;
+    const int lo = g0 * 16, hi = min(g1 * 16, nlbl), nch = (hi - lo + CH - 1) / CH;
+#pragma unroll
+    for (int s = 0; s < ST - 1; s++) idx_i8_stage(Ks + s * CH, ikb, lo + s * CH, s < nch ? CH : 0, hi);
+    const int tile = warp / WPT, kw = (warp % WPT) * 16;
+    const int ra = 4 * tile + (g >> 2), rb = ra + 2;
+    uint32_t aq[4][4];
+    float qsa[4], qsb[4];
+    idx_i8_qfrag(iq, m, ra, rb, g & 3, lane & 3, aq, qsa, qsb);
+    const int nbga = (*pos0 + ra + 1) / IDX_R, nbgb = (*pos0 + rb + 1) / IDX_R;
+    const int nlba = ra < m && nbga > IDX_TOPB ? owned_upto(p, IDX_R * nbga - 1) / IDX_R : 0;
+    const int nlbb = rb < m && nbgb > IDX_TOPB ? owned_upto(p, IDX_R * nbgb - 1) / IDX_R : 0;
+    for (int c = 0; c < nch; c++) {
+        const int cn = c + ST - 1;
+        idx_i8_stage(Ks + (cn % ST) * CH, ikb, lo + cn * CH, cn < nch ? CH : 0, hi);
+        asm volatile("cp.async.wait_group %0;" ::"n"(ST - 1));
+        __syncthreads();
+        const int k0 = lo + c * CH + kw;
+        if (k0 < hi) idx_i8_group(Ks + (c % ST) * CH + kw, aq, qsa, qsb, lane, k0, ra, rb, nlba, nlbb, lbmax, scores);
+        __syncthreads();
+    }
+}
+
+// Generic INT8 indexer scorer (used for batched multi-slot qsa_b and non-tiled fallback)
+__global__ void k_idx_score_i8(const IkbInt8* __restrict__ ikb, const float* __restrict__ iq, const int* __restrict__ pos0,
+                               Plan p, int lbmax, float* __restrict__ scores, const int* __restrict__ rpos = nullptr,
+                               const int* __restrict__ rbase = nullptr) { QE_IDLE_PROBE_SITE;
+    __shared__ float qs[IDX_NH * IDX_HD];
+    const int t = blockIdx.y;
+    const int pos = rpos ? rpos[t] : *pos0 + t, nbg = (pos + 1) / IDX_R;
+    if (rbase) ikb += (size_t)(rbase[t] / IDX_R);
+    if (nbg <= IDX_TOPB) return;
+    for (int i = threadIdx.x; i < IDX_NH * IDX_HD; i += blockDim.x) qs[i] = iq[(size_t)t * IDX_NH * IDX_HD + i];
+    __syncthreads();
+    const int nlb = owned_upto(p, IDX_R * nbg - 1) / IDX_R;
+    const int lb = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lb >= nlb) return;
+    const IkbInt8& kb = ikb[lb];
+    float acc[IDX_NH] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int grp = 0; grp < 4; grp++) {
+        const float ksc = kb.sc[grp];
+        const int base = grp * 32;
+        float gdot[IDX_NH] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 4
+        for (int e = 0; e < 32; e++) {
+            const float kf = (float)kb.q[base + e];
+#pragma unroll
+            for (int h = 0; h < IDX_NH; h++) gdot[h] += qs[h * IDX_HD + base + e] * kf;
+        }
+#pragma unroll
+        for (int h = 0; h < IDX_NH; h++) acc[h] += gdot[h] * ksc;
+    }
+    float sc = 0.f;
+#pragma unroll
+    for (int h = 0; h < IDX_NH; h++) sc += fmaxf(acc[h], 0.f);
+    scores[(size_t)t * lbmax + lb] = sc * rsqrtf((float)IDX_HD);
+}
 // the digit of the k-th largest key from a 256-bin histogram, by warp 0 (blockDim >= 32): lane l sums bins 255 - 8 l
 // .. 248 - 8 l, a shuffle scan finds the lane where the count from the top reaches k, that lane walks its 8 bins. The
 // same digit and remainder as the serial scan it replaced (d from 255 down to 1, the first with acc + hist[d] >= k,

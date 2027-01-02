@@ -310,6 +310,7 @@ __global__ void __launch_bounds__(128) k_dn_rec_bq(const float* __restrict__ cv,
     }
 }
 // k_idx_prep per segment (one block per segment, its rows in order): the slot's raw-key ring and pooled keys
+template <bool IK8 = false>
 __global__ void k_idx_prep_b(const float* __restrict__ ip, int ld, const bf16* __restrict__ qn, const bf16* __restrict__ kn,
                              const int* __restrict__ rpos, const int* __restrict__ rbase, const int* __restrict__ rslot,
                              float* __restrict__ iq, float* const* __restrict__ ttail, bf16* __restrict__ ikb0, Plan p,
@@ -318,7 +319,9 @@ __global__ void k_idx_prep_b(const float* __restrict__ ip, int ld, const bf16* _
     __shared__ float xs[IDX_HD];
     const int d = threadIdx.x, r0 = srow[blockIdx.x], rps = srow[blockIdx.x + 1] - r0;
     float* tail = ttail[rslot[r0]];
-    bf16* ikb = ikb0 + (size_t)(rbase[r0] / IDX_R) * IDX_HD;
+    const size_t b0 = (size_t)(rbase[r0] / IDX_R);
+    bf16* ikb = ikb0 + b0 * IDX_HD;
+    IkbInt8* ikb8 = reinterpret_cast<IkbInt8*>(ikb0) + b0;
     int sl = -1;  // the slot of the rows being roped (multimodal positions)
     auto norm_rope = [&](float x, const bf16* w, int pos) {
         const float ss = block_sum<128>(x * x, red);
@@ -349,7 +352,10 @@ __global__ void k_idx_prep_b(const float* __restrict__ ip, int ld, const bf16* _
             const float pooled = __bfloat162float(__float2bfloat16(sm * 0.25f));
             const float kr = norm_rope(pooled, kn, pos - 3);
             const int row = own_row(p, pos - 3);
-            if (row >= 0) ikb[(size_t)(row >> 2) * IDX_HD + d] = __float2bfloat16(kr);
+            if (row >= 0) {
+                if constexpr (IK8) ikb_store_i8(ikb8 + (size_t)(row >> 2), d, kr);
+                else ikb[(size_t)(row >> 2) * IDX_HD + d] = __float2bfloat16(kr);
+            }
         }
         __syncthreads();
     }
@@ -615,7 +621,9 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     const int nqp = ql, qh0 = p_.q0;
     (kv4_ ? k_qsa_prep<true> : kv_i8_ ? k_qsa_prep<false, true> : k_qsa_prep<false>)<<<dim3(nqp + 4, m), 256, 0, st_>>>(proj_, ld, L.q_norm, L.k_norm, posd_, qbuf_, kb.kc, kb.vc, kb.ks, kb.vs, p_, nqp,
                                                    qh0, mm_, rp, rb, rs, kvmap(L), QllSend());
-    k_idx_prep_b<<<nsg, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, rp, rb, rs, gates_, tab(TB_IT, li),
+    if (ik_i8_) k_idx_prep_b<true><<<nsg, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, rp, rb, rs, gates_, tab(TB_IT, li),
+                                          kb.ikb, p_, srow, mm_);
+    else k_idx_prep_b<false><<<nsg, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, rp, rb, rs, gates_, tab(TB_IT, li),
                                           kb.ikb, p_, srow, mm_);
     KCHK("qsa_b prep");
     const int lbmax = lbc_;
@@ -645,7 +653,8 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     for (int g = 0; g < p_.ngpu; g++) { xi.recv[g] = xipr_[g]; xi.flags[g] = xipf_[g]; }
     xi.seq = xiseq_;
     xi.done = xidone_;
-    k_idx_score<<<dim3((lbmax + 255) / 256, m), 256, 0, st_>>>(kb.ikb, gates_, posd_, p_, lbmax, iscore_, rp, rb);
+    if (ik_i8_) k_idx_score_i8<<<dim3((lbmax + 255) / 256, m), 256, 0, st_>>>(reinterpret_cast<const IkbInt8*>(kb.ikb), gates_, posd_, p_, lbmax, iscore_, rp, rb);
+    else k_idx_score<<<dim3((lbmax + 255) / 256, m), 256, 0, st_>>>(kb.ikb, gates_, posd_, p_, lbmax, iscore_, rp, rb);
     const int ilt = idx_local_threads(m);  // (1024 for <= 32 rows, as measured; 512 above)
     // [q35-idxseg] batched rows (TP or 1 rank, VRAM or KV in RAM): segmented top-512 + selection + parallel k_kv_need
     const int iseg = (icand_ && iscnt_ && m <= MAXM) ? std::max(1, (lbmax + IDX_SEG - 1) / IDX_SEG) : 0;

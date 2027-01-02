@@ -407,8 +407,11 @@ void Worker::alloc_state() {
 #else
         constexpr int big2 = 10240;
 #endif
-        int vb = env_int("FLASH_PFB_BIG", slow_link ? 16384 : cpw ? 8192 : !arena_.empty() ? 4096 :
-                                          p_.ngpu == 2 && !p_.pp() && al ? big2 : (p_.ngpu == 2 || p_.pp()) && al ? 8192 : 4096);
+        const int def_vb = active_qfn_wisdom().active && !p_.pp() && arena_.empty()
+                         ? active_qfn_wisdom().p.pfb_big
+                         : (slow_link ? 16384 : cpw ? 8192 : !arena_.empty() ? 4096 :
+                            p_.ngpu == 2 && !p_.pp() && al ? big2 : (p_.ngpu == 2 || p_.pp()) && al ? 8192 : 4096);
+        int vb = env_int("FLASH_PFB_BIG", def_vb);
         // [q4cp-tp-bug1] a context-parallel worker (views, full layers) whose TP rank could not lend it a band runs the
         // big batches on its own KV tails: with 8192-row batches that faulted (illegal address in its second batch, the
         // peer pushing into it). Clamped to the base batch, with a log line
@@ -838,6 +841,9 @@ void Worker::alloc_state() {
         CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev_));
         CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_tcb<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)k_idx_tcb_smem(1)));
         CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_tcb<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)k_idx_tcb_smem(2)));
+        CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_i8_mma, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IT_I8_SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_i8_tcb<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)k_idx_i8_tcb_smem(1)));
+        CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_i8_tcb<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)k_idx_i8_tcb_smem(2)));
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ1, k_idx_score_tcb<1>, IT_DNW * 32, k_idx_tcb_smem(1)));
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ2, k_idx_score_tcb<2>, IT_DNW * 32, k_idx_tcb_smem(2)));
         idx_tcb_g_[0] = nsm * std::max(1, occ1);
@@ -1260,7 +1266,7 @@ void Worker::alloc_state() {
         fprintf(stderr, "[flash] GPU%d KV in RAM: pool %d rows (%lld positions, %.2f GB host%s), block cache %d x 4 rows per layer (%.0f MB), indexer keys %.0f MB\n",
                 dev_, rows_, (long long)rows_ / p_.own * p_.period, (double)rows_ * kv_ram_tok_bytes() / 1e9,
                 kvh_lazy_ ? ", pinned as used" : ", pinned at start", kvs_P_,
-                kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6, (double)KV_LAYERS * rows_ / IDX_R * IDX_HD * 2 / 1e6);
+                kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6, (double)KV_LAYERS * rows_ / IDX_R * ikb_blk_bytes(ik_i8_) / 1e6);
     }
 }
 

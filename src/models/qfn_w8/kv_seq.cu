@@ -74,7 +74,8 @@ void Worker::kv_pieces_at(int base, int t0, int t1, std::vector<Piece>& out) {
         out.push_back({(char*)vc + (rb + r0) * row, (size_t)(r1 - r0) * row});
         out.push_back({(char*)(ks + (rb + r0) * srow), (size_t)(r1 - r0) * srow * 4});
         out.push_back({(char*)(vs + (rb + r0) * srow), (size_t)(r1 - r0) * srow * 4});
-        out.push_back({(char*)(k.ikb + (rb / IDX_R + b0) * IDX_HD), (size_t)(b1 - b0) * IDX_HD * 2});
+        const size_t ib = ikb_blk_bytes(ik_i8_);
+        out.push_back({(char*)k.ikb + (rb / IDX_R + b0) * ib, (size_t)(b1 - b0) * ib});
     }
 }
 

@@ -213,9 +213,17 @@ void Worker::ahead_restore() {
 }
 
 void Worker::spec_launch(int k, bool lookup) {
+    if (fixed_r_k_ >= 0) {
+        k = fixed_r_k_;
+        lookup = false;
+    }
     if (dfl_ && (!lookup || lk_dfl_)) {  // [q35-dflash-build] verify the drafts in vtok_, draft with the picked mode
         // [q4-lk-dfl] a lookup step: verify the k lookup drafts (k_vtok_lk), then draft the next step as any step does
         tp_stamp();
+        df_opt_last_k_ = k;
+        df_opt_t0_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        xray_ec_miss_prev_ = ec_st_.dec_miss;
+        xray_step_id_++;
         dpath_use(0);
         CUDA_CHECK(cudaSetDevice(dev_));
         const int mode = dfl_pick();
@@ -275,13 +283,17 @@ void Worker::spec_launch(int k, bool lookup) {
         return;
     }
     tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
+    df_opt_last_k_ = k;
+    df_opt_t0_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    xray_ec_miss_prev_ = ec_st_.dec_miss;
+    xray_step_id_++;
     mtpconf_mark("S", k);
     dpath_use(0);  // (single-sequence decode path; no-op inside a batched step)
     CHECK(!p_.pp(), "flash: pipeline stages run batched steps (batch_launch) only, not %s", "the single-sequence device loop");
     CUDA_CHECK(cudaSetDevice(dev_));
     const bool ht = ht_on() && p_.rank == 0;
     if (ht) ht_tl_[0] = ht_now();
-    conf_last_ = conf_on_ && !lookup && k >= conf_kmin_;  // (a requested k below kmin keeps the fixed chain)
+    conf_last_ = (fixed_r_k_ < 0) && conf_on_ && !lookup && k >= conf_kmin_;  // (fixed_r_k_ forces exact R = 1+k for Probe B!)
     const int kc = conf_last_ ? std::max(k, conf_kmax_) : k;  // (the chain of a confidence step runs up to kmax drafts)
     ht_spec_ = ht;
     const int sp = spos_;
@@ -397,6 +409,34 @@ int Worker::spec_finish(int* emitted) {
     led_finish(n);  // [r3-ledger] (after the sync above)
     spos_ += n;
     if (dfl_ && !dfl_launch_.empty()) dfl_account(n);
+    // Update deferred verify acceptance ratio (FLASH_DEFER_VER=1) & online Huber RLS model (FLASH_DF_OPT=1|2)
+    {
+        const int r_ver = std::max(1, df_opt_last_k_ + 1);
+        ec_last_acc_frac_ = std::clamp((double)n / (double)r_ver, 0.10, 1.0);
+        const double now_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const double wall_ms = (df_opt_t0_ms_ > 0.0) ? (now_ms - df_opt_t0_ms_) : (double)gpu_ms_last_;
+        if (df_opt_.mode >= 1) df_opt_.observe(df_opt_last_k_, wall_ms, std::max(0, n - 1));
+#if QFN_W8_XRAY_BUILD
+        if (QFN_W8_XRAY_ACTIVE(xray_)) {
+            const long dmiss = std::max(0LL, ec_st_.dec_miss - xray_ec_miss_prev_);
+            if (QFN_W8_XRAY_BEH_ACTIVE(xray_) && xray_.beh_h) {
+                double rH[kQfnXrayMaxRows] = {}, rp1[kQfnXrayMaxRows] = {}, rmg[kQfnXrayMaxRows] = {};
+                long lnf = 0;
+                const XrayLogitRowPartial* ptrs[kMaxTp] = {};
+                int np = 0;
+                if (p_.rank == 0 && xray_beh_npeers_ > 1) {
+                    for (int g = 0; g < xray_beh_npeers_ && g < kMaxTp; g++)
+                        if (xray_beh_peers_[g]) ptrs[np++] = xray_beh_peers_[g]->logits;
+                }
+                if (np == 0) { ptrs[0] = xray_.beh_h->logits; np = 1; }
+                xray_aggregate_logits(ptrs, np, std::min(r_ver, kQfnXrayMaxRows), rH, rp1, rmg, &lnf);
+                xray_.record_step(r_ver, wall_ms, (double)gpu_ms_last_, n, dmiss, rH, rp1, rmg, lnf);
+            } else {
+                xray_.record_step(r_ver, wall_ms, (double)gpu_ms_last_, n, dmiss);
+            }
+        }
+#endif
+    }
     mtpconf_mark("A", n);
     // (FLASH_HOSTT, issue #145) the next step's sample (phases [0]-[4]; the GPU-idle phase reads this step's end event,
     // htev_[ht_i_ ^ 1] after the turn above) needs a step that recorded one; any other step leaves no finish time, so the
@@ -551,6 +591,13 @@ void Worker::forward(const int* tokens, int pos, int m, const bf16* ple_rows, in
     CUDA_CHECK(cudaSetDevice(dev_));
     CHECK(m >= 1 && m <= MAXP, "flash forward m=%d (prompts: prefill())", m);
     CHECK(pos + m <= max_ctx_, "flash: context %d > %d", pos + m, max_ctx_);
+#if QFN_W8_XRAY_BUILD
+    const double fwd_t0_ms = QFN_W8_XRAY_ACTIVE(xray_)
+                           ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count()
+                           : 0.0;
+    const long long fwd_miss0 = ec_st_.dec_miss;
+    if (QFN_W8_XRAY_ACTIVE(xray_)) xray_step_id_++;
+#endif
     ec_tick(pos + m, 0);
     sel_on_ = pos + m > IDX_BUDGET + IDX_R - 1;
 
@@ -589,6 +636,27 @@ void Worker::forward(const int* tokens, int pos, int m, const bf16* ple_rows, in
     CUDA_CHECK(cudaStreamSynchronize(st_));
     CUDA_CHECK(cudaGetLastError());
     memcpy(out, out_h_, m * 4);
+#if QFN_W8_XRAY_BUILD
+    if (QFN_W8_XRAY_ACTIVE(xray_) && fwd_t0_ms > 0.0) {
+        const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count() - fwd_t0_ms;
+        const long dmiss = std::max(0LL, ec_st_.dec_miss - fwd_miss0);
+        if (QFN_W8_XRAY_BEH_ACTIVE(xray_) && xray_.beh_h) {
+            double rH[kQfnXrayMaxRows] = {}, rp1[kQfnXrayMaxRows] = {}, rmg[kQfnXrayMaxRows] = {};
+            long lnf = 0;
+            const XrayLogitRowPartial* ptrs[kMaxTp] = {};
+            int np = 0;
+            if (p_.rank == 0 && xray_beh_npeers_ > 1) {
+                for (int g = 0; g < xray_beh_npeers_ && g < kMaxTp; g++)
+                    if (xray_beh_peers_[g]) ptrs[np++] = xray_beh_peers_[g]->logits;
+            }
+            if (np == 0) { ptrs[0] = xray_.beh_h->logits; np = 1; }
+            xray_aggregate_logits(ptrs, np, std::min(m, kQfnXrayMaxRows), rH, rp1, rmg, &lnf);
+            xray_.record_step(m, wall_ms, wall_ms, 1, dmiss, rH, rp1, rmg, lnf);
+        } else {
+            xray_.record_step(m, wall_ms, wall_ms, 1, dmiss);
+        }
+    }
+#endif
 }
 
 // slow-link emulation of a pipeline hop (FLASH_TEST_LINK_GBPS, test only): the stream waits until the emulated link

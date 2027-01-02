@@ -245,12 +245,26 @@ int main() {
         assert(p1.pf_warm_cap == 512 && p1.pf_warm_sync == false);
         assert(p1.ec_copies == 48);
         assert(p1.df_row_ms < 2.5);
+        assert(p1.lk_lmax == 5); // offloaded W8A16: reuse R=6 MTP graph, avoid R=9/15/17 miss bursts & graph stalls
 
         QfnWisdomKey k4 = k1;
         k4.max_ctx = 4194304;
         auto p4 = derive_qfn_w8_wisdom_plan(hw, k4, b, false);
         assert(p4.pfb_big == 10240);
         assert(p4.ckpt_every == 20480);
+        assert(p4.lk_lmax == 5);
+        passed++;
+    }
+
+    // 10c. 4x H100 80GB (100% VRAM residency -> lk_lmax=16 enabled with 0 cold misses)
+    {
+        auto hw = make_hw(4, 9, 0, 132, 81920, 64, 512000, "avx2 fma f16c",
+                          true, {48.0, 48.0, 48.0, 48.0}, 280.0, 64);
+        QfnWisdomKey kh;
+        kh.hw_fp_sha256 = hw.fp_sha256; kh.ngpu = 4; kh.p2p_active = true; kh.max_ctx = 1048576; kh.kv_ram = true;
+        QfnWisdomBench bh;
+        auto ph = derive_qfn_w8_wisdom_plan(hw, kh, bh, false);
+        assert(ph.lk_lmax == 16);
         passed++;
     }
 
@@ -281,6 +295,7 @@ int main() {
         w.plan.decode_comm_host = false;
         w.plan.kv_cache_dec_blocks = 2048;
         w.plan.cpu_btouch = true;
+        w.plan.lk_lmax = 5;
         w.valid = true;
 
         const std::string js = serialize_qfn_w8_wisdom(w);
@@ -291,6 +306,7 @@ int main() {
         assert(r.key.p2p_active == true);
         assert(r.plan.ar_p2p_fast == true);
         assert(r.plan.kv_cache_dec_blocks == 2048);
+        assert(r.plan.lk_lmax == 5);
         assert(std::fabs(r.bench.gpu_idx_i8_us - 54.1) < 1e-3);
         assert(r.bench.pcie_h2d_conc_gbs.size() == 4);
 

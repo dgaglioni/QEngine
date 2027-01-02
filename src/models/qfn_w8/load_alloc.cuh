@@ -1001,7 +1001,8 @@ void Worker::alloc_state() {
 #else
     lk_hi_ = env_int("FLASH_LK_HI", 24);
 #endif
-    lk_lmax_ = env_set("FLASH_LK_LMAX") ? std::min(MAXP - 1, env_int("FLASH_LK_LMAX", 16)) : 16;
+    const int lk_lmax_def = active_qfn_wisdom().active ? active_qfn_wisdom().p.lk_lmax : 16;
+    lk_lmax_ = std::clamp(env_set("FLASH_LK_LMAX") ? env_int("FLASH_LK_LMAX", lk_lmax_def) : lk_lmax_def, 1, MAXP - 1);
     lk_llo_ = std::min(lk_llo_, lk_lmax_);
     if (lk_avail_ || (p_.pp() && env_int("FLASH_CORPUS", 0) > 0)) {
         hd_ = (int*)dalloc((size_t)(max_ctx_ + 64) * 4);

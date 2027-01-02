@@ -148,6 +148,7 @@ struct QfnWisdomPlan {
     int mtp_kmin = 3;
     int mtp_kmax = 5;
     float mtp_tau = 0.60f;
+    int lk_lmax = 5;                           // Prompt-lookup max drafts (5 -> R=6 on offloaded W8A16; 16 on 100%-VRAM)
     int pfb_big = 15872;                       // Big prefill batch rows (up to 32-chunk 16384 hardware cap)
     int ckpt_every = 31744;                    // Periodic checkpoint stride = 2*pfb_big (0 runt 512-tok batches!)
     bool ngram_pin = true;                     // Pin 48 GB INT8 n-gram table in RAM (false on low-RAM hosts)
@@ -392,6 +393,12 @@ inline QfnWisdomPlan derive_qfn_w8_wisdom_plan(const qe_pt::HwProfile& hw, const
     p.mtp_kmin = 3;
     p.mtp_kmax = 5;
     p.mtp_tau = 0.60f;
+    // Prompt-lookup max draft width (FLASH_LK_LMAX):
+    // On host-offloaded W8A16 rigs (<98% VRAM residency), long lookup bursts (R=9/15/17) trigger
+    // 4-7x cold expert misses/step and +50 ms on-the-fly CUDA graph captures; capping lk_lmax to
+    // mtp_kmax (5 -> R=6) reuses the already-captured R=6 MTP graph (-66 MB/card graph VRAM) and
+    // keeps SM utilization at 99.9%. On 100%-VRAM rigs (0 cold misses), allow up to 16 drafts.
+    p.lk_lmax = (vram_res_pct >= 98.0) ? 16 : p.mtp_kmax;
     // Host-backed W8A16 prefill amortizes ~66 GB of cold expert PCIe streaming across the batch; align ckpt_every
     // so periodic checkpoints never chop 10K/16K batches in half (Wave 2B/2C: PP90K 3,504 -> 6,000 tok/s, +71%).
     // bt_regs_ is lent back 100% to the expert cache between big prefills (zero decode residency penalty).
@@ -518,6 +525,7 @@ inline std::string serialize_qfn_w8_wisdom(const QfnModelWisdom& w) {
     o << "    \"mtp_kmin\": " << p.mtp_kmin << ",\n";
     o << "    \"mtp_kmax\": " << p.mtp_kmax << ",\n";
     o << "    \"mtp_tau\": " << p.mtp_tau << ",\n";
+    o << "    \"lk_lmax\": " << p.lk_lmax << ",\n";
     o << "    \"pfb_big\": " << p.pfb_big << ",\n";
     o << "    \"ckpt_every\": " << p.ckpt_every << ",\n";
     o << "    \"ngram_pin\": " << (p.ngram_pin ? "true" : "false") << ",\n";
@@ -638,6 +646,7 @@ inline bool parse_qfn_w8_wisdom(const std::string& raw, QfnModelWisdom& out) {
         p.mtp_kmin = get_i(jp, "mtp_kmin", p.mtp_kmin);
         p.mtp_kmax = get_i(jp, "mtp_kmax", p.mtp_kmax);
         p.mtp_tau = (float)get_d(jp, "mtp_tau", p.mtp_tau);
+        p.lk_lmax = get_i(jp, "lk_lmax", p.lk_lmax);
         p.pfb_big = get_i(jp, "pfb_big", p.pfb_big);
         p.ckpt_every = get_i(jp, "ckpt_every", p.ckpt_every);
         p.ngram_pin = get_b(jp, "ngram_pin", p.ngram_pin);
@@ -658,7 +667,7 @@ inline void print_qfn_w8_wisdom_summary(const QfnModelWisdom& w) {
             "  * CPU lane    : mode=%d thr=%d pct=%d/%d min_cold=%d max_s=%d spin=%dus btouch=%d m1_first=%d auto_vram=%.0f%%"
             " (W8 M1=%.1f M4=%.1f GB/s, L3=%.2fx)\n"
             "  * EC / KV     : ec_pf=%d ec_mult=%d copies=%d/%d dec_blk=%d mid_blk=%d pf_warm=%d(%d,%s,vic=%.0f) pfb_big=%d ckpt=%d\n"
-            "  * Idx / Spec  : idx_tc_dec=%d ik_int8=%d (64K bf16=%.1fus i8=%.1fus) head1/4=%.0f/%.0fus df_opt=%d(%.1f+%.1fR) mtp_conf=%d(%d..%d) ngram_pin=%d\n",
+            "  * Idx / Spec  : idx_tc_dec=%d ik_int8=%d (64K bf16=%.1fus i8=%.1fus) head1/4=%.0f/%.0fus df_opt=%d(%.1f+%.1fR) mtp_conf=%d(%d..%d) lk_lmax=%d ngram_pin=%d\n",
             w.loaded_from_cache ? "CACHE HIT" : "CALIBRATED",
             w.source_path.c_str(), w.key_sha256.substr(0, 12).c_str(), w.tune_duration_s,
             p.decode_comm_host ? "host" : "p2p", (int)p.ar_p2p_fast, (int)p.ar_host_fast,
@@ -674,7 +683,7 @@ inline void print_qfn_w8_wisdom_summary(const QfnModelWisdom& w) {
             (int)p.idx_tc_dec, (int)p.ik_int8, w.bench.gpu_idx_bf16_us, w.bench.gpu_idx_i8_us,
             w.bench.gpu_head_us[0], w.bench.gpu_head_us[1],
             p.df_opt_mode, p.df_fixed_ms, p.df_row_ms,
-            (int)p.mtp_conf, p.mtp_kmin, p.mtp_kmax, (int)p.ngram_pin);
+            (int)p.mtp_conf, p.mtp_kmin, p.mtp_kmax, p.lk_lmax, (int)p.ngram_pin);
 }
 
 }  // namespace flash

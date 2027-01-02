@@ -226,8 +226,8 @@ Official `dgaglioni/Qwen3.8-Flash-Next-W8A16-NGramINT8` is **173 GiB** on disk (
 
 - **GPUs:** `1..4` TP NVIDIA GPUs plus `PP` / `PP×TP` scaling up to `16` GPUs (Ampere `sm_80/86`, Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_120` + forward PTX). PCIe P2P enables copy-engine prefill exchanges and optional 1-block BF16x8 P2P decode collectives automatically; non-P2P rigs fall back cleanly to single-flag write-through host-RAM collectives (`FLASH_AR_HOST_FAST=1`) with auto-TP4 under `--kv-ram ram`.
 - **Measured Performance (4× RTX 3090 P2P, `320 W` unlocked, EPYC 16C/32T DDR4):**
-  - **Decode:** **`227.4 tok/s`** narrative (peak `234.4`), **`309.3 tok/s`** code (peak `319.5`), **`198.9 tok/s`** @ 90K depth (`0 B` swap; at `290 W @ 1590 MHz`: `213.6` narrative, `291.9` code, `228.7` @ 90K).
-  - **Prefill:** **`5,017 tok/s`** @ 10K (`TTFT 2.04 s`), **`6,084 tok/s`** @ 90K (`TTFT 14.79 s`), **`4,060 tok/s`** @ `1.00M`, **`3,402 tok/s`** @ `2.00M`, **`2,670 tok/s`** @ `4.10M` (`0 B` swap).
+  - **Decode:** **`228–231 tok/s`** narrative (peak `238.7`), **`313–326 tok/s`** code (peak `333.8`), **`211–219 tok/s`** @ 10K depth, **`211–277 tok/s`** @ 90K depth (`0 B` swap; at `290 W @ 1590 MHz`: `213.6` narrative, `291.9` code, `228.7` @ 90K).
+  - **Prefill:** **`5,008–5,017 tok/s`** @ 10K (`TTFT 2.03 s`), **`6,084–6,128 tok/s`** @ 90K (`TTFT 14.69 s`), **`4,060 tok/s`** @ `1.00M`, **`3,402 tok/s`** @ `2.00M`, **`2,670 tok/s`** @ `4.10M` (`0 B` swap).
 
 ### 1. Download Weights
 
